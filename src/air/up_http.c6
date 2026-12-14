@@ -1,0 +1,403 @@
+/* air.up_http：上游 HTTP/1.1 的纯协议部分 —— 响应头解析、请求拼装、chunk 长度
+ * 行解析。不碰 socket、不 await、不碰池：输入是字节块，输出是 UpHead/长度，
+ * 所以能被 -test 直接喂字符串验证。带副作用的连接/池/超时都在 air.up。
+ *
+ * 依赖单向：air.up → air.up_http，绝不反向（c6c 的 import 是文本内联，成环会
+ * 展开爆）。这里**故意只 import std.core.types**，连 air.util 都不用：-test 是
+ * 单进程收集，每个 import 点都把对方的 test 块再登记一次，被 air.up 和
+ * air.openai 双重 import 就会把 512 块预算顶爆（air.openai 已经贴到 512）。
+ * 代价是下面自带 30 行 str_ieq/str_trim/字节追加 —— 比丢掉整块测试预算便宜。
+ */
+#include <stdio.h>
+#include <string.h>
+
+module air.up_http;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+/* 测试断言：n 是块内序号（-test 只报描述，不报行号） */
+#define UP_T(n, msg, cond) if (!(cond)) return err(n, msg)
+#define UP_BODY_MAX ((i64)1 << 40)  /* 1 TiB：再大不是合法 body */
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x6111 */
+enum Error { OK = 0, INVAL = 1, NOMEM = 2, LIMIT = 9 };
+
+enum {
+    UP_HEAD_MAX = 16384,    /* 与 AIR_MAX_HEAD 同值 */
+    UP_HOST_MAX = 96,
+    UP_DEF_PORT = 80,
+};
+
+/* 上游响应头（零分配：status_line/headers 都是连接缓冲里的视图） */
+struct UpHead {
+    int status;
+    Str status_line;
+    Str headers;
+    int chunked;
+    int keep_alive;
+    i64 content_length;
+};
+
+/* ---- 自带的小工具（不 import air.util，理由见文件头） ---- */
+
+static int up_ieq(Str a, Str b)
+{
+    if (a.len != b.len || a.len <= 0 || !a.data || !b.data) return 0;
+    for (int i = 0; i < a.len; i++) {
+        char x = a.data[i], y = b.data[i];
+
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+/* 只去空格和制表符：HTTP 头值两端的 OWS 就这两种 */
+static Str up_trim(Str s)
+{
+    int a = 0, b = s.len;
+
+    if (!s.data) return (Str){ 0, 0 };
+    while (a < b && (s.data[a] == ' ' || s.data[a] == '\t')) a++;
+    while (b > a && (s.data[b - 1] == ' ' || s.data[b - 1] == '\t')) b--;
+    return (Str){ s.data + a, b - a };
+}
+
+/* ---- 字符串扫描（零分配） ---- */
+
+static int up_find_crlf(const char *p, int n)
+{
+    for (int i = 0; i + 1 < n; i++)
+        if (p[i] == '\r' && p[i + 1] == '\n') return i;
+    return -1;
+}
+
+static int up_find_head(const char *p, int n)
+{
+    for (int i = 0; i + 3 < n; i++)
+        if (p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r'
+            && p[i + 3] == '\n') return i;
+    return -1;
+}
+
+/* 取下一行：1 取到 / 0 结束 / -1 坏行 */
+static int up_hdr_next(Str hs, int *off, Str *name, Str *val)
+{
+    if (!off || *off < 0 || *off >= hs.len || !hs.data) return 0;
+    int start = *off;
+    int end = up_find_crlf(hs.data + start, hs.len - start);
+    int colon = -1;
+
+    if (end < 0) return -1;
+    for (int i = 0; i < end; i++)
+        if (hs.data[start + i] == ':') { colon = i; break; }
+    if (colon <= 0) return -1;
+    *name = up_trim((Str){ hs.data + start, colon });
+    *val = up_trim((Str){ hs.data + start + colon + 1, end - colon - 1 });
+    *off = start + end + 2;
+    return 1;
+}
+
+/* 逗号分隔 token 里有没有 tok（大小写不敏感） */
+static int up_tok_has(Str list, Str tok)
+{
+    int start = 0;
+
+    if (list.len <= 0 || !list.data) return 0;
+    for (int i = 0; i <= list.len; i++) {
+        if (i < list.len && list.data[i] != ',') continue;
+        if (up_ieq(up_trim((Str){ list.data + start, i - start }), tok))
+            return 1;
+        start = i + 1;
+    }
+    return 0;
+}
+
+static int up_has_hdr(Str hs, Str name)
+{
+    int off = 0;
+    Str n = { 0 }, v = { 0 };
+
+    while (up_hdr_next(hs, &off, &n, &v) == 1)
+        if (up_ieq(n, name)) return 1;
+    return 0;
+}
+
+/* 十进制；空串/溢出都算坏 */
+static int up_parse_dec(Str v, i64 *out)
+{
+    i64 n = 0;
+
+    if (!out || v.len <= 0 || !v.data) return 0;
+    for (int i = 0; i < v.len; i++) {
+        if (v.data[i] < '0' || v.data[i] > '9') return 0;
+        if (n > (UP_BODY_MAX - 9) / 10) return 0;
+        n = n * 10 + (v.data[i] - '0');
+    }
+    *out = n;
+    return 1;
+}
+
+static int up_hexval(char ch)
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+/* chunk 长度行 "1a" / "1a;ext"；扩展参数忽略 */
+static int up_parse_hex(const char *p, int n, i64 *out)
+{
+    i64 v = 0;
+    int i = 0;
+
+    if (!out || n <= 0 || !p) return 0;
+    for (i = 0; i < n && p[i] != ';'; i++) {
+        int d = up_hexval(p[i]);
+
+        if (d < 0 || v > (UP_BODY_MAX - 15) / 16) return 0;
+        v = v * 16 + (i64)d;
+    }
+    if (i == 0) return 0;
+    *out = v;
+    return 1;
+}
+
+/* 0 坏 / 10 HTTP/1.0 / 11 HTTP/1.1（要求版本、3 位状态、原因短语三段） */
+static int up_parse_status(Str line, UpHead *h)
+{
+    int sp = -1, code = 0;
+
+    if (!h || !line.data) return 0;
+    for (int i = 0; i < line.len; i++)
+        if (line.data[i] == ' ') { sp = i; break; }
+    if (sp < 5 || line.data[5] != '1' || line.data[6] != '.') return 0;
+    if ((line.data[7] != '0' && line.data[7] != '1')
+        || line.len < sp + 5 || line.data[sp + 4] != ' ') return 0;
+    for (int i = 1; i <= 3; i++) {
+        char ch = line.data[sp + i];
+
+        if (ch < '0' || ch > '9') return 0;
+        code = code * 10 + (ch - '0');
+    }
+    h->status = code;
+    h->status_line = line;
+    return line.data[7] == '1' ? 11 : 10;
+}
+
+/* ---- 响应头解析 ---- */
+
+/* 从头解析一个完整响应头：1 完整 / 0 还不够 / -1 坏；超 UP_HEAD_MAX 也算坏
+ * （不许慢速头把调用方的缓冲一直拖大）。 */
+int up_head_parse(const char *p, int n, UpHead *h)
+{
+    int off = 0, http = 0;
+    Str hs = { 0 }, nm = { 0 }, v = { 0 };
+
+    if (!h || !p || n <= 0) return 0;
+    memset(h, 0, sizeof *h);
+    h->content_length = -1;
+    int idx = up_find_head(p, n);
+
+    if (idx < 0) return n > UP_HEAD_MAX ? -1 : 0;
+    int le = up_find_crlf(p, idx + 4);
+
+    if (le < 0) return -1;
+    http = up_parse_status((Str){ (char *)p, le }, h);
+    if (http == 0) return -1;
+    /* 头块 = 状态行之后到最后一个头行 CRLF（含各行 CRLF，不含空行） */
+    hs = h->headers = (Str){ (char *)p + le + 2, idx - le };
+    h->keep_alive = http >= 11;
+    while (up_hdr_next(hs, &off, &nm, &v) == 1) {
+        if (up_ieq(nm, S("Transfer-Encoding"))) {
+            if (up_tok_has(v, S("chunked"))) h->chunked = 1;
+        } else if (up_ieq(nm, S("Content-Length"))) {
+            i64 cl = 0;
+
+            if (!up_parse_dec(v, &cl)) return -1;
+            h->content_length = cl;
+        } else if (up_ieq(nm, S("Connection"))) {
+            if (up_tok_has(v, S("close"))) h->keep_alive = 0;
+            else if (up_tok_has(v, S("keep-alive"))) h->keep_alive = 1;
+        }
+    }
+    if (off < hs.len) return -1;            /* 有坏头行 */
+    if (h->chunked) h->content_length = -1; /* chunked 优先（RFC 7230 3.3.3） */
+    return 1;
+}
+
+/* ---- 请求拼装 ---- */
+
+/* 往 dst[*off..cap) 追加；放不下返回 -1（调用方按 LIMIT 处理） */
+static int up_add(char *dst, int cap, int *off, const char *p, int n)
+{
+    if (n <= 0) return 0;
+    if (*off + n > cap) return -1;
+    memcpy(dst + *off, p, (usize)n);
+    *off += n;
+    return 0;
+}
+
+/* 请求 = 请求行 + 调用方头（原样）+ 补 Host/Content-Length + 空行 + body。
+ * headers 是 "Name: value\r\n" 序列，可以不带最后的空行；已有的不重复补。
+ * 返回写出的字节数，-1 = 放不下。零分配：缓冲由调用方（连接）持有。 */
+int up_req_build(char *dst, int cap, Str method, Str path, Str headers,
+                 Str body, const char *host, int port)
+{
+    char line[UP_HOST_MAX + 24] = { 0 };
+    int off = 0, n = 0;
+
+    if (!dst || cap <= 0 || !host) return -1;
+    if (up_add(dst, cap, &off, method.data, method.len) < 0
+        || up_add(dst, cap, &off, " ", 1) < 0
+        || up_add(dst, cap, &off, path.data, path.len) < 0
+        || up_add(dst, cap, &off, " HTTP/1.1\r\n", 11) < 0) return -1;
+    if (headers.len > 0) {
+        if (up_add(dst, cap, &off, headers.data, headers.len) < 0) return -1;
+        if (headers.data[headers.len - 1] != '\n'
+            && up_add(dst, cap, &off, "\r\n", 2) < 0) return -1;
+    }
+    if (!up_has_hdr(headers, S("Host"))) {
+        n = port == UP_DEF_PORT
+            ? snprintf(line, sizeof line, "Host: %s\r\n", host)
+            : snprintf(line, sizeof line, "Host: %s:%d\r\n", host, port);
+        if (n <= 0 || n >= (int)sizeof line) return -1;
+        if (up_add(dst, cap, &off, line, n) < 0) return -1;
+    }
+    if (body.len > 0 && !up_has_hdr(headers, S("Content-Length"))
+        && !up_has_hdr(headers, S("Transfer-Encoding"))) {
+        n = snprintf(line, sizeof line, "Content-Length: %d\r\n", body.len);
+        if (n <= 0 || n >= (int)sizeof line) return -1;
+        if (up_add(dst, cap, &off, line, n) < 0) return -1;
+    }
+    if (up_add(dst, cap, &off, "\r\n", 2) < 0
+        || up_add(dst, cap, &off, body.data, body.len) < 0) return -1;
+    return off;
+}
+
+/* ---- 测试 ---- */
+
+static char up_test_httpbig[20000];
+
+static int up_test_parse(char *p, UpHead *h)
+{
+    return up_head_parse(p, (int)strlen(p), h);
+}
+
+static int up_test_has(const char *b, const char *nd)
+{
+    return strstr(b, nd) != 0;
+}
+
+/* 视图里的子串可能要越过视图右界，所以按长度比 */
+static int up_test_hasn(const char *p, int n, const char *nd)
+{
+    int m = (int)strlen(nd);
+
+    for (int i = 0; i + m <= n; i++)
+        if (memcmp(p + i, nd, (usize)m) == 0) return 1;
+    return 0;
+}
+
+static int up_test_count(const char *b, const char *nd)
+{
+    int n = (int)strlen(nd), c = 0;
+
+    for (const char *p = b; (p = strstr(p, nd)) != 0; p += n) c++;
+    return c;
+}
+
+test "up_head_parse：200 + CL，status_line/headers 视图正确" {
+    char raw[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                 "Content-Length: 12\r\n\r\n";
+    UpHead h = { 0 };
+
+    UP_T(1, "parse", up_test_parse(raw, &h) == 1 && h.status == 200
+        && h.content_length == 12 && !h.chunked && h.keep_alive);
+    UP_T(2, "线", up_ieq(h.status_line, S("HTTP/1.1 200 OK")));
+    UP_T(3, "头", up_test_hasn(h.headers.data, h.headers.len,
+        "Content-Type: application/json") && up_test_hasn(h.headers.data,
+        h.headers.len, "Content-Length: 12"));
+}
+
+test "up_head_parse：chunked 大小写不敏感且优先于 CL；1xx 空头" {
+    char raw[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked\r\n"
+                 "Content-Length: 99\r\n\r\n";
+    UpHead h = { 0 };
+
+    UP_T(1, "chunked 优先", up_test_parse(raw, &h) == 1 && h.chunked
+        && h.content_length == -1);
+    UP_T(2, "1xx", up_test_parse("HTTP/1.1 100 Continue\r\n\r\n", &h) == 1
+        && h.status == 100 && h.headers.len == 0);
+}
+
+test "up_head_parse：Connection 与 HTTP/1.0 的 keep-alive 默认值" {
+    UpHead h = { 0 };
+
+    UP_T(1, "1.1 close", up_test_parse(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", &h) == 1
+        && !h.keep_alive);
+    UP_T(2, "1.0 ka", up_test_parse(
+        "HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\n\r\n", &h) == 1
+        && h.keep_alive);
+    UP_T(3, "1.0 默认关", up_test_parse("HTTP/1.0 200 OK\r\n\r\n", &h) == 1
+        && !h.keep_alive);
+}
+
+test "up_head_parse：缺状态行/两段/坏 CL/坏头行/半截都失败" {
+    char bad[][48] = {
+        "HTTP/1.1 200\r\n\r\n", "200 OK\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1x\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nNoColonHere\r\n\r\n",
+    };
+    UpHead h = { 0 };
+
+    foreach (int i = 0:4) {
+        UP_T(1, "坏头没拒", up_test_parse(bad[i], &h) == -1);
+    }
+    UP_T(2, "半截应是 0", up_test_parse(
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n", &h) == 0);
+}
+
+test "up_head_parse：17 KiB 头超过上限 → -1" {
+    UpHead h = { 0 };
+    int n = snprintf(up_test_httpbig, sizeof up_test_httpbig,
+                     "HTTP/1.1 200 OK\r\n");
+
+    foreach (int i = 0:800) {
+        n += snprintf(up_test_httpbig + n, sizeof up_test_httpbig - (usize)n,
+                      "X-Pad: 0123456789abcdef\r\n");
+    }
+    UP_T(1, "够长", n > UP_HEAD_MAX);
+    UP_T(2, "超限", up_head_parse(up_test_httpbig, n, &h) == -1);
+}
+
+test "up_req_build：请求行 + 补 Host/CL，已有的不重复" {
+    char out[512] = { 0 };
+    int n = 0;
+
+    n = up_req_build(out, (int)sizeof out, S("POST"),
+                     S("/v1/chat/completions"),
+                     S("Content-Type: application/json\r\n"), S("{}"),
+                     "api.example", 80);
+    UP_T(1, "build", n > 0);
+    UP_T(2, "行", up_test_has(out, "POST /v1/chat/completions HTTP/1.1\r\n"));
+    UP_T(3, "Host", up_test_has(out, "Host: api.example\r\n"));
+    UP_T(4, "CL 只一次", up_test_count(out, "Content-Length:") == 1);
+    UP_T(5, "body", up_test_has(out, "\r\n\r\n{}"));
+    UP_T(6, "放不下要 -1", up_req_build(out, 10, S("GET"), S("/x"), S(""),
+                                        S(""), "h", 80) == -1);
+    memset(out, 0, sizeof out);
+    n = up_req_build(out, (int)sizeof out, S("GET"), S("/x"),
+                     S("Host: h:8080\r\nContent-Length: 2\r\n"), S(""),
+                     "ignored", 8080);
+    UP_T(7, "不重复", n > 0 && up_test_count(out, "Host:") == 1
+        && up_test_count(out, "Content-Length:") == 1);
+    UP_T(8, "空 body 不补 CL", up_req_build(out, (int)sizeof out, S("GET"),
+        S("/"), S(""), S(""), "api.example", 8080) > 0
+        && up_test_count(out, "Content-Length:") == 0);
+}
