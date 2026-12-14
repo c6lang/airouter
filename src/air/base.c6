@@ -1,8 +1,13 @@
 /* air.base：角色、身份、时钟、常量、状态码 —— 全仓唯一「不依赖别人」的模块。
  *
  * 依赖：std.core.types（定宽整数）、std.os.time（时钟）、
- *       std.encoding.random（/dev/urandom）。
+ *       std.encoding.random（/dev/urandom）、<sys/resource.h>（getrlimit）、
+ *       <stdio.h>（读 /proc/meminfo）。
  * 不做：网络、State 读写、日志、任何业务分支。
+ *
+ * 依赖刻意压到最低：**每个 import air.base 的模块都会连带编译本文件的 test
+ * 块**，所以这里多 import 一个 std 模块，就等于把它那批 test（常常写固定的
+ * 临时文件）扩散到全仓、并让 make test 的并行跑互相踩。
  *
  * 为什么随机失败要 abort：`air_rand_bytes` / `air_rand64` 的签名把错误藏掉了
  * （void / u64），而 base 又不许依赖 air.util（util 反过来依赖 base），所以既
@@ -17,8 +22,10 @@
  * `Str email` / `Str *out`：包一层结构体就得处处写 { S("x") }。
  * 宏不跨 import 稳定传递，所以每个用到 S() 的文件都自己写一遍同名同义宏。
  */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 module air.base;
 import std.core.types;
@@ -148,6 +155,141 @@ u64 air_rand64(void)
     return v;
 }
 
+/* ---- 资源上限（只在启动期用，绝不进请求路径） ----
+ *
+ * 为什么直接绑 libc 的 getrlimit/setrlimit，而不是 std.os.resource：那个模块把
+ * 限制种类做成了 `#define RL_NOFILE 7`，而**宏不跨 import**（AGENTS §1），本模块
+ * 既拿不到这个名字也没法把它当参数传；照抄一份 7 就等于在代码里埋魔数（AGENTS
+ * §4）。系统头里的 RLIMIT_NOFILE 是编译器给的，两边后端都有，不存在不同步风险。
+ *
+ * 为什么 RLIM_INFINITY 要折成一个具体上限：软限无上限时读出来是 -1，任何
+ * 「soft/2」「soft-256」的预算算式都会得到负数，进而算出 0 个连接。取 Linux
+ * /proc/sys/fs/nr_open 的默认值当现实上限：再大也开不出来。
+ */
+#define RL_NOFILE_INF 1048576ll
+
+/* /proc/meminfo 单行缓冲。现实里最长的一行不到 40 字节，128 是给未来字段留的
+ * 余量；超长的行会被 read_line 截成多次读，本模块直接跳过（不猜半个数字）。 */
+#define RL_MEM_LINE 128
+
+/* 当前软限。失败或拿不到时返回 0（调用方按「未知」处理，不要当 0 个可用 fd）。 */
+i64 rl_nofile_cur(void)
+{
+    struct rlimit rl = { 0, 0 };
+
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+        return 0;
+    if (rl.rlim_cur == RLIM_INFINITY)
+        return RL_NOFILE_INF;
+    return (i64)rl.rlim_cur;
+}
+
+/* 硬限（软限不可能超过它）。同上：无上限时折成 RL_NOFILE_INF，失败 0。 */
+i64 rl_nofile_hard(void)
+{
+    struct rlimit rl = { 0, 0 };
+
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+        return 0;
+    if (rl.rlim_max == RLIM_INFINITY)
+        return RL_NOFILE_INF;
+    return (i64)rl.rlim_max;
+}
+
+/* 把软限抬到 min(want, 硬限)。1 = 软限现在**真的**达到 want，0 = 没达到
+ * （want 非法 / 被硬限卡住 / setrlimit 失败）。
+ *
+ * 为什么「被硬限卡住」要返回 0 而不是「尽力了就报成功」：调用方拿这个返回值
+ * 决定要不要打「当前软限 X，需要 Y；请设 LimitNOFILE 或 ulimit -n」。bash 的
+ * `ulimit -n 1024` 会把**软硬限一起**降到 1024，这时设置本身是成功的，但进程
+ * 依然只有 1024 个 fd —— 报成功就等于把用户的配置问题藏起来。
+ *
+ * 只升不降：want 不大于当前软限时直接返回成功（含 want 小于软限的情况）——
+ * 降软限没有收益，却会让已经在飞的连接在下一次 accept 时拿到 EMFILE。硬限
+ * 一律不改：那要 root，失败方式还比「软限没抬上去」更难解释。
+ *
+ * 抬不上去**不是致命错误**（容器里常被 LimitNOFILE 卡住），所以这里不 exit、
+ * 不上抛，只把结果交给调用方去告警降级运行。 */
+int rl_nofile_raise(i64 want)
+{
+    struct rlimit rl = { 0, 0 };
+    i64 cur = 0;
+    i64 target = 0;
+
+    if (want <= 0)
+        return 0;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+        return 0;
+    cur = rl.rlim_cur == RLIM_INFINITY ? RL_NOFILE_INF : (i64)rl.rlim_cur;
+    if (cur >= want)
+        return 1;               /* 已经够：不调 setrlimit，绝不降 */
+    target = want;
+    if (rl.rlim_max != RLIM_INFINITY && target > (i64)rl.rlim_max)
+        target = (i64)rl.rlim_max;      /* 硬限是天花板，超了只会 EPERM */
+    rl.rlim_cur = (rlim_t)target;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+        return 0;
+    return rl_nofile_cur() >= want ? 1 : 0;
+}
+
+/* 解析一行 "MemAvailable:<空白><数字>"，成功 1 并写 kB。前缀不匹配返回 0。
+ * 只认这一行：MemFree 是 0 也常见（页缓存全占），拿它当可用内存会疯狂误报。 */
+static int rl_mem_line(Str s, i64 *out)
+{
+    static const char key[] = "MemAvailable:";
+    int klen = (int)sizeof(key) - 1;
+    int i = klen;
+    i64 v = 0;
+    int d = 0;
+
+    if (s.len <= klen || !s.data)
+        return 0;
+    for (i = 0; i < klen; i++)
+        if (s.data[i] != key[i])
+            return 0;
+    i = klen;
+    while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t'))
+        i++;
+    while (i < s.len && s.data[i] >= '0' && s.data[i] <= '9') {
+        /* 上界 1e12 kB 已经远超现实内存；超过就不再累加，防止 i64 溢出 */
+        if (v < 1000000000000ll)
+            v = v * 10 + (s.data[i] - '0');
+        i++;
+        d++;
+    }
+    if (d == 0)
+        return 0;
+    *out = v;
+    return 1;
+}
+
+/* /proc/meminfo 的 MemAvailable（字节）。读不到 / 解析不到返回 0 —— 0 表示
+ * 「不知道」，调用方据此跳过内存预算检查，不要当成「内存是 0」。
+ *
+ * 为什么用 libc 的 fopen/fgets 而不是 std.os.io：那个模块带一批写固定临时文件
+ * （build/std-io-test.txt）的 test 块，import 它就会把那些 test 拖进**每个**
+ * 依赖 base 的模块，`make test` 并行跑时它们抢同一个路径、互相踩（实测这就是
+ * 一次全仓 6 个模块失败的来源）。这里只读一行，fgets 足够。 */
+i64 rl_mem_avail(void)
+{
+    FILE *f = fopen("/proc/meminfo", "rb");
+    char line[RL_MEM_LINE] = { 0 };
+    i64 kb = 0;
+    int n = 0;
+
+    if (!f)
+        return 0;
+    while (fgets(line, RL_MEM_LINE, f)) {
+        n = (int)strlen(line);
+        if (rl_mem_line((Str){ line, n }, &kb)) {
+            fclose(f);
+            return kb * 1024ll;
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
 test "角色解析：三个已知角色都能解析，anon 与未知都失败" {
     if (role_parse(S("user")) != ROLE_USER)
         return err(1, "user");
@@ -238,4 +380,83 @@ test "随机数：rand64 三次采样不全相同（概率性）" {
      * 所以判据用「不全相同」而不是「两两不同」，也不做分布检验。 */
     if (a == b && b == c)
         return err(1, "rand64 三次采样完全相同");
+}
+
+test "fd 软限：能读到正数，硬限不低于软限" {
+    i64 cur = rl_nofile_cur();
+    i64 hard = rl_nofile_hard();
+
+    /* 进程至少有 stdin/stdout/stderr 三把 fd，软限为 0 只可能是 getrlimit
+     * 失败被折成 0 —— 那正是本测试要抓的回归。 */
+    if (cur <= 0)
+        return err(1, "软限读不到（getrlimit 失败？）");
+    if (hard <= 0)
+        return err(2, "硬限读不到（getrlimit 失败？）");
+    if (cur > hard)
+        return err(3, "软限不该超过硬限");
+    if (cur > RL_NOFILE_INF || hard > RL_NOFILE_INF)
+        return err(4, "无上限没被折成 RL_NOFILE_INF");
+}
+
+test "fd 软限：抬到硬限只升不降，没达标要如实返回 0" {
+    i64 before = rl_nofile_cur();
+    i64 hard = rl_nofile_hard();
+    int ok = 0;
+    i64 after = 0;
+
+    if (hard <= 0 || hard < before)
+        return err(1, "硬限应当能读到且不小于软限");
+    ok = rl_nofile_raise(hard);
+    after = rl_nofile_cur();
+    if (after < before)
+        return err(2, "软限被降了");
+    if (after > hard)
+        return err(3, "软限超过硬限");
+    /* 返回值以「读回来的软限」为准：说成功就必须真到位，说失败就必须真没动。
+     * 这样在容器里硬限被冻住的机器上，本测试也不会误报。 */
+    if (ok != (after >= hard))
+        return err(4, "返回值与实际软限不一致");
+    if (!ok)
+        return err(5, "非 root 抬软限到硬限也该允许（除非容器冻住了）");
+    if (!rl_nofile_raise(hard))
+        return err(6, "已经到位时重复抬应当成功（幂等）");
+    /* want 小于当前软限：返回成功但绝不下降 */
+    if (!rl_nofile_raise(after - 1) || rl_nofile_cur() != after)
+        return err(7, "已经够用时不该降软限");
+    /* 非法请求：0 / 负数一律返回 0，不许崩、也不许把软限改坏 */
+    if (rl_nofile_raise(0) != 0 || rl_nofile_raise(-1) != 0)
+        return err(8, "want=0/-1 必须返回 0");
+    if (rl_nofile_cur() < after)
+        return err(9, "非法请求把软限改小了");
+}
+
+test "可用内存：/proc/meminfo 的 MemAvailable 能读成正字节数" {
+    i64 m = rl_mem_avail();
+
+    if (m <= 0)
+        return err(1, "MemAvailable 读不到（/proc 没挂？）");
+    /* 解析错位（把 "kB" 或下一行的数字吃进来）会让值大得离谱：
+     * 2^60 字节 = 1 EiB，任何真实机器的 MemAvailable 都远小于它。 */
+    if (m > 1152921504606846976ll)
+        return err(2, "MemAvailable 数量级不像字节数");
+    /* 一台能跑本项目的机器至少有几 MiB 可用内存 */
+    if (m < 1048576ll)
+        return err(3, "MemAvailable 小于 1 MiB，可疑");
+}
+
+test "可用内存：解析函数只认 MemAvailable 行，脏输入不越界" {
+    i64 v = 0;
+
+    if (!rl_mem_line(S("MemAvailable:   44897212 kB"), &v) || v != 44897212ll)
+        return err(1, "标准行没解析出来");
+    if (!rl_mem_line(S("MemAvailable:1 kB"), &v) || v != 1)
+        return err(2, "空格可以没有");
+    if (rl_mem_line(S("MemFree:        12345 kB"), &v) != 0)
+        return err(3, "MemFree 不是可用内存，不该认");
+    if (rl_mem_line(S("MemAvailable"), &v) != 0)
+        return err(4, "没有冒号和数字的行要拒");
+    if (rl_mem_line(S("MemAvailable:  kB"), &v) != 0)
+        return err(5, "没有数字要拒");
+    if (rl_mem_line(S(""), &v) != 0 || rl_mem_line(S("M"), &v) != 0)
+        return err(6, "空/超短输入要拒");
 }

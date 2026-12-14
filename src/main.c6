@@ -1,21 +1,101 @@
-/* main：解析配置 → app_run。main 里不做逻辑（见 AGENTS §2 的边界表）。
+/* main：解析配置 → 资源预算 → app_run。main 里不做逻辑（AGENTS §2 边界表）。
  *
- * 依赖：air.cfg（配置）、air.app（组装根）、air.util（日志级别）、
- *       air.base（版本号）。
+ * 依赖：air.cfg（配置）、air.base（fd 软限 / 可用内存）、air.timer（deadline
+ *       表容量）、air.app（组装根）、air.util（日志）。
  * 不做：不路由、不鉴权、不碰 State、不建监听 —— 那些都在模块里。
+ *
+ * 启动顺序是固定的，不是随手排的：
+ *   1. 抬 fd 软限：后面的连接预算要按**真实**软限算，所以先抬后算；
+ *   2. 定 deadline 表容量：容量由 max_conns 和 fd 数共同决定，必须在 1 之后；
+ *   3. 内存告警：只是告警，放最后，不许它挡住任何**能跑起来**的启动。
+ * 每一步失败都说清「当前是多少、需要多少、怎么改」——容器里常常只有 stderr
+ * 可看，只说「失败」等于没说。
  */
 #include <stdio.h>
 #include <string.h>
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
 /* 宏不跨 import 稳定传递，给个同值兜底（值与 src/air/base.c6 一致） */
 #ifndef AIR_VERSION
 #define AIR_VERSION "0.1.0"
 #endif
 
+/* 一条连接约 40 KiB（16K 入 + 16K 上游入 + 8K 上游出 + 结构体）。只用来估内存
+ * 告警，不进任何连接数/超时计算。 */
+#define MAIN_CONN_BYTES (40ll * 1024ll)
+#define MAIN_MIB 1048576ll
+
 import air.app;
+import air.base;
 import air.cfg;
+import air.timer;
 import air.util;
 import std.core.types;
+
+/* f".." 产出的是零分配的 const char*（不是 Str 视图），交给 log_emit 得自己
+ * 配长度；拿裸指针当切片用长度会是 0。 */
+static Str main_text(const char *s)
+{
+    return (Str){ (char *)s, s ? (int)strlen(s) : 0 };
+}
+
+static void main_log(int level, const char *msg)
+{
+    air.util.log_emit(level, S("air.main"), main_text(msg));
+}
+
+/* 抬不动软限时的告警。单独成函数只为一个原因：这行要在一行里写全「当前是
+ * 多少、需要多少、怎么改」，而它是用户此时唯一的线索（容器里 stderr 常被
+ * 收集走，多打一行就多一次被截断/丢掉的概率）。 */
+static void main_warn_nofile(i64 want, i64 cur)
+{
+    main_log(1, f"fd 软限抬不到 {want}：当前软限 {cur}，需要 {want}；请设 LimitNOFILE 或 ulimit -n");
+}
+
+/* 启动期的资源预算。1 = 可以继续跑，0 = 关键一步失败（调用方退出）。
+ *
+ * 抬不上去不退出：容器里 LimitNOFILE 常常改不了，按当前软限降级运行（连接数
+ * 被压到软限/2）比「起不来」有用得多。表建不起来也不退出：少了超时是「慢和
+ * 泄漏」，而拒绝启动是「完全不可用」，两害相权取其轻，但必须留 ERROR。 */
+static int main_budget(Cfg *cfg)
+{
+    int m = cfg->max_conns;
+    i64 want = air.cfg.cfg_nofile_want(cfg);
+    i64 c = 0;
+    i64 h = 0;
+    i64 s = 0;
+    i64 mem = 0;
+    i64 nmb = 0;
+    i64 mmb = 0;
+
+    if (!air.base.rl_nofile_raise(want))
+        main_warn_nofile(want, air.base.rl_nofile_cur());
+    c = air.base.rl_nofile_cur();
+    h = air.base.rl_nofile_hard();
+    /* 表容量取 min(max_conns, fd/2)：一条数据面连接要两个 fd（下游 + 上游）。
+     * 容量比连接少，就会有请求永远等不到超时（air.timer 表满即返回失败）。 */
+    s = (i64)m;
+    if (c > 0 && c / 2 < s)
+        s = c / 2;
+    if (s < 16)
+        s = 16;             /* tmr_init_cap 的下限：宁可多 16 槽也不要 0 槽 */
+    if (!air.timer.tmr_init_cap((int)s)) {
+        main_log(0, f"deadline 表建不起来（cap={s}）：超时不会生效");
+        s = 0;
+    }
+    /* 一行预算：max_conns=N nofile=cur/hard timer_slots=M */
+    main_log(2, f"conn budget: max_conns={m} nofile={c}/{h} timer_slots={s}");
+    /* 40 KiB × max_conns 超过可用内存一半就告警：只告警，不阻止启动 —— 真实
+     * RSS 取决于在飞请求数，max_conns 只是上限，卡在这里会误杀小流量部署。 */
+    mem = air.base.rl_mem_avail();
+    if (mem > 0 && (i64)m * MAIN_CONN_BYTES > mem / 2) {
+        nmb = (i64)m * MAIN_CONN_BYTES / MAIN_MIB;
+        mmb = mem / MAIN_MIB;
+        main_log(1, f"内存可能不够：{m} 条连接约需 {nmb} MiB，可用 {mmb} MiB");
+    }
+    return 1;
+}
 
 int main(int argc, char **argv)
 {
@@ -23,7 +103,9 @@ int main(int argc, char **argv)
     int rc = 0;
 
     rc = air.cfg.cfg_parse(argc, argv, &cfg) catch e {
-        fprintf(stderr, "airouter: 启动配置无效（error %d）\n", e.id);
+        /* e.msg 是 err() 带过来的原文（配置错误的取值范围就在里面），
+         * 只报错误码等于让用户去猜 */
+        fprintf(stderr, "airouter: 配置无效（error %d）：%s\n", e.id, e.msg);
         return 2;
     };
     if (rc != 0)
@@ -38,8 +120,11 @@ int main(int argc, char **argv)
     }
     air.util.log_init(cfg.log_level);
     if (cfg.check_only) {
+        /* --check 只校验配置，不抬软限、不建表：校验不该有副作用 */
         printf("airouter %s: 配置 OK（State/Store 校验是 M2）\n", AIR_VERSION);
         return 0;
     }
+    if (!main_budget(&cfg))
+        return 1;
     return air.app.app_run(&cfg);
 }
