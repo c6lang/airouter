@@ -1,0 +1,51 @@
+/* 自动生成：勿手改，改 web/ 后运行 make web-assets（scripts/gen_web_assets.py） */
+#include <string.h>
+module air.web_asset_boot;
+import std.core.types;
+
+static char *web_a0_lines[] = {
+    "H4sIAAAAAAACA9PXUlRwys8vKS4pSixQKDPVM9YzVtDS50rKT6msruUCAMZ97JYfAAAA"
+};
+
+static char *web_a1_lines[] = {
+    "H4sIAAAAAAACA9PXUlRwys8vKS4pSixQKDPVM9YzVtDS5wIARUkm3hgAAAA="
+};
+
+int boot_raw_len(int a)
+{
+    switch (a) {
+    case 0: return 31;
+    case 1: return 24;
+    default: return -1;
+    }
+}
+
+int boot_count(int a)
+{
+    switch (a) {
+    case 0: return (int)(sizeof web_a0_lines / sizeof web_a0_lines[0]);
+    case 1: return (int)(sizeof web_a1_lines / sizeof web_a1_lines[0]);
+    default: return 0;
+    }
+}
+
+char[:] boot_chunk(int a, int i)
+{
+    char *p = 0;
+
+    switch (a) {
+    case 0:
+        if (i >= 0 && i < (int)(sizeof web_a0_lines / sizeof web_a0_lines[0]))
+            p = web_a0_lines[i];
+        break;
+    case 1:
+        if (i >= 0 && i < (int)(sizeof web_a1_lines / sizeof web_a1_lines[0]))
+            p = web_a1_lines[i];
+        break;
+    default:
+        break;
+    }
+    if (!p)
+        return (char[:]){ (char *)0, 0 };
+    return (char[:]){ p, (int)strlen(p) };
+}

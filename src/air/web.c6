@@ -1,0 +1,304 @@
+/* air.web：内嵌 Web UI 静态资源处理器。
+ *
+ * 依赖：air.http（响应写出）、air.util（字符串比较/查找）、
+ *       air.web_assets（生成的内嵌资源表 + gzip/base64 解压加载）、
+ *       std.core.types。
+ * 不做：不做动态文件读取（资源全部编译期内嵌，二进制可单文件分发）、
+ *       不做鉴权（/ui/* 是公开只读资源）、不做缓存协商/ETag。
+ *
+ * 生命周期：web_init 在启动期（app_run 起 worker 前）把所有资源一次性解压
+ * 到静态缓冲，之后请求路径只做查表 + http_reply，零 malloc（AGENTS §0.2.1）。
+ * 初始化失败时 web_ready 保持 0，h_web 统一回 503。
+ */
+#include <stdlib.h>
+#include <string.h>
+
+module air.web;
+import air.http;
+import air.util;
+import air.web_assets;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
+
+/* 槽号由 errbase.def 钉在 0x6115 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* 静态资源上限：清单固定 17 项，留余量；web_init 超限直接失败不越界 */
+#define WEB_ASSET_MAX 32
+
+static char *web_body[WEB_ASSET_MAX];
+static int web_blen[WEB_ASSET_MAX];
+static int web_ready = 0;
+
+/* 启动期一次性加载并解压全部资源；幂等。失败释放已加载项并保持 web_ready=0 */
+int web_init(void)
+{
+    int n = air.web_assets.web_assets_n();
+    int i = 0;
+    int ok = 1;
+
+    if (web_ready)
+        return 0;
+    if (n <= 0 || n > WEB_ASSET_MAX)
+        return -1;
+    for (i = 0; i < n; i++) {
+        char *p = 0;
+        int len = 0;
+
+        if (air.web_assets.web_assets_load(i, &p, &len) != 0
+            || !p || len <= 0) {
+            free(p);
+            ok = 0;
+            break;
+        }
+        web_body[i] = p;
+        web_blen[i] = len;
+    }
+    if (!ok) {
+        for (i = 0; i < WEB_ASSET_MAX; i++) {
+            free(web_body[i]);
+            web_body[i] = 0;
+            web_blen[i] = 0;
+        }
+        return -1;
+    }
+    web_ready = 1;
+    return 0;
+}
+
+/* 已加载资源查询（测试与调试用；越界/未加载给 -1 与空视图）。
+ * 为什么单独导出而不是让测试直接读 static 数组：c6c 多 TU 测试会把模块
+ * 源码按 TU 文本内联，static 各 TU 一份，测试块直接读本地副本会和经全局
+ * 符号绑定的 web_init 看到不同的缓冲。统一走函数就没有这个分叉。 */
+int web_asset_len(int id)
+{
+    if (id < 0 || id >= WEB_ASSET_MAX)
+        return -1;
+    return web_blen[id];
+}
+
+char[:] web_asset_body(int id)
+{
+    if (id < 0 || id >= WEB_ASSET_MAX)
+        return (char[:]){ (char *)0, 0 };
+    return (char[:]){ web_body[id], web_blen[id] };
+}
+
+/* 把 `/`、`/ui`、`/ui/index.html` 归一化成 `/ui/`；拒绝非绝对路径、`..` 与
+ * 任何百分号转义（资源表全是纯 ASCII 字面路径，不解析 URL 编码，宁可 404
+ * 也不做可能绕过的归一化）。命中返回资源 id，否则 -1。 */
+static int web_lookup(StrS path)
+{
+    int i = 0;
+    int n = air.web_assets.web_assets_n();
+
+    if (path.len <= 0 || !path.data)
+        return -1;
+    if (path.data[0] != '/')
+        return -1;
+    for (i = 0; i < path.len; i++) {
+        char ch = path.data[i];
+
+        if (ch == '%')
+            return -1;
+        if (ch == '.' && i + 1 < path.len && path.data[i + 1] == '.')
+            return -1;
+    }
+    if (air.util.str_eq(path, S("/")) || air.util.str_eq(path, S("/ui"))
+        || air.util.str_eq(path, S("/ui/index.html")))
+        path = S("/ui/");
+    for (i = 0; i < n; i++) {
+        if (air.util.str_eq(path, air.web_assets.web_assets_path(i)))
+            return i;
+    }
+    return -1;
+}
+
+/* target 去掉 ?query；空 target 返回空串（handler 按未知路径 404） */
+static StrS web_path_of(StrS target)
+{
+    int q = 0;
+
+    if (target.len <= 0 || !target.data)
+        return S("");
+    q = air.util.str_find_from(target, S("?"), 0);
+    if (q < 0)
+        return target;
+    return (StrS){ target.data, q };
+}
+
+/* ASCII 大小写不敏感子串查找：测试断言用（index 的 doctype 大小写不定） */
+static int web_find_ci(StrS hay, StrS needle)
+{
+    int i = 0;
+    int j = 0;
+
+    if (needle.len <= 0)
+        return 0;
+    if (!hay.data || !needle.data || hay.len < needle.len)
+        return -1;
+    for (i = 0; i + needle.len <= hay.len; i++) {
+        int ok = 1;
+
+        for (j = 0; j < needle.len; j++) {
+            int a = (unsigned char)hay.data[i + j];
+            int b = (unsigned char)needle.data[j];
+
+            if (a >= 'A' && a <= 'Z')
+                a += 'a' - 'A';
+            if (b >= 'A' && b <= 'Z')
+                b += 'a' - 'A';
+            if (a != b) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok)
+            return i;
+    }
+    return -1;
+}
+
+async int h_web(void *conn)
+{
+    HttpConn *c = (HttpConn *)conn;
+    Request *r = 0;
+    StrS path = S("");
+    int id = -1;
+
+    if (!c)
+        return -1;
+    r = air.http.hc_req(c);
+    if (!r)
+        return -1;
+    if (!web_ready)
+        return await air.http.http_reply_error(
+            c, 503, S("web_unavailable"), S("web assets unavailable"));
+    path = web_path_of(r->target);
+    id = web_lookup(path);
+    if (id < 0)
+        return await air.http.http_reply_json(
+            c, 404,
+            S("{\"error\":{\"message\":\"not found\","
+              "\"type\":\"invalid_request_error\"}}"));
+    return await air.http.http_reply(
+        c, 200, air.web_assets.web_assets_ctype(id),
+        (StrS){ web_body[id], web_blen[id] });
+}
+
+test "web_init：加载 17 个资源并解压出非空内容" {
+    int n = 0;
+    int i = 0;
+
+    if (web_init() != 0)
+        return err(1, "web_init 应成功");
+    if (web_init() != 0)
+        return err(2, "web_init 应幂等");
+    n = air.web_assets.web_assets_n();
+    if (n != 17)
+        return err(3, "资源清单应固定 17 项");
+    for (i = 0; i < n; i++) {
+        if (web_asset_len(i) <= 0 || !web_asset_body(i).data)
+            return err(4, "资源应已解压且非空");
+    }
+}
+
+test "web_lookup：归一化与路径穿越拒绝" {
+    int idx = -1;
+    int i = 0;
+
+    if (web_init() != 0)
+        return err(1, "web_init");
+    for (i = 0; i < air.web_assets.web_assets_n(); i++) {
+        StrS p = air.web_assets.web_assets_path(i);
+        StrS ct = air.web_assets.web_assets_ctype(i);
+
+        if (air.util.str_eq(p, S("/ui/"))
+            && air.util.str_prefix(ct, S("text/html")))
+            idx = i;
+    }
+    if (idx < 0)
+        return err(2, "应存在 /ui/ index 资源");
+    if (web_lookup(S("/")) != idx || web_lookup(S("/ui")) != idx
+        || web_lookup(S("/ui/")) != idx
+        || web_lookup(S("/ui/index.html")) != idx)
+        return err(3, "根路径应归一化到 index");
+    if (web_lookup(S("/ui/js/app.js")) < 0)
+        return err(4, "/ui/js/app.js 应命中");
+    if (web_lookup(S("/ui/vendor/bootstrap.min.css")) < 0)
+        return err(5, "bootstrap css 应命中");
+    if (web_lookup(S("/ui/nope")) != -1
+        || web_lookup(S("/ui/../etc/passwd")) != -1
+        || web_lookup(S("/ui/%2e%2e/etc/passwd")) != -1
+        || web_lookup(S("/ui/css/app.css?x=1")) != -1
+        || web_lookup(S("")) != -1
+        || web_lookup(S("relative")) != -1)
+        return err(6, "未知/越界/带 query 路径都应拒绝");
+    if (!air.util.str_eq(web_path_of(S("/ui/css/app.css?x=1")),
+                         S("/ui/css/app.css")))
+        return err(7, "web_path_of 应剥离 query");
+    if (web_lookup(web_path_of(S("/ui/css/app.css?x=1"))) < 0)
+        return err(8, "剥离 query 后应命中");
+    if (web_path_of(S("")).len != 0)
+        return err(9, "空 target 应返回空串");
+}
+
+test "web 资源：Content-Type 与关键内容" {
+    int n = 0;
+    int i = 0;
+    int j = 0;
+    int seen_html = 0;
+    int seen_css = 0;
+    int seen_js = 0;
+
+    if (web_init() != 0)
+        return err(1, "web_init");
+    n = air.web_assets.web_assets_n();
+    for (i = 0; i < n; i++) {
+        StrS p = air.web_assets.web_assets_path(i);
+        StrS ct = air.web_assets.web_assets_ctype(i);
+        StrS body = web_asset_body(i);
+
+        if (!air.util.str_prefix(p, S("/ui/")))
+            return err(2, "资源路径应以 /ui/ 开头");
+        for (j = 0; j < i; j++) {
+            if (air.util.str_eq(p, air.web_assets.web_assets_path(j)))
+                return err(3, "资源路径应唯一");
+        }
+        if (air.util.str_eq(p, S("/ui/"))) {
+            if (!air.util.str_prefix(ct, S("text/html")))
+                return err(4, "index 应为 text/html");
+            if (web_find_ci(body, S("<!doctype html")) < 0
+                && web_find_ci(body, S("<html")) < 0)
+                return err(5, "index 应含 doctype/html");
+            seen_html = 1;
+        }
+        if (air.util.str_eq(p, S("/ui/vendor/bootstrap.min.css"))) {
+            if (web_find_ci(body, S("Bootstrap")) < 0)
+                return err(6, "bootstrap.min.css 应含 Bootstrap");
+        }
+        if (air.util.str_eq(p, S("/ui/vendor/bootstrap.bundle.min.js"))) {
+            if (web_find_ci(body, S("Bootstrap")) < 0)
+                return err(7, "bootstrap.bundle.min.js 应含 Bootstrap");
+        }
+        if (air.util.str_prefix(p, S("/ui/css/"))) {
+            if (air.util.str_find_from(ct, S("text/css"), 0) < 0)
+                return err(8, "css 资源 ctype 应含 text/css");
+            seen_css = 1;
+        }
+        if (air.util.str_prefix(p, S("/ui/js/"))) {
+            if (air.util.str_find_from(ct, S("text/javascript"), 0) < 0)
+                return err(9, "js 资源 ctype 应含 text/javascript");
+            seen_js = 1;
+        }
+    }
+    if (!seen_html || !seen_css || !seen_js)
+        return err(10, "html/css/js 资源都应存在");
+}

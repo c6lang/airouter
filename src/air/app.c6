@@ -1,6 +1,6 @@
 /* air.app：组装根 —— 连接循环 + 路由 switch + 优雅退出。
  *
- * 依赖：air.{base,cfg,util,http,state,auth,openai,mcp,cluster}。
+ * 依赖：air.{base,cfg,util,http,state,auth,openai,mcp,cluster,web}。
  * 不做：不含业务分支（转发在 air.openai、JSON-RPC 在 air.mcp、鉴权在
  *       air.auth）、不做 worker 数规划（在 air.cluster）。
  *
@@ -49,6 +49,7 @@ import air.mcp;
 import air.openai;
 import air.state;
 import air.util;
+import air.web;
 import std.core.atomic;
 import std.core.types;
 
@@ -73,7 +74,7 @@ enum Error {
 enum AppRoute {
     APP_RT_NONE = 0, APP_RT_HEALTHZ, APP_RT_READYZ, APP_RT_METRICS,
     APP_RT_VERSION, APP_RT_LOGIN, APP_RT_MCP, APP_RT_ADMIN_MCP,
-    APP_RT_CHAT, APP_RT_RESPONSES, APP_RT_MODELS
+    APP_RT_CHAT, APP_RT_RESPONSES, APP_RT_MODELS, APP_RT_WEB
 };
 
 static const char APP_OK[] = "{\"ok\":true}";
@@ -299,6 +300,9 @@ static int app_route_of(StrS path)
         return APP_RT_RESPONSES;
     if (air.util.str_eq(path, S("/v1/models")))
         return APP_RT_MODELS;
+    if (air.util.str_eq(path, S("/")) || air.util.str_eq(path, S("/ui"))
+        || air.util.str_prefix(path, S("/ui/")))
+        return APP_RT_WEB;
     return APP_RT_NONE;
 }
 
@@ -394,7 +398,7 @@ static async int app_handle(void *hp)
      * 请求直接 503 draining，不进入上游转发。 */
     if (air.cluster.cluster_is_draining() && rt != APP_RT_HEALTHZ
         && rt != APP_RT_READYZ && rt != APP_RT_METRICS
-        && rt != APP_RT_VERSION) {
+        && rt != APP_RT_VERSION && rt != APP_RT_WEB) {
         (void)await http_reply_error(c, 503, S("draining"),
                                      S("server is draining"));
         return app_keep_alive(c) ? 1 : 0;
@@ -410,6 +414,7 @@ static async int app_handle(void *hp)
     case APP_RT_CHAT: rc = await air.openai.h_chat(c); break;
     case APP_RT_RESPONSES: rc = await air.openai.h_responses(c); break;
     case APP_RT_MODELS: rc = await air.openai.h_models(c); break;
+    case APP_RT_WEB: rc = await air.web.h_web(c); break;
     default: rc = -1; break;
     }
     if (rc < 0) {
@@ -710,6 +715,8 @@ int app_run(Cfg *cfg)
 
     if (!cfg)
         return 1;
+    if (air.web.web_init() != 0)
+        fprintf(stderr, "airouter: 警告：Web UI 资源加载失败，/ui/* 回 503\n");
     n = air.cluster.cluster_workers_effective(cfg->workers);
     if (n < 1)
         n = 1;
@@ -952,6 +959,18 @@ test "方法允许表：GET/POST 各守一边，未知路径 404" {
         return err(10, "未知路径 POST 也 404");
     if (app_route_of(S("/nope")) != APP_RT_NONE)
         return err(11, "route none");
+    if (app_route_of(S("/")) != APP_RT_WEB
+        || app_route_of(S("/ui")) != APP_RT_WEB
+        || app_route_of(S("/ui/")) != APP_RT_WEB
+        || app_route_of(S("/ui/js/app.js")) != APP_RT_WEB
+        || app_route_of(S("/ui/../x")) != APP_RT_WEB)
+        return err(12, "WEB 路由匹配");
+    if (app_method_gate(S("GET"), S("/ui/")) != 0)
+        return err(13, "GET /ui/ 应放行");
+    if (app_method_gate(S("POST"), S("/ui/")) != 405)
+        return err(14, "POST /ui/ 应 405");
+    if (app_method_gate(S("GET"), S("/")) != 0)
+        return err(15, "GET / 应放行");
 }
 
 test "连接上限：cluster 原子计数按 max 准入，归还配对不变负" {

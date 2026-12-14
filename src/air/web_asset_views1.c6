@@ -1,0 +1,71 @@
+/* 自动生成：勿手改，改 web/ 后运行 make web-assets（scripts/gen_web_assets.py） */
+#include <string.h>
+module air.web_asset_views1;
+import std.core.types;
+
+static char *web_a7_lines[] = {
+    "H4sIAAAAAAACA9PXUkguLlbQ0ufSKy1OLaqu5QIAVDuFPxIAAAA="
+};
+
+static char *web_a10_lines[] = {
+    "H4sIAAAAAAACA9PXUkguLlbQ0ufSS60oyMkvSi2qruUCACf8hP4WAAAA"
+};
+
+static char *web_a13_lines[] = {
+    "H4sIAAAAAAACA9PXUsgqVtDS59LXVyjLTC0v1i0tTi3iAgD9zZqTFwAAAA=="
+};
+
+static char *web_a16_lines[] = {
+    "H4sIAAAAAAACA9PXUsgqVtDS59LXVyjLTC0v1k2tKMjJL0ot4gIANVEj8BsAAAA="
+};
+
+int views1_raw_len(int a)
+{
+    switch (a) {
+    case 7: return 18;
+    case 10: return 22;
+    case 13: return 23;
+    case 16: return 27;
+    default: return -1;
+    }
+}
+
+int views1_count(int a)
+{
+    switch (a) {
+    case 7: return (int)(sizeof web_a7_lines / sizeof web_a7_lines[0]);
+    case 10: return (int)(sizeof web_a10_lines / sizeof web_a10_lines[0]);
+    case 13: return (int)(sizeof web_a13_lines / sizeof web_a13_lines[0]);
+    case 16: return (int)(sizeof web_a16_lines / sizeof web_a16_lines[0]);
+    default: return 0;
+    }
+}
+
+char[:] views1_chunk(int a, int i)
+{
+    char *p = 0;
+
+    switch (a) {
+    case 7:
+        if (i >= 0 && i < (int)(sizeof web_a7_lines / sizeof web_a7_lines[0]))
+            p = web_a7_lines[i];
+        break;
+    case 10:
+        if (i >= 0 && i < (int)(sizeof web_a10_lines / sizeof web_a10_lines[0]))
+            p = web_a10_lines[i];
+        break;
+    case 13:
+        if (i >= 0 && i < (int)(sizeof web_a13_lines / sizeof web_a13_lines[0]))
+            p = web_a13_lines[i];
+        break;
+    case 16:
+        if (i >= 0 && i < (int)(sizeof web_a16_lines / sizeof web_a16_lines[0]))
+            p = web_a16_lines[i];
+        break;
+    default:
+        break;
+    }
+    if (!p)
+        return (char[:]){ (char *)0, 0 };
+    return (char[:]){ p, (int)strlen(p) };
+}

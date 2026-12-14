@@ -44,7 +44,7 @@ MODULES := $(shell $(C6C) list 2>/dev/null | tail -n +2 | grep '^src/air/')
 
 .PHONY: all debug release-native toolchain toolchain-c99 check lint test \
         test-debug release release-c99 link-audit e2e bench package install \
-        env doctor list clean run help
+        env doctor list clean run help web-assets web-assets-check
 
 all: debug
 
@@ -61,8 +61,17 @@ toolchain:
 toolchain-c99:
 	@bash scripts/toolchain_check.sh --c99 "$(C6C)"
 
+## web-assets：把 web/ 下的前端资源 gzip+base64 生成到 src/air/web_asset_*.c6
+## 与 src/air/web_assets.c6（生成物入库，二进制单文件分发不依赖 web/）。
+web-assets:
+	$(PYTHON) scripts/gen_web_assets.py
+
+## web-assets-check：只校验生成物与 web/ 是否一致，不写文件（test 门禁用）
+web-assets-check:
+	$(PYTHON) scripts/gen_web_assets.py --check
+
 ## debug：c6c 原生后端并行编译（-j $(JOBS)），产出 build/airouter
-debug: toolchain
+debug: toolchain web-assets
 	@echo "并行度 JOBS=$(JOBS)（nproc=$(NPROC)，上限 16）"
 	$(C6C) build -j $(JOBS)
 
@@ -81,7 +90,7 @@ lint:
 ## 逐模块跑是因为单个 -test 进程有 512 个 test 块上限（含 import 进来的
 ## std 模块），超过就悄悄丢弃后面的；逐模块是「当编译器用」，不拿工程锁，
 ## 所以可以安全并行。撞上限的模块会被脚本显式点名。
-test: toolchain lint
+test: toolchain lint web-assets-check
 	@echo "并行度 JOBS=$(JOBS)（nproc=$(NPROC)，上限 16）"
 	$(C6C) test
 	@JOBS=$(JOBS) bash scripts/test_parallel.sh
@@ -93,7 +102,7 @@ test-debug: test
 ## 默认交付与性能门禁走这条（构建快、产物约 2.7 MB）。
 ## c6c 工程的产物固定写 build/airouter，这里再拷一份到 build/airouter-release
 ## （link-audit 要两个文件都在；debug 下次会按 profile=dev 指纹重编）。
-release: toolchain
+release: toolchain web-assets
 	@echo "并行度 JOBS=$(JOBS)（nproc=$(NPROC)，上限 16）"
 	$(C6C) build --release -j $(JOBS)
 	@cp -f $(OUT) $(REL) && echo "release 产物：$(REL)"

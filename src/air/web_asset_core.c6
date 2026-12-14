@@ -1,0 +1,82 @@
+/* 自动生成：勿手改，改 web/ 后运行 make web-assets（scripts/gen_web_assets.py） */
+#include <string.h>
+module air.web_asset_core;
+import std.core.types;
+
+static char *web_a2_lines[] = {
+    "H4sIAAAAAAACA7NRTMlPLqksSFXIKMnNsbOBkEn5KZV2NimZZQqZKbZKiQUFSnY2+kAukIRI6YPV",
+    "cQEA8gEA4T4AAAA="
+};
+
+static char *web_a3_lines[] = {
+    "H4sIAAAAAAACA9PXUkguLlbQ0ufSSywoqK7lAgDsHJ0QEQAAAA=="
+};
+
+static char *web_a4_lines[] = {
+    "H4sIAAAAAAACA9PXUsgqVtDS59LXV0jJz+UCAGUPVOsQAAAA"
+};
+
+static char *web_a5_lines[] = {
+    "H4sIAAAAAAACA9PXUsgqVtDS59LXV0gsyOQCAB7enK8QAAAA"
+};
+
+static char *web_a6_lines[] = {
+    "H4sIAAAAAAACA9PXUsgqVtDS59LXV0gsKOACAAZ3nDQQAAAA"
+};
+
+int core_raw_len(int a)
+{
+    switch (a) {
+    case 2: return 62;
+    case 3: return 17;
+    case 4: return 16;
+    case 5: return 16;
+    case 6: return 16;
+    default: return -1;
+    }
+}
+
+int core_count(int a)
+{
+    switch (a) {
+    case 2: return (int)(sizeof web_a2_lines / sizeof web_a2_lines[0]);
+    case 3: return (int)(sizeof web_a3_lines / sizeof web_a3_lines[0]);
+    case 4: return (int)(sizeof web_a4_lines / sizeof web_a4_lines[0]);
+    case 5: return (int)(sizeof web_a5_lines / sizeof web_a5_lines[0]);
+    case 6: return (int)(sizeof web_a6_lines / sizeof web_a6_lines[0]);
+    default: return 0;
+    }
+}
+
+char[:] core_chunk(int a, int i)
+{
+    char *p = 0;
+
+    switch (a) {
+    case 2:
+        if (i >= 0 && i < (int)(sizeof web_a2_lines / sizeof web_a2_lines[0]))
+            p = web_a2_lines[i];
+        break;
+    case 3:
+        if (i >= 0 && i < (int)(sizeof web_a3_lines / sizeof web_a3_lines[0]))
+            p = web_a3_lines[i];
+        break;
+    case 4:
+        if (i >= 0 && i < (int)(sizeof web_a4_lines / sizeof web_a4_lines[0]))
+            p = web_a4_lines[i];
+        break;
+    case 5:
+        if (i >= 0 && i < (int)(sizeof web_a5_lines / sizeof web_a5_lines[0]))
+            p = web_a5_lines[i];
+        break;
+    case 6:
+        if (i >= 0 && i < (int)(sizeof web_a6_lines / sizeof web_a6_lines[0]))
+            p = web_a6_lines[i];
+        break;
+    default:
+        break;
+    }
+    if (!p)
+        return (char[:]){ (char *)0, 0 };
+    return (char[:]){ p, (int)strlen(p) };
+}
