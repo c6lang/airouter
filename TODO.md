@@ -255,7 +255,7 @@ monitor 验收后才合并（worker 从不跑 git）。
 | `[sub-002]` | M1a base / cfg | src/air/base.c6、cfg.c6 | ✅ 已合并（31+90 test） |
 | `[sub-003]` | M1b util（strmap/JSON 快扫/日志） | src/air/util.c6 | ✅ 已合并（50 test） |
 | `[sub-004]` | M2b store / store_redis | src/air/store.c6、store_redis.c6 | ✅ 已合并（272+100 test） |
-| `[sub-005]` | M10a 基准：C6 吞吐靶子 + hey 压测脚本 | bench/ | 🚧 进行中（qwen4-35b，独占槽位） |
+| `[sub-005]` | M10a 基准（第一版） | bench/ | ❌ 已丢弃（qwen 1.5h 只留 13 行 README） |
 | `[sub-006]` | M2a state / state_json | src/air/state.c6、state_json.c6 | 🚧 进行中 |
 | `[sub-007]` | M5 http 解析/写出 | src/air/http.c6 | ✅ 已合并（104 test，1200 行顶格） |
 | `[sub-008]` | M9a timer 超时线程 | src/air/timer.c6 | ✅ 已合并（98 test） |
@@ -264,12 +264,16 @@ monitor 验收后才合并（worker 从不跑 git）。
 | `[sub-012]` | M6a up 上游 HTTP 客户端 + 连接池（明文） | src/air/up.c6 | 🚧 进行中 |
 | `[sub-013]` | M6b 异步 TLS（新模块 air.tlsa） | src/air/tlsa.c6、c6c.yaml、errbase.def | 🚧 进行中 |
 | `[sub-014]` | M10b e2e 框架 + python 假上游（重派） | tests/e2e.py、tests/fake_upstream.py | 🚧 进行中（默认模型） |
+| `[sub-015]` | M10a 基准（重派）：C6 吞吐靶子 + hey 脚本 | bench/ | 🚧 进行中（默认 profile = deepseek-v4.1-flash） |
 
 依赖链（下一批派工顺序）：`sub-006` → M3(auth)/M4(reg)/M6(up) 并行 →
 M8a(admin，需 M3) → M7(openai，需 M5+M6+M4) → M9b(cluster/app 接线) → M10c(门禁)。
 
 本轮已知阻塞：
 
+- **默认 profile 就是 DeepSeek 官方 `deepseek-v4.1-flash`**：`~/.dsh/settings.yaml`
+  里新加的 `ds-flash` 只是一个**独立 provider 条目**，要重启才进 profile 列表；
+  想用官方 flash 不必等它——不指定 `profile` 派工即可。
 - **`qwen4-35b` 只能单并发**：并行派两个 qwen worker，第二个会被饿死（`sub-010`
   等 `sub-005` 的槽位等了 1 小时，`tests/` 一个字没写）。规则：**同时只派一个
   qwen worker**，其余走默认模型。
