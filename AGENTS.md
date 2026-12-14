@@ -67,6 +67,13 @@ C6 的强项是**语言级**的：错误传播、清理、容器、协程、模�
    一律脱敏；热路径默认不打日志（只计数）。
 10. **不许把 `true/false` 当布尔**：C6 用 `int`，1/0；JSON 读出用
     `get_bool`，写出用 `true`/`false` 字面量。
+11. **不许用 `Str` 当工程里的类型名**：C6 的 `import` 是**文本包含、声明向后
+    泄漏**，而 `std/text/str.c6` 里有 `struct Str`。一旦你的 TU 同时见到它和
+    工程的 `typedef char[:] Str`，std 那边的 `self->s` 会被判成「`char[:]` 没有
+    成员 s」，整条 import 链编不过。工程的切片别名一律叫 **`StrS`**
+    （`S("...")` 宏不变）。已因此踩过三次：`std/net/tlsrec`、`std/net/quictls`、
+    `std/data/json`。同理，新增的工程类型别名都加项目前缀（`AirXxx` / `XxxS`），
+    不要占用标准库可能用到的短名字。
 
 ### 0.3 每个新模块的自查（缺一条不算完成）
 
