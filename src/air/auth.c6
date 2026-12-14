@@ -115,8 +115,7 @@ static u64 auth_fnv1a(StrS s)
 }
 static void auth_ident_reset(Identity *id)
 {
-    if (!id)
-        return;
+    if (!id) return;
     memset(id, 0, sizeof *id);
     id->kind = IDENT_NONE; id->role = ROLE_ANON;
     id->email = S(""); id->key_prefix = S("");
@@ -127,16 +126,14 @@ static void auth_ident_reset(Identity *id)
  * 非法或不足 32 字节返回 -1（CONFIG §2.1 要求解出 >= 32 字节）。 */
 static int auth_secret_key(State *st, char *out, int cap)
 {
-    int n = 0;
-    if (!st || !out || cap <= 0) return -1;
+    int n = 0; if (!st || !out || cap <= 0) return -1;
     n = std.encoding.base64.b64_decode(st->auth.jwt_secret, out, cap);
     if (n < 32) return -1;
     return n;
 }
 static int auth_role_of(User *u, int *role)
 {
-    int r = 0;
-    if (!u || !role) return 0;
+    int r = 0; if (!u || !role) return 0;
     r = air.base.role_parse(u->role);
     if (r < 0) return 0;
     *role = r;
@@ -162,8 +159,7 @@ int!error auth_md5_hex(StrS alt, StrS pwd, char *out33)
 /* 口令校验：每用户盐优先，空则回退全局 alt；比较走常数时间 */
 int auth_password_ok(User *u, StrS global_alt, StrS pwd)
 {
-    char hex[33] = { 0 }; StrS alt = S("");
-    int rc = 0;
+    char hex[33] = { 0 }; StrS alt = S(""); int rc = 0;
     if (!u || !u->enabled) return 0;
     alt = u->pwd_alt.len > 0 ? u->pwd_alt : global_alt;
     rc = auth_md5_hex(alt, pwd, hex) catch e {
@@ -306,8 +302,7 @@ static int auth_jwt_payload_parse(StrS pay, struct AuthClaims *c)
     Json doc = { 0 };
     Json *root = 0;
     Json *v = 0;
-    StrS s = S("");
-    if (!c || !pay.data || pay.len <= 0) return 0;
+    StrS s = S(""); if (!c || !pay.data || pay.len <= 0) return 0;
     memset(c, 0, sizeof *c);
     doc = pa->json_parse((struct Str){ pay }) catch e { return 0; };
     root = &doc;
@@ -469,7 +464,8 @@ static void auth_cache_put(State *st, StrS token, const u8 *th,
 
 /* 验签入口：先查每 worker 缓存；命中仍复查 exp 与用户 enabled/role。
  * 缓存未命中才做完整 HMAC 验签与 claims 校验。 */
-int auth_verify_jwt(State *st, StrS token, Identity *out)
+/* static 实现供本 TU 单测共享同一张缓存表；外部符号在多 TU 下只绑最后包含者 */
+static int auth_verify_jwt_tu(State *st, StrS token, Identity *out)
 {
     u8 th[32] = { 0 };
     struct AuthCacheEnt *e = 0;
@@ -492,6 +488,10 @@ int auth_verify_jwt(State *st, StrS token, Identity *out)
     if (!auth_verify_full(st, token, out)) return 0;
     auth_cache_put(st, token, th, out);
     return 1;
+}
+int auth_verify_jwt(State *st, StrS token, Identity *out)
+{
+    return auth_verify_jwt_tu(st, token, out);
 }
 
 /* ---- API Key ---- */
@@ -516,8 +516,7 @@ int auth_key_lookup(State *st, StrS bearer, Identity *out)
     char hex[65] = { 0 };
     ApiKey *k = 0;
     User *u = 0;
-    int ki = 0, ui = 0, role = 0; i64 now_ms = 0;
-    StrS prefix = S("");
+    int ki = 0, ui = 0, role = 0; i64 now_ms = 0; StrS prefix = S("");
     if (!st || !out || bearer.len <= 0) return 0;
     auth_ident_reset(out);
     if (!auth_key_shape_ok(bearer)) return 0;
@@ -569,15 +568,19 @@ int auth_allow(const Identity *id, int need_role)
     return id->role >= need_role ? 1 : 0;
 }
 
-void auth_cache_flush(void)
+/* 同上：本 TU 单测 flush 自己的缓存表，外部入口仍供 cluster 调 */
+static void auth_cache_flush_tu(void)
 {
     struct AuthCacheEnt *tab = auth_cache_tab();
-    int i = 0;
-    if (!tab) return;
+    int i = 0; if (!tab) return;
     for (i = 0; i < AUTH_CACHE_SLOTS; i++) {
         tab[i].used = 0;
         tab[i].email_len = 0;
     }
+}
+void auth_cache_flush(void)
+{
+    auth_cache_flush_tu();
 }
 
 /* ---- 登录限速（节点内内存近似） ---- */
@@ -588,8 +591,7 @@ void auth_cache_flush(void)
 static int auth_login_gate(StrS email, int action, i64 now_ms)
 {
     struct AuthLoginBucket *tab = auth_login_tab();
-    u64 h = 0;
-    int i = 0, idx = 0;
+    u64 h = 0; int i = 0, idx = 0;
     if (!tab) return 0;
     if (action == 3) {
         for (i = 0; i < AUTH_LOGIN_BUCKETS; i++) {
@@ -670,8 +672,7 @@ static void auth_login_build(State *st, StrS body, Buf *out, int *status)
     if (!st || !out) { *status = 500; return; }
     if (!auth_login_parse(body, email, (int)sizeof email, &elen, pwd,
                           (int)sizeof pwd, &plen)) return;
-    email_s = (StrS){ email, elen };
-    pwd_s = (StrS){ pwd, plen };
+    email_s = (StrS){ email, elen }; pwd_s = (StrS){ pwd, plen };
     now_ms = air.base.air_now_ms();
     if (!auth_login_gate(email_s, 0, now_ms)) { *status = 429; return; }
     ui = air.state.state_find_user(st, email_s);
@@ -752,7 +753,7 @@ async int h_login(void *conn)
 #define AUTH_CHK(c, n, m) do { if (!(c)) return err(n, m); } while (0)
 static void auth_t_reset_all(void)
 {
-    auth_cache_flush();
+    auth_cache_flush(); auth_cache_flush_tu();
     auth_login_reset();
 }
 
@@ -760,8 +761,7 @@ static void auth_t_reset_all(void)
 static int auth_t_one_user(State *st, User *u, StrS *uk, char *email,
                            char *role, int enabled, i64 uid)
 {
-    int rc = 0;
-    memset(st, 0, sizeof *st);
+    int rc = 0; memset(st, 0, sizeof *st);
     memset(u, 0, sizeof *u);
     st->version = 1; st->auth.jwt_issuer = S("airouter");
     st->auth.jwt_ttl_s = 86400; st->auth.jwt_secret = S(AUTH_T_SECRET);
@@ -1066,6 +1066,7 @@ test "auth_identify：无头 0、Bearer JWT/key 成功 1、坏凭证 -1" {
              7, "坏 JWT/key 应 -1");
 }
 test "令牌缓存：命中不重验签、flush 后失效、命中仍复查 exp/用户" {
+    /* 打本 TU 的 static 入口：多 TU 下外部符号与这里不是同一张缓存表 */
     State st = { 0 }; User u = { 0 };
     StrS uk[1] = { S("") }, t = S(""); Identity id = { 0 };
     Buf tok = { 0, 0, 0 }; int idx = 0;
@@ -1077,23 +1078,23 @@ test "令牌缓存：命中不重验签、flush 后失效、命中仍复查 exp/
     defer air.util.buf_free(&tok);
     try auth_mint_jwt(&st, &u, &tok);
     t = air.util.buf_str(&tok);
-    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 1, 2, "首次验签应通过");
+    AUTH_CHK(auth_verify_jwt_tu(&st, t, &id) == 1, 2, "首次验签应通过");
     idx = (int)(auth_fnv1a(t) & AUTH_CACHE_MASK);
     AUTH_CHK(auth_cache_tab()[idx].used, 3, "缓存应已写入");
     st.auth.jwt_secret = S("bad-secret");
-    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 1, 4, "缓存命中不该重验签");
-    auth_cache_flush();
-    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 0, 5, "flush 后必须重新验签并失败");
+    AUTH_CHK(auth_verify_jwt_tu(&st, t, &id) == 1, 4, "缓存命中不该重验签");
+    auth_cache_flush_tu();
+    AUTH_CHK(auth_verify_jwt_tu(&st, t, &id) == 0, 5, "flush 后必须重新验签并失败");
     st.auth.jwt_secret = S(AUTH_T_SECRET);
-    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 1, 6, "恢复密钥后应通过");
+    AUTH_CHK(auth_verify_jwt_tu(&st, t, &id) == 1, 6, "恢复密钥后应通过");
     idx = (int)(auth_fnv1a(t) & AUTH_CACHE_MASK);
     auth_cache_tab()[idx].exp_ms = air.base.air_now_ms() - 120000;
     st.auth.jwt_secret = S("bad-secret");
-    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 0, 7, "缓存命中仍须校验 exp");
+    AUTH_CHK(auth_verify_jwt_tu(&st, t, &id) == 0, 7, "缓存命中仍须校验 exp");
     st.auth.jwt_secret = S(AUTH_T_SECRET);
-    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 1, 8, "重新验签并填充缓存");
+    AUTH_CHK(auth_verify_jwt_tu(&st, t, &id) == 1, 8, "重新验签并填充缓存");
     u.enabled = 0; u.uid = 99;
-    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 0, 9, "命中仍查 enabled/uid");
+    AUTH_CHK(auth_verify_jwt_tu(&st, t, &id) == 0, 9, "命中仍查 enabled/uid");
 }
 test "h_login 端到端：假 HttpConn 正确口令 200 并拿到可验签 token" {
     State st = { 0 }; User u = { 0 };
