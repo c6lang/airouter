@@ -480,3 +480,36 @@ sub-047+sub-045）；**在飞** admin(M8a) / 多 worker(sub-038+048) / up_http(s
   不现实（direct 是预生成响应的零分配靶子）；生产环境上游 RTT 占主导。M10c 要给出
   两口径：①loopback CPU 开销（信息性）②注入 5-10ms 上游时延的真实 RTT 门禁
   （ratio 预期 ≥0.95），并把方法/数字写进 docs/BENCH.md。
+
+## 20. 2026-12-15 最终交付状态（v0.1.0）
+
+**验收全绿**（master `ada1226` 后）：
+
+- `make toolchain` → `TOOLCHAIN: ok c6c 0.7.0 + rt v2 (epoll)`；
+- `make lint`（22 文件 ≤1200 行 / 函数 ≤80 / 行宽 ≤88 / 无 tab / 无 asm）、
+  `make check` rc=0；
+- `JOBS=16 make test`：工程级单进程 `c6c test` **375 test / 0 failure** +
+  逐模块并行 `test_parallel` **21 模块 / 0 失败**；
+- `python3 tests/e2e.py`：**PASS 19 / FAIL 0 / SKIP 0**（version/check/liveness/
+  healthz/bootstrap/login-bad/login-ok/admin-create-user/admin-create-key/
+  mcp-tools-list/mcp-call-list/mcp-unknown-op/chat-nonstream/chat-stream/failover/
+  neg-404/neg-401/neg-413/cluster-two-nodes）；
+- `JOBS=16 make debug` / `make release`：native 静态 ELF **5,363,848 字节**（~0.55 s）；
+  `make release-c99`：**453 s / 5,512,552 字节**静态 ELF（无 NEEDED / 无 INTERP；
+  C99 4 worker 冒烟：7 线程 / 4 LISTEN / 全端点 200 / login 200 / chat 200 /
+  hey 19,631 rps 39,346×200 0 bad / SIGTERM 退出 0；`e2e --bin` 19/19 PASS）；
+- `make bench`：直连自测 ~80.9k rps；真实 RTT 门禁（4 worker + 5ms 上游时延，
+  c=64/128/256，L=5/10ms）ratio **0.9986–1.0064 ≥ 0.95 → GATE PASS**；
+  loopback CPU 口径（信息性）：1v1 chat 6.3k / 4v4 28.4k vs 直连 81.9k / 193.3k
+  （direct 是零分配预生成响应靶子，proxy 纯开销占比如实记录在 BENCH §3）。
+
+**关键事实 / 后续接手注意**：
+
+- c6 仓已提交：`7099dcb`(C99 async) `d20c026`(SrcFile 去重) `09b26aa`(每线程 rt)
+  `93be675`(缓存键含 rt 哈希) `5d1c88a`(await 临时任务 destroy) `9e98233`(rt 块容量+env)；
+  `rt.c6` 已装回 `/home/winger/c6/c6c/lib/rt.c6`；`c6c/build/c6c` 已重装（备份
+  `c6c.bak-await` 等）。
+- 本版未实现项见 `docs/MCP.md` §6 与 DESIGN §13（MCP session-id 回显 / 429 -32029 /
+  admin.stats/usage/cluster.nodes/probe/state.reload / user.models/usage / 审计持久化 /
+  provider delete force / usage 快照落盘）。
+- 会话重启切官方供应商：`source ~/ds.conf && exec dsh`（本会话仍走 opencode 中转）。
