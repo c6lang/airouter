@@ -36,7 +36,7 @@ import std.core.types;
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 #endif
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* JSON-RPC 2.0 标准错误码（协议层；业务错误走 air.opreg 的 CODE 字符串） */
 enum RpcError {
@@ -78,7 +78,7 @@ static int mw_putn(struct Mw *w, const char *p, int n)
     return w->bad;
 }
 
-static int mw_put(struct Mw *w, Str s)
+static int mw_put(struct Mw *w, StrS s)
 {
     return mw_putn(w, s.data, s.len);
 }
@@ -96,7 +96,7 @@ static int mw_puti(struct Mw *w, i64 v)
 }
 
 /* JSON 字符串（带引号）。转义规则复用 air.util.json_escape_into */
-static int mw_putj(struct Mw *w, Str s)
+static int mw_putj(struct Mw *w, StrS s)
 {
     char esc[MCP_ESC] = { 0 };
     int i = 0;
@@ -105,7 +105,7 @@ static int mw_putj(struct Mw *w, Str s)
         int chunk = s.len - i;
         int n = 0;
         if (chunk > MCP_CHUNK) chunk = MCP_CHUNK;
-        n = air.util.json_escape_into((Str){ s.data + i, chunk }, esc,
+        n = air.util.json_escape_into((StrS){ s.data + i, chunk }, esc,
                                       (int)sizeof esc);
         if (n < 0) {
             if (w) w->bad = 1;
@@ -122,7 +122,7 @@ static int mw_putj(struct Mw *w, Str s)
 
 /* id 原样回显：数字、字符串、null 都照抄原文（9007199254740993 不会变成 …992）；
  * 缺 id 按协议回 null（通知不写响应，走不到这里）。 */
-static int!error mcp_emit_err(Buf *out, Str idraw, int code, Str msg)
+static int!error mcp_emit_err(Buf *out, StrS idraw, int code, StrS msg)
 {
     struct Mw w = { out, 0 };
     mw_put(&w, S("{\"jsonrpc\":\"2.0\",\"id\":"));
@@ -135,7 +135,7 @@ static int!error mcp_emit_err(Buf *out, Str idraw, int code, Str msg)
 }
 
 /* result 是常量 JSON（initialize / ping / tools/list）或操作表的输出 */
-static int!error mcp_emit_result(Buf *out, Str idraw, Str json)
+static int!error mcp_emit_result(Buf *out, StrS idraw, StrS json)
 {
     struct Mw w = { out, 0 };
     mw_put(&w, S("{\"jsonrpc\":\"2.0\",\"id\":"));
@@ -147,7 +147,7 @@ static int!error mcp_emit_result(Buf *out, Str idraw, Str json)
 }
 
 /* tools/call 的 result：content[0].text 是紧凑 JSON，业务错误时是 "CODE: msg" */
-static int!error mcp_emit_content(Buf *out, Str idraw, Str text, int is_err)
+static int!error mcp_emit_content(Buf *out, StrS idraw, StrS text, int is_err)
 {
     struct Mw w = { out, 0 };
     mw_put(&w, S("{\"jsonrpc\":\"2.0\",\"id\":"));
@@ -162,7 +162,7 @@ static int!error mcp_emit_content(Buf *out, Str idraw, Str text, int is_err)
 /* ---- tools/call ---------------------------------------------------- */
 
 /* 业务错误正文 "CODE: msg"：写进临时 Buf，省掉定长拼接与截断 */
-static int!error mcp_biz_text(Buf *b, int code, Str msg)
+static int!error mcp_biz_text(Buf *b, int code, StrS msg)
 {
     struct Mw w = { b, 0 };
     mw_put(&w, air.opreg.op_code_name(code));
@@ -173,21 +173,21 @@ static int!error mcp_biz_text(Buf *b, int code, Str msg)
 }
 
 /* 1 = 成功已写，0 = 业务错误已写（isError:true），-1 = 协议错误（-32602） */
-static int!error mcp_tools_call(Buf *out, Str params, Str idraw,
+static int!error mcp_tools_call(Buf *out, StrS params, StrS idraw,
                                 const Ident *id, int admin_side)
 {
     char name[40] = { 0 };
     Buf inner = { 0, 0, 0 };
     Buf text = { 0, 0, 0 };
     OpFail fl = { 0, 0, { 0 } };
-    Str nm = S("");
-    Str args = S("");
+    StrS nm = S("");
+    StrS args = S("");
     int n = 0;
     int rc = 0;
     if (params.len <= 0) return -1;
     if ((n = air.opreg.jsk_str(params, S("name"), name, (int)sizeof name)) <= 0)
         return -1;
-    nm = (Str){ name, n };
+    nm = (StrS){ name, n };
     /* arguments 必须是对象（e2e 对这条也是 -32602） */
     if (air.opreg.jsk_span(params, S("arguments"), &args)) {
         if (args.len < 2 || args.data[0] != '{') return -1;
@@ -207,7 +207,7 @@ static int!error mcp_tools_call(Buf *out, Str params, Str idraw,
     if (fl.code != 0) {
         try air.util.buf_init(&text, 0);
         defer air.util.buf_free(&text);
-        try mcp_biz_text(&text, fl.code, (Str){ fl.msg, fl.n });
+        try mcp_biz_text(&text, fl.code, (StrS){ fl.msg, fl.n });
         try mcp_emit_content(out, idraw, air.util.buf_str(&text), 1);
         return 0;
     }
@@ -217,14 +217,14 @@ static int!error mcp_tools_call(Buf *out, Str params, Str idraw,
 
 /* ---- 方法与常量 ---------------------------------------------------- */
 
-static Str MCP_INIT_RESULT = S(
+static StrS MCP_INIT_RESULT = S(
     "{\"protocolVersion\":\"2025-06-18\","
     "\"capabilities\":{\"tools\":{\"listChanged\":false}},"
     "\"serverInfo\":{\"name\":\"airouter\",\"version\":\"" MCP_VERSION "\"}}");
 
 /* tools/list 恒定的 4 个元工具：形状固定，所以只列定义、不引用 OPS——加操作不
  * 需要动这里。 */
-static Str MCP_TOOLS_RESULT = S(
+static StrS MCP_TOOLS_RESULT = S(
     "{\"tools\":["
     "{\"name\":\"api.version\","
     "\"description\":\"服务与操作表版本：ops_total/ops_visible/state_version\","
@@ -248,7 +248,7 @@ static Str MCP_TOOLS_RESULT = S(
     "]}");
 
 /* 1 = 有响应体已写；0 = 通知类（调用方回 204） */
-static int!error mcp_route(Str method, Str params, Str idraw, const Ident *id,
+static int!error mcp_route(StrS method, StrS params, StrS idraw, const Ident *id,
                            int admin_side, Buf *out)
 {
     int rc = 0;
@@ -277,12 +277,12 @@ static int!error mcp_route(Str method, Str params, Str idraw, const Ident *id,
 }
 
 /* 1 = 有响应体已写；0 = 通知类；-1 = 无法处理 */
-static int!error mcp_run(Str req, const Ident *id, int admin_side, Buf *out)
+static int!error mcp_run(StrS req, const Ident *id, int admin_side, Buf *out)
 {
     char mb[48] = { 0 };
-    Str idraw = S("");
-    Str params = S("");
-    Str tmp = S("");
+    StrS idraw = S("");
+    StrS params = S("");
+    StrS tmp = S("");
     int n = 0;
     if (!air.opreg.jsk_valid(req)) {
         try mcp_emit_err(out, S(""), RPC_PARSE, S("parse error"));
@@ -291,7 +291,7 @@ static int!error mcp_run(Str req, const Ident *id, int admin_side, Buf *out)
     if (air.opreg.jsk_span(req, S("id"), &tmp)) idraw = tmp;
     /* 这里兼做「顶层必须是对象」的检查：数组/标量取不到 jsonrpc，回 -32600 */
     if ((n = air.opreg.jsk_str(req, S("jsonrpc"), mb, (int)sizeof mb)) <= 0
-        || !air.util.str_eq((Str){ mb, n }, S("2.0"))) {
+        || !air.util.str_eq((StrS){ mb, n }, S("2.0"))) {
         try mcp_emit_err(out, idraw, RPC_INVALID_REQUEST,
                          S("jsonrpc must be 2.0"));
         return 1;
@@ -303,12 +303,12 @@ static int!error mcp_run(Str req, const Ident *id, int admin_side, Buf *out)
     air.opreg.jsk_span(req, S("params"), &params);
     /* 通知（无 id）不写响应：rc=0 让调用方回 204 */
     if (idraw.len <= 0) return 0;
-    return (try mcp_route((Str){ mb, n }, params, idraw, id, admin_side != 0, out));
+    return (try mcp_route((StrS){ mb, n }, params, idraw, id, admin_side != 0, out));
 }
 
 /* 控制面唯一入口（纯函数、不碰网络）：air.http 接上后由 h_mcp 调用。id 为 0 或
  * out 为 0 属于调用方错误，直接 -1（400）；其余都有响应体。 */
-int mcp_dispatch(Str req, const Ident *id, int admin_side, Buf *out)
+int mcp_dispatch(StrS req, const Ident *id, int admin_side, Buf *out)
 {
     if (!out || !id || !req.data || req.len <= 0) return -1;
     return mcp_run(req, id, admin_side, out) catch e {
@@ -343,7 +343,7 @@ struct McpT {
     /* 内层文本要放得下 api.list 的整页（25 行 × 约 130 字节），512 不够 */
     char inner[4096];
     char tb[160];
-    Str in;
+    StrS in;
     Ident id;
     int rc;
 };
@@ -364,7 +364,7 @@ static void mt_begin(int role)
 }
 
 /* 发一次请求；rc==1 时 out 里是响应体 */
-static int!error mt_run(Str req, int side)
+static int!error mt_run(StrS req, int side)
 {
     /* 每个请求从空缓冲开始：同一块里连发几次时不能读到上一条响应 */
     air.util.buf_reset(&T.out);
@@ -373,7 +373,7 @@ static int!error mt_run(Str req, int side)
 }
 
 /* 发一次 tools/call（arguments 是原始 JSON 文本） */
-static int!error mt_tc(Str tool, Str args, int side)
+static int!error mt_tc(StrS tool, StrS args, int side)
 {
     Buf req = { 0, 0, 0 };
     struct Mw w = { &req, 0 };
@@ -388,13 +388,13 @@ static int!error mt_tc(Str tool, Str args, int side)
     return (try mt_run(air.util.buf_str(&req), side));
 }
 
-static Str mt_body(void)
+static StrS mt_body(void)
 {
     return air.util.buf_str(&T.out);
 }
 
 /* 整个响应体里有没有这段子串（信封断言用；结构化断言走下面几个） */
-static int mt_has(Str needle)
+static int mt_has(StrS needle)
 {
     return air.util.str_find_from(mt_body(), needle, 0) >= 0;
 }
@@ -402,15 +402,15 @@ static int mt_has(Str needle)
 /* JSON-RPC error.code；没有 error 回 0 */
 static int mt_err(void)
 {
-    Str e = S("");
+    StrS e = S("");
     i64 v = 0;
     if (!air.opreg.jsk_span(mt_body(), S("error"), &e)) return 0;
     return air.opreg.jsk_int(e, S("code"), &v) ? (int)v : -1;
 }
 
-static Str mt_result(void)
+static StrS mt_result(void)
 {
-    Str r = S("");
+    StrS r = S("");
     air.opreg.jsk_span(mt_body(), S("result"), &r);
     return r;
 }
@@ -423,17 +423,17 @@ static int mt_iserr(void)
 
 /* content[0].text 解码进 T.inner；T.in 指向它（不校验是不是 JSON：业务错误的
  * 正文是 "CODE: msg"） */
-static Str mt_text(void)
+static StrS mt_text(void)
 {
-    Str con = S("");
-    Str c0 = S("");
+    StrS con = S("");
+    StrS c0 = S("");
     int n = 0;
     T.in = S("");
     if (!air.opreg.jsk_span(mt_result(), S("content"), &con)) return S("");
     if (!air.opreg.jsk_at(con, 0, &c0)) return S("");
     n = air.opreg.jsk_str(c0, S("text"), T.inner, (int)sizeof T.inner);
     if (n < 0) return S("");
-    T.in = (Str){ T.inner, n };
+    T.in = (StrS){ T.inner, n };
     return T.in;
 }
 
@@ -446,11 +446,11 @@ static int!error mt_inner(void)
 }
 
 /* 内层顶层 key 的字符串值（解码进 T.tb） */
-static Str mt_get(char *key)
+static StrS mt_get(char *key)
 {
     int n = air.opreg.jsk_str(T.in, air.opreg.jb_z2s(key), T.tb,
                               (int)sizeof T.tb);
-    return n < 0 ? S("") : (Str){ T.tb, n };
+    return n < 0 ? S("") : (StrS){ T.tb, n };
 }
 
 static int mt_num(char *key, int want)
@@ -463,27 +463,27 @@ static int mt_num(char *key, int want)
 /* 内层顶层数组的元素个数 */
 static int mt_cnt(char *key)
 {
-    Str a = S("");
+    StrS a = S("");
     if (!air.opreg.jsk_span(T.in, air.opreg.jb_z2s(key), &a)) return -1;
     return air.opreg.jsk_at(a, -1, 0);
 }
 
 /* 内层 ops[i] 里某个字段的字符串值（用 T.tb，一行里别调两次） */
-static Str mt_row(int i, char *key)
+static StrS mt_row(int i, char *key)
 {
-    Str a = S("");
-    Str r = S("");
+    StrS a = S("");
+    StrS r = S("");
     int n = 0;
     if (!air.opreg.jsk_span(T.in, S("ops"), &a)) return S("");
     if (!air.opreg.jsk_at(a, i, &r)) return S("");
     n = air.opreg.jsk_str(r, air.opreg.jb_z2s(key), T.tb, (int)sizeof T.tb);
-    return n < 0 ? S("") : (Str){ T.tb, n };
+    return n < 0 ? S("") : (StrS){ T.tb, n };
 }
 
 /* 内层顶层 key 的原始 span（input_schema 这种嵌套结构用） */
-static Str mt_span(Str key)
+static StrS mt_span(StrS key)
 {
-    Str v = S("");
+    StrS v = S("");
     air.opreg.jsk_span(T.in, key, &v);
     return v;
 }
@@ -537,7 +537,7 @@ test "id 原样回显：数字 / 字符串 / null / 大整数" {
 }
 
 test "tools/list：恰好 4 个元工具，api.call 有 op/args schema" {
-    Str ti = S("");
+    StrS ti = S("");
     mt_begin(ROLE_SUPERADMIN);
     try mt_run(S("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"), 1);
     CHK(T.rc == 1, 1, "tools/list 应该有响应体");
@@ -643,9 +643,9 @@ test "可见性：端点对 + 角色两道门" {
 }
 
 test "api.describe：形状齐全；未知/缺 op/不可见都回 NOTFOUND" {
-    Str in = S("");
-    Str ps = S("");
-    Str arr = S("");
+    StrS in = S("");
+    StrS ps = S("");
+    StrS arr = S("");
     mt_begin(ROLE_SUPERADMIN);
     try mt_tc(S("api.describe"), S("{\"op\":\"admin.bind\"}"), 1);
     CHK(mt_iserr() == 0, 1, "describe 应该成功");
@@ -656,7 +656,7 @@ test "api.describe：形状齐全；未知/缺 op/不可见都回 NOTFOUND" {
     in = mt_span(S("input_schema"));
     CHK(in.len > 2, 6, "缺 input_schema");
     CHK(air.opreg.jsk_str(in, S("type"), T.tb, (int)sizeof T.tb) == 6
-        && air.util.str_eq((Str){ T.tb, 6 }, S("object")), 7, "schema.type");
+        && air.util.str_eq((StrS){ T.tb, 6 }, S("object")), 7, "schema.type");
     air.opreg.jsk_span(in, S("required"), &arr);
     CHK(air.opreg.jsk_at(arr, -1, 0) == 2, 8, "bind 有 2 个必填");
     air.opreg.jsk_span(in, S("properties"), &ps);

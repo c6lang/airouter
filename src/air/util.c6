@@ -22,7 +22,7 @@ import std.core.types;
 /* 一行日志的栈缓冲；超过就截断补 "..."，宁可丢尾巴也不在日志路径分配 */
 #define UTIL_LOG_MAX 512
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x6101 */
 enum Error {
@@ -41,7 +41,7 @@ struct StrMap {
     int *slots;
     int cap;
     int n;
-    Str *keys;
+    StrS *keys;
     int nkeys;
 };
 
@@ -118,7 +118,7 @@ int!error buf_put(Buf *b, const void *src, int n)
     return 0;
 }
 
-int!error buf_puts(Buf *b, Str s)
+int!error buf_puts(Buf *b, StrS s)
 {
     if (s.len < 0)
         return err(INVAL, "buf: negative len");
@@ -142,16 +142,16 @@ void buf_reset(Buf *b)
         b->len = 0;
 }
 
-Str buf_str(Buf *b)
+StrS buf_str(Buf *b)
 {
     if (!b || !b->p)
         return S("");
-    return (Str){ b->p, b->len };
+    return (StrS){ b->p, b->len };
 }
 
 /* ---- 字符串视图操作：全部零分配 ---- */
 
-int str_eq(Str a, Str b)
+int str_eq(StrS a, StrS b)
 {
     if (a.len != b.len)
         return 0;
@@ -163,7 +163,7 @@ int str_eq(Str a, Str b)
 }
 
 /* ASCII 大小写不敏感比较（HTTP 头名/方法名用） */
-int str_ieq(Str a, Str b)
+int str_ieq(StrS a, StrS b)
 {
     int i = 0;
 
@@ -188,7 +188,7 @@ int str_ieq(Str a, Str b)
 }
 
 /* 常数时间比较（AGENTS §0.2.8）：长度公开，逐字节异或累加，不短路 */
-int str_eq_ct(Str a, Str b)
+int str_eq_ct(StrS a, StrS b)
 {
     unsigned int diff = 0;
     int i = 0;
@@ -205,7 +205,7 @@ int str_eq_ct(Str a, Str b)
     return diff == 0 ? 1 : 0;
 }
 
-int str_prefix(Str s, Str p)
+int str_prefix(StrS s, StrS p)
 {
     if (p.len <= 0)
         return 1;
@@ -221,7 +221,7 @@ static int util_space(char c)
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-Str str_trim(Str s)
+StrS str_trim(StrS s)
 {
     int lo = 0;
     int hi = s.len;
@@ -232,14 +232,14 @@ Str str_trim(Str s)
         lo++;
     while (hi > lo && util_space(s.data[hi - 1]))
         hi--;
-    return (Str){ s.data + lo, hi - lo };
+    return (StrS){ s.data + lo, hi - lo };
 }
 
 /* 从 from 开始找 needle；返回下标，找不到 -1。naive 扫描对短头字段够快，
  * 真热路径（找 \\r\\n\\r\\n）由 air.http 自己的状态机负责。
  * from 越界/负数都归一：负数当 0，超过长度返回 -1（空 needle 例外：它是
  * 「可以在这个位置插入」的意思，from <= len 就返回 from）。 */
-int str_find_from(Str s, Str needle, int from)
+int str_find_from(StrS s, StrS needle, int from)
 {
     int i = 0;
 
@@ -258,9 +258,9 @@ int str_find_from(Str s, Str needle, int from)
 /* 十进制整数（可带 +/-，允许前后空白）。成功 *ok=1，失败 *ok=0 且返回 0。
  * 返回值是 int（冻结签名），超出 int 范围一律按溢出处理：静默截断会让调用方
  * 拿到一个「看起来合法」的错数字，比报错更糟。 */
-int str_to_i64(Str s, int *ok)
+int str_to_i64(StrS s, int *ok)
 {
-    Str t = str_trim(s);
+    StrS t = str_trim(s);
     int i = 0;
     int neg = 0;
     int any = 0;
@@ -328,7 +328,7 @@ static int util_hexval(char c)
 }
 
 /* 十六进制 -> 字节；返回字节数。奇数长度/非法字符/放不下返回 -1（一个字节都不写） */
-int hex_decode(Str s, void *out, int cap)
+int hex_decode(StrS s, void *out, int cap)
 {
     u8 *dst = (u8 *)out;
     int i = 0;
@@ -355,7 +355,7 @@ int hex_decode(Str s, void *out, int cap)
  */
 
 /* FNV-1a 64：纯算术，无分配。选它是因为 5 行就能写完且对短 ASCII 键分布好 */
-static u64 strmap_hash(Str s)
+static u64 strmap_hash(StrS s)
 {
     u64 h = 0xcbf29ce484222325;
     int i = 0;
@@ -397,7 +397,7 @@ void strmap_free(StrMap *m)
 
 /* keys 指向长生命周期内存（State Arena），本结构不拥有、不拷贝、不 free；
  * 唯一分配是 slots 这一块 int 数组，加载期一次，查询路径零分配。 */
-int!error strmap_build(StrMap *m, Str *keys, int nkeys)
+int!error strmap_build(StrMap *m, StrS *keys, int nkeys)
 {
     int cap = 0;
     int i = 0;
@@ -445,7 +445,7 @@ int!error strmap_build(StrMap *m, Str *keys, int nkeys)
 }
 
 /* 命中返回 keys 下标，未命中 -1；探测上限 cap 次，即使表被外部写坏也不会死循环 */
-int strmap_get(StrMap *m, Str key)
+int strmap_get(StrMap *m, StrS key)
 {
     int mask = 0;
     int slot = 0;
@@ -474,7 +474,7 @@ int strmap_get(StrMap *m, Str key)
 /* b[i] 是开引号时返回闭引号后一位；未闭合/截断 -1。
  * 反斜杠一律跳过一个字节，所以 \" 不会提前收尾、\\ 也不会把后一个引号
  * 当转义；\uXXXX 的后 4 位是普通 ASCII，只要 X 不是引号就不会误判。 */
-static int util_json_str_end(Str b, int i)
+static int util_json_str_end(StrS b, int i)
 {
     if (i < 0 || i >= b.len || b.data[i] != '"')
         return -1;
@@ -496,7 +496,7 @@ static int util_json_str_end(Str b, int i)
 /* 跳过一个 JSON 值（含嵌套对象/数组），返回其后下标；截断返回 -1。
  * 只做括号配平 + 字符串跳过，不做语义校验：目标是「别把嵌套里的同名 key
  * 当成顶层 key」，不是当校验器（校验走 std.data.json）。 */
-static int util_json_skip_value(Str b, int i)
+static int util_json_skip_value(StrS b, int i)
 {
     int depth = 0;
     int start = i;
@@ -542,7 +542,7 @@ static int util_json_skip_value(Str b, int i)
 /* 在顶层找 key，成功时把值原文区间 [*vs,*ve)（含引号）交回，否则 0。
  * 形状不对/截断一律 0：调用方只关心「有没有这个 key」，报文坏掉由后续的
  * 全量解析或上游报错去管，这里绝不许越界。 */
-static int util_json_top(Str b, Str key, int *vs, int *ve)
+static int util_json_top(StrS b, StrS key, int *vs, int *ve)
 {
     int i = 0;
 
@@ -581,7 +581,7 @@ static int util_json_top(Str b, Str key, int *vs, int *ve)
             return 0;
         /* 键按原文比较：转义过的键（"\u006dodel"）不匹配。刻意的 —— 数据面
          * 只认字面 key，解码分支留给温路径的 std.data.json。 */
-        if (str_eq((Str){ b.data + ks, ke - ks - 1 }, key)) {
+        if (str_eq((StrS){ b.data + ks, ke - ks - 1 }, key)) {
             *vs = i;
             *ve = vend;
             return 1;
@@ -600,7 +600,7 @@ static int util_json_top(Str b, Str key, int *vs, int *ve)
 /* 顶层 "key":"值" → 1，*out 是 body 内部的视图：不含两侧引号，但**转义保持
  * 原样**（拿到的是报文原文，需要解码的调用方自己解）。未找到/类型不是字符串
  * → 0。不分配、不改 body。 */
-int json_scan_str(Str body, Str key, Str *out)
+int json_scan_str(StrS body, StrS key, StrS *out)
 {
     int vs = 0;
     int ve = 0;
@@ -612,22 +612,22 @@ int json_scan_str(Str body, Str key, Str *out)
     if (ve - vs < 2 || body.data[vs] != '"')
         return 0;               /* 如 "stream":1，别把数字当字符串 */
     if (out)
-        *out = (Str){ body.data + vs + 1, ve - vs - 2 };
+        *out = (StrS){ body.data + vs + 1, ve - vs - 2 };
     return 1;
 }
 
 /* 顶层 "key":true/false → 1；"true"（字符串）、1、缺失一律 0 */
-int json_scan_bool(Str body, Str key, int *out)
+int json_scan_bool(StrS body, StrS key, int *out)
 {
     int vs = 0;
     int ve = 0;
-    Str v = S("");
+    StrS v = S("");
 
     if (out)
         *out = 0;
     if (!util_json_top(body, key, &vs, &ve))
         return 0;
-    v = (Str){ body.data + vs, ve - vs };
+    v = (StrS){ body.data + vs, ve - vs };
     if (str_eq(v, S("true"))) {
         if (out)
             *out = 1;
@@ -639,7 +639,7 @@ int json_scan_bool(Str body, Str key, int *out)
 }
 
 /* 把 raw 转义进 dst（不含引号）；返回写入字节数（不含 NUL），放不下 -1 */
-int json_escape_into(Str raw, char *dst, int cap)
+int json_escape_into(StrS raw, char *dst, int cap)
 {
     int i = 0;
     int o = 0;
@@ -704,7 +704,7 @@ static int util_log_level = 2;   /* 未 init 按 info（AGENTS：热路径默认
 static int util_log_warned = 0;  /* 非法级别只吵一次，避免启动期刷屏 */
 
 /* 往栈缓冲追加，满了置 *trunc 并停下；lim 已经给 "..." 和 '\n' 留好位置 */
-static int util_log_add(char *dst, int o, int lim, Str s, int *trunc)
+static int util_log_add(char *dst, int o, int lim, StrS s, int *trunc)
 {
     int i = 0;
 
@@ -747,7 +747,7 @@ static int util_log_num(char *dst, int o, int lim, i64 v)
 }
 
 /* 0=err 1=warn 2=info 3=debug；脱敏是调用方的责任（密钥不许传进来） */
-void log_emit(int level, Str mod, Str msg)
+void log_emit(int level, StrS mod, StrS msg)
 {
     static const char lc[4] = { 'E', 'W', 'I', 'D' };
     char buf[UTIL_LOG_MAX] = { 0 };
@@ -779,9 +779,9 @@ void log_emit(int level, Str mod, Str msg)
 
 /* error|err / warn / info / debug → 0..3；空串按 info 不告警（未配置是常态），
  * 其它非法值退回 info 并告警一次 —— 静默忽略拼错的级别会让人以为开了 debug。 */
-void log_init(Str level)
+void log_init(StrS level)
 {
-    Str lv = str_trim(level);
+    StrS lv = str_trim(level);
 
     if (lv.len == 0) {
         util_log_level = 2;
@@ -844,7 +844,7 @@ test "Buf 加固：负长度、非法字节、长度溢出都要拒绝" {
     int rc = 0;
 
     try buf_init(&b, 0);
-    rc = buf_puts(&b, (Str){ 0, -1 }) catch e {
+    rc = buf_puts(&b, (StrS){ 0, -1 }) catch e {
         if (e.id != INVAL)
             return err(1, "负长度该报 INVAL");
         return 0;
@@ -893,7 +893,7 @@ test "str_eq / str_ieq / str_eq_ct / str_prefix / str_trim" {
 }
 
 test "str_find_from / hex 往返 / 边界" {
-    Str hay = S("a::b::c");
+    StrS hay = S("a::b::c");
     u8 raw[4] = { 0xde, 0xad, 0xbe, 0xef };
     char hex[16] = { 0 };
     u8 back[4] = { 0 };
@@ -908,9 +908,9 @@ test "str_find_from / hex 往返 / 边界" {
         || str_find_from(hay, S("a"), 9) != -1)
         return err(3, "from 越界");
     if (str_find_from(hay, S(""), 2) != 2 || str_find_from(hay, S(""), 8) != -1
-        || str_find_from((Str){ 0, 0 }, S(""), 0) != 0)
+        || str_find_from((StrS){ 0, 0 }, S(""), 0) != 0)
         return err(4, "空 needle");
-    if (hex_encode(raw, 4, hex, 16) != 8 || !str_eq((Str){ hex, 8 }, S("deadbeef")))
+    if (hex_encode(raw, 4, hex, 16) != 8 || !str_eq((StrS){ hex, 8 }, S("deadbeef")))
         return err(5, "hex_encode");
     if (hex_decode(S("DEADBEEF"), back, 4) != 4 || back[0] != 0xde || back[3] != 0xef)
         return err(6, "hex 往返");
@@ -920,7 +920,7 @@ test "str_find_from / hex 往返 / 边界" {
     if (hex_decode(S("abc"), small, 4) != -1 || hex_decode(S("zz"), small, 4) != -1
         || hex_decode(S("deadbeef"), small, 3) != -1
         || hex_decode(S("de"), small, 0) != -1
-        || hex_decode((Str){ 0, 2 }, small, 4) != -1
+        || hex_decode((StrS){ 0, 2 }, small, 4) != -1
         || hex_decode(S(""), small, 4) != 0)
         return err(8, "hex_decode 加固");
 }
@@ -949,7 +949,7 @@ test "str_to_i64 加固：空白 / 符号 / 溢出边界" {
 
 test "strmap：空表与单 key（命中 / 未命中）" {
     StrMap m = { 0, 0, 0, 0, 0 };
-    Str keys[1] = { S("gpt-4o") };
+    StrS keys[1] = { S("gpt-4o") };
 
     try strmap_build(&m, 0, 0);
     if (m.cap != 0 || m.slots != 0 || m.n != 0)
@@ -971,7 +971,7 @@ test "strmap：空表与单 key（命中 / 未命中）" {
 test "strmap：1000 个 key 全命中" {
     int n = 1000;
     char *raw = (char *)malloc((usize)n * 5);
-    Str *keys = (Str *)malloc((usize)n * sizeof(Str));
+    StrS *keys = (StrS *)malloc((usize)n * sizeof(StrS));
     StrMap m = { 0, 0, 0, 0, 0 };
     int i = 0;
 
@@ -982,7 +982,7 @@ test "strmap：1000 个 key 全命中" {
         raw[i * 5 + 1] = (char)('0' + i / 100);
         raw[i * 5 + 2] = (char)('0' + (i / 10) % 10);
         raw[i * 5 + 3] = (char)('0' + i % 10);
-        keys[i] = (Str){ raw + i * 5, 4 };
+        keys[i] = (StrS){ raw + i * 5, 4 };
     }
     try strmap_build(&m, keys, n);
     if (m.n != n || m.cap < n * 2)
@@ -1001,21 +1001,21 @@ test "strmap：FNV 同槽碰撞靠线性探测区分" {
     StrMap m = { 0, 0, 0, 0, 0 };
     char k1[8] = { 'q', '0', 0, 0, 0, 0, 0, 0 };
     char k2[8] = { 'q', '0', 0, 0, 0, 0, 0, 0 };
-    Str keys[2] = { S(""), S("") };
-    Str cand = S("0123456789abcdefghijklmnopqrstuvwxyz");
+    StrS keys[2] = { S(""), S("") };
+    StrS cand = S("0123456789abcdefghijklmnopqrstuvwxyz");
     u64 want = 0;
     int i = 0;
     int j = 0;
     int found = 0;
 
-    keys[0] = (Str){ k1, 2 };
+    keys[0] = (StrS){ k1, 2 };
     want = strmap_hash(keys[0]) & (u64)7;   /* nkeys=2 → cap=8，掩码 7 */
     /* 手工挑「低 3 位同槽」的第二把 key：在 36*36 个候选里搜，必找到 */
     for (i = 0; i < 36 && !found; i++) {
         for (j = 0; j < 36 && !found; j++) {
             k2[1] = cand.data[i];
             k2[2] = cand.data[j];
-            keys[1] = (Str){ k2, 3 };
+            keys[1] = (StrS){ k2, 3 };
             if ((strmap_hash(keys[1]) & (u64)7) == want
                 && !str_eq(keys[0], keys[1]))
                 found = 1;
@@ -1031,7 +1031,7 @@ test "strmap：FNV 同槽碰撞靠线性探测区分" {
 
 test "strmap：重复 key / 坏参数必须报错" {
     StrMap m = { 0, 0, 0, 0, 0 };
-    Str keys[3] = { S("alice"), S("bob"), S("alice") };
+    StrS keys[3] = { S("alice"), S("bob"), S("alice") };
     int rc = strmap_build(&m, keys, 3) catch e {
         return e.id == INVAL ? 0 : err(1, "重复 key 该报 INVAL");
     };
@@ -1049,7 +1049,7 @@ test "strmap：重复 key / 坏参数必须报错" {
 
 test "strmap：free 幂等，free 之后不崩也查不到" {
     StrMap m = { 0, 0, 0, 0, 0 };
-    Str keys[2] = { S("a"), S("b") };
+    StrS keys[2] = { S("a"), S("b") };
 
     try strmap_build(&m, keys, 2);
     if (strmap_get(&m, S("b")) != 1)
@@ -1064,8 +1064,8 @@ test "strmap：free 幂等，free 之后不崩也查不到" {
 }
 
 test "json_scan_str：普通请求体 + 前后空白" {
-    Str body = S("  {  \"model\" : \"gpt-4o\" , \"n\":1 }  ");
-    Str v = S("");
+    StrS body = S("  {  \"model\" : \"gpt-4o\" , \"n\":1 }  ");
+    StrS v = S("");
 
     if (json_scan_str(body, S("model"), &v) != 1)
         return err(1, "没找到");
@@ -1080,7 +1080,7 @@ test "json_scan_str：普通请求体 + 前后空白" {
 }
 
 test "json_scan_str：嵌套里的同名 key 不能误匹配" {
-    Str v = S("");
+    StrS v = S("");
 
     if (json_scan_str(S("{\"a\":{\"model\":\"nested\"},\"model\":\"top\"}"),
                       S("model"), &v) != 1 || !str_eq(v, S("top")))
@@ -1093,7 +1093,7 @@ test "json_scan_str：嵌套里的同名 key 不能误匹配" {
 }
 
 test "json_scan_str：值里的引号/反斜杠/\\uXXXX 保持原文" {
-    Str v = S("");
+    StrS v = S("");
 
     if (json_scan_str(S("{\"model\":\"a\\\"b\"}"), S("model"), &v) != 1
         || !str_eq(v, S("a\\\"b")))
@@ -1107,7 +1107,7 @@ test "json_scan_str：值里的引号/反斜杠/\\uXXXX 保持原文" {
 }
 
 test "json_scan_str：截断 / key 不存在 / model 在第二位" {
-    Str v = S("");
+    StrS v = S("");
 
     if (json_scan_str(S("{\"stream\":true,\"model\":\"m2\"}"), S("model"), &v) != 1
         || !str_eq(v, S("m2")))
@@ -1151,7 +1151,7 @@ test "json_escape_into：引号/反斜杠/控制字符" {
     char out[64] = { 0 };
     int n = json_escape_into(S("a\"b\\c\nd"), out, (int)sizeof out);
 
-    if (n != 10 || !str_eq((Str){ out, n }, S("a\\\"b\\\\c\\nd")))
+    if (n != 10 || !str_eq((StrS){ out, n }, S("a\\\"b\\\\c\\nd")))
         return err(1, "转义");
     if (json_escape_into(S("abcdef"), out, 3) != -1)
         return err(2, "放不下要报错");
@@ -1159,7 +1159,7 @@ test "json_escape_into：引号/反斜杠/控制字符" {
 
 test "log：级别解析 / 过滤 / 超长消息都不崩" {
     char big[2048] = { 0 };
-    Str msg = S("");
+    StrS msg = S("");
     int i = 0;
 
     log_init(S("error"));
@@ -1191,7 +1191,7 @@ test "log：级别解析 / 过滤 / 超长消息都不崩" {
         return err(8, "emit 不许改级别");
     for (i = 0; i < (int)sizeof big - 1; i++)
         big[i] = 'x';
-    msg = (Str){ big, (int)sizeof big - 1 };
+    msg = (StrS){ big, (int)sizeof big - 1 };
     log_init(S("debug"));
     log_emit(0, S("test"), msg);        /* 超长要补 "..."，不许越界 */
     log_emit(9, S("test"), S("非法级别直接丢"));

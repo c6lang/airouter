@@ -33,7 +33,7 @@ import std.core.types;
 #define AIR_VERSION "0.1.0"
 #endif
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x6102 */
 enum Error {
@@ -43,25 +43,25 @@ enum Error {
 };
 
 struct Cfg {
-    Str listen;            /* 0.0.0.0:8787 */
+    StrS listen;            /* 0.0.0.0:8787 */
     int workers;           /* 0 = auto */
     int backlog;
     int max_conns;         /* 进程级连接上限（≠ State 里 per-provider 的同名字段）*/
     i64 nofile;            /* fd 软限目标；0 = 自动：max_conns*2+256，下限 4096 */
     int reuseport;
-    Str store_kind;        /* file | redis */
-    Str dir;
-    Str state_file;
-    Str redis_addr;
-    Str redis_pass;
+    StrS store_kind;        /* file | redis */
+    StrS dir;
+    StrS state_file;
+    StrS redis_addr;
+    StrS redis_pass;
     int redis_db;
-    Str node_id;
-    Str log_level;
+    StrS node_id;
+    StrS log_level;
     i64 max_request_bytes;
     i64 state_poll_ms;
     i64 usage_flush_ms;
-    Str boot_email;
-    Str boot_password;
+    StrS boot_email;
+    StrS boot_password;
     int show_help;
     int show_version;
     int check_only;
@@ -119,15 +119,15 @@ static char cfg_node_buf[CFG_PATH_MAX];
 static char cfg_msgbuf[CFG_MSG_MAX];
 
 /* argv / env 的 C 串 -> Str（长度只算一次，之后零分配） */
-static Str cfg_s(const char *z)
+static StrS cfg_s(const char *z)
 {
     if (!z)
         return S("");
-    return (Str){ (char *)z, (int)strlen(z) };
+    return (StrS){ (char *)z, (int)strlen(z) };
 }
 
 /* 十进制整数：可选 +/- 加数字。成功 1 并写 *out。 */
-static int cfg_num(Str v, i64 *out)
+static int cfg_num(StrS v, i64 *out)
 {
     int start = 0;
     int digits = 0;
@@ -249,14 +249,14 @@ static void cfg_defaults(Cfg *c)
 }
 
 /* 一个参数值的落地：按 kind 解析 + 查边界。错误消息带参数名。 */
-static int!error cfg_apply(struct CfgOpt *o, Str v)
+static int!error cfg_apply(struct CfgOpt *o, StrS v)
 {
     i64 n = 0;
 
     if (o->kind == CFG_STR) {
         if (o->lo != 0 && (v.len <= 0 || !v.data))
             return err(INVAL, o->msg);
-        *(Str *)o->dst = v;
+        *(StrS *)o->dst = v;
         return 0;
     }
     if (!cfg_num(v, &n) || n < o->lo || n > o->hi)
@@ -270,7 +270,7 @@ static int!error cfg_apply(struct CfgOpt *o, Str v)
 
 /* env 里的布尔：认 1/true/yes/on 与 0/false/no/off，大小写不敏感。
  * 其余值不猜（猜错方向就是把安全开关关掉），返回 0 让调用方报 INVAL。 */
-static int cfg_bool(Str v, int *out)
+static int cfg_bool(StrS v, int *out)
 {
     if (str_ieq(v, S("1")) || str_ieq(v, S("true")) || str_ieq(v, S("yes"))
         || str_ieq(v, S("on"))) {
@@ -291,7 +291,7 @@ static int!error cfg_env(struct CfgOpt *t, int n, Cfg *c)
     int i = 0;
     int on = 0;
     const char *v = 0;
-    Str s = S("");
+    StrS s = S("");
 
     for (i = 0; i < n; i++) {
         v = getenv(t[i].env);
@@ -313,7 +313,7 @@ static int!error cfg_env(struct CfgOpt *t, int n, Cfg *c)
 
 /* 拆 argv 的一项：--name / --name=value / 单横线短别名（-h -v）。
  * 返回 0 表示不是选项形式（散参数），由调用方报「未知参数」。 */
-static int cfg_split(char *a, Str *name, Str *val, int *has_val)
+static int cfg_split(char *a, StrS *name, StrS *val, int *has_val)
 {
     char *eq = 0;
 
@@ -327,7 +327,7 @@ static int cfg_split(char *a, Str *name, Str *val, int *has_val)
          * 两套写法并存 */
         if (a[1] == 0 || a[2] != 0)
             return 0;
-        *name = (Str){ a + 1, 1 };
+        *name = (StrS){ a + 1, 1 };
         return 1;
     }
     eq = strchr(a + 2, '=');
@@ -335,7 +335,7 @@ static int cfg_split(char *a, Str *name, Str *val, int *has_val)
         *name = cfg_s(a + 2);
         return 1;
     }
-    *name = (Str){ a + 2, (int)(eq - (a + 2)) };
+    *name = (StrS){ a + 2, (int)(eq - (a + 2)) };
     *val = cfg_s(eq + 1);
     *has_val = 1;
     return 1;
@@ -343,7 +343,7 @@ static int cfg_split(char *a, Str *name, Str *val, int *has_val)
 
 /* 无值开关：1 = 认识且已置位，0 = 不认识，-1 = 是开关但带了 '=' 的值。
  * 开关只置标志位，不产生副作用（不改 env、不碰文件）。 */
-static int cfg_flag(Str name, int has_val, Cfg *c)
+static int cfg_flag(StrS name, int has_val, Cfg *c)
 {
     if (has_val) {
         /* 布尔开关不接受值：--check=1 这种是写错了，报错比猜意图好 */
@@ -392,7 +392,7 @@ static char *cfg_msg_flag(char *a)
 }
 
 /* 在表里按名字找下标；-1 = 不认识。表只有 16 行，线性扫比哈希快。 */
-static int cfg_find(struct CfgOpt *t, int n, Str name)
+static int cfg_find(struct CfgOpt *t, int n, StrS name)
 {
     int i = 0;
 
@@ -405,7 +405,7 @@ static int cfg_find(struct CfgOpt *t, int n, Str name)
 /* listen 的语法检查：取最后一个 ':' 当端口分隔，所以不带方括号的 IPv6
  * （"::1:8787"）也能解析；host 允许 IPv4/IPv6 字面量、域名、空（=0.0.0.0）。
  * 不做 DNS、不认 "http://" 这种带 scheme 的写法。 */
-static int cfg_listen_ok(Str s)
+static int cfg_listen_ok(StrS s)
 {
     int colon = -1;
     int port = 0;
@@ -568,8 +568,8 @@ int!error cfg_parse(int argc, char **argv, Cfg *out)
     try cfg_env(t, n, out);
     for (i = 1; i < argc; i++) {
         char *a = argv[i];
-        Str name = S("");
-        Str val = S("");
+        StrS name = S("");
+        StrS val = S("");
         int has_val = 0;
         int f = 0;
         int idx = 0;

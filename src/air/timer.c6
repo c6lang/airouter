@@ -102,9 +102,9 @@ static pthread_cond_t tmr_cv = PTHREAD_COND_INITIALIZER;
 
 /* f".." 产出的是零分配的 `const char *`，不是 Str 视图；要交给 log_emit
  * 就得自己配长度。绝不要把裸指针当切片用（长度会是 0，读第 0 个字节就崩）。 */
-static Str tmr_text(const char *s)
+static StrS tmr_text(const char *s)
 {
-    return (Str){ (char *)s, s ? (int)strlen(s) : 0 };
+    return (StrS){ (char *)s, s ? (int)strlen(s) : 0 };
 }
 
 /* 日志的薄封装：模块名只写一处。msg 只能是字面量或 f".."，不许带密钥

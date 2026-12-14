@@ -23,7 +23,7 @@ import std.core.types;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x6108 */
 enum Error {
@@ -36,7 +36,7 @@ enum Error {
 #define REG_SLOTS 4096
 
 /* 模型名 -> models 下标：1 找到 / -1 未知 */
-int reg_resolve(State *st, Str name, int *model_idx)
+int reg_resolve(State *st, StrS name, int *model_idx)
 {
     int i = air.state.state_find_model(st, name);
 

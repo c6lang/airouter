@@ -22,7 +22,7 @@ import std.encoding.md5;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x6107 */
 enum Error {
@@ -33,7 +33,7 @@ enum Error {
 
 /* md5_hex(ascii(alt) || pwd_bytes)：两段按原始字节喂，不做任何编码转换。
  * out33 必须 33 字节（32 hex + NUL）。 */
-int!error auth_md5_hex(Str alt, Str pwd, char *out33)
+int!error auth_md5_hex(StrS alt, StrS pwd, char *out33)
 {
     char tmp[AIR_MAX_TMP] = { 0 };
     int n = 0;
@@ -54,10 +54,10 @@ int!error auth_md5_hex(Str alt, Str pwd, char *out33)
 }
 
 /* 口令校验：每用户盐优先，空则回退全局 alt；比较走常数时间 */
-int auth_password_ok(User *u, Str global_alt, Str pwd)
+int auth_password_ok(User *u, StrS global_alt, StrS pwd)
 {
     char hex[33] = { 0 };
-    Str alt = S("");
+    StrS alt = S("");
     int rc = 0;
 
     if (!u || !u->enabled)
@@ -68,7 +68,7 @@ int auth_password_ok(User *u, Str global_alt, Str pwd)
     };
     if (rc != 0)
         return 0;
-    return air.util.str_eq_ct((Str){ hex, 32 }, u->pwd_md5);
+    return air.util.str_eq_ct((StrS){ hex, 32 }, u->pwd_md5);
 }
 
 /* TODO(M3): HS256 签发，claims = sub/uid/role/iss/iat/exp/jti */
@@ -80,7 +80,7 @@ int!error auth_mint_jwt(State *st, User *u, Buf *out)
 }
 
 /* TODO(M3): std.data.jwt 验签 + exp/iss + 用户存在且 enabled + 角色以 State 为准 */
-int auth_verify_jwt(State *st, Str token, Identity *out)
+int auth_verify_jwt(State *st, StrS token, Identity *out)
 {
     if (!st || !out || token.len <= 0)
         return 0;
@@ -88,7 +88,7 @@ int auth_verify_jwt(State *st, Str token, Identity *out)
 }
 
 /* TODO(M3): prefix 查 strmap -> sha256(key) -> str_eq_ct -> enabled/expires */
-int auth_key_lookup(State *st, Str bearer, Identity *out)
+int auth_key_lookup(State *st, StrS bearer, Identity *out)
 {
     if (!st || !out || bearer.len <= 0)
         return 0;
@@ -96,7 +96,7 @@ int auth_key_lookup(State *st, Str bearer, Identity *out)
 }
 
 /* Bearer 分支：JWT / sk-air-* key / 无。1 认出来了，0 没有，-1 有但无效 */
-int auth_identify(State *st, Str authorization, Identity *out)
+int auth_identify(State *st, StrS authorization, Identity *out)
 {
     if (!st || !out)
         return -1;
@@ -169,7 +169,7 @@ test "口令校验：对的通过、错的/禁用的/超长不通过" {
     u.enabled = 1;
     u.pwd_alt = S("pepper");
     try auth_md5_hex(u.pwd_alt, S("s3cret"), hex);
-    u.pwd_md5 = (Str){ hex, 32 };
+    u.pwd_md5 = (StrS){ hex, 32 };
     ok = auth_password_ok(&u, S(""), S("s3cret"));
     if (!ok)
         return err(1, "正确口令应通过");

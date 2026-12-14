@@ -54,7 +54,7 @@ import std.os.time;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x6103 */
 enum Error {
@@ -71,9 +71,9 @@ enum Error {
  * read_file/write_file 是 files/ 下的附件（节点心跳、用量快照）。 */
 interface Store {
     int!error load(Buf *out, i64 *version);
-    int!error save(Str doc, i64 base_version, i64 *new_version);
-    int!error read_file(Str name, Buf *out);
-    int!error write_file(Str name, Str data);
+    int!error save(StrS doc, i64 base_version, i64 *new_version);
+    int!error read_file(StrS name, Buf *out);
+    int!error write_file(StrS name, StrS data);
     int kind();      /* 0 file, 1 redis */
     void close();
 };
@@ -177,13 +177,13 @@ struct FileStore {
 
 /* ---- 路径/名字：全部定长、零分配 ---- */
 
-static Str store_view(char *p)
+static StrS store_view(char *p)
 {
-    return (Str){ p, (int)strlen(p) };
+    return (StrS){ p, (int)strlen(p) };
 }
 
 /* Str 拷进 NUL 结尾缓冲；放不下返回 -1（不写半截） */
-static int store_copy(char *dst, int cap, Str s)
+static int store_copy(char *dst, int cap, StrS s)
 {
     if (!dst || cap <= 0 || s.len < 0 || !s.data)
         return -1;
@@ -195,7 +195,7 @@ static int store_copy(char *dst, int cap, Str s)
 }
 
 /* base + "/" + name；base 末尾的 '/' 不重复补（根目录 "/" 也不补）。 */
-static int store_join(Str base, Str name, char *dst, int cap)
+static int store_join(StrS base, StrS name, char *dst, int cap)
 {
     int n = base.len;
     int sep = 0;
@@ -319,7 +319,7 @@ static int!error store_read_all(const char *path, Buf *out)
 }
 
 /* 全量写 + fsync。短写（write 返回 0）当错误：继续等只会死循环。 */
-static int!error store_write_body(int fd, Str data)
+static int!error store_write_body(int fd, StrS data)
 {
     int off = 0;
 
@@ -344,7 +344,7 @@ static int!error store_write_body(int fd, Str data)
  * 临时文件必须和目标同目录：跨目录 rename 会退化成「拷贝 + 删除」，
  * 那就没有任何原子性可言了。 */
 static int!error store_write_atomic(const char *dir, const char *path,
-                                    Str data, u32 mode)
+                                    StrS data, u32 mode)
 {
     char tmp[STORE_PATH_MAX] = { 0 };
     int fd = 0;
@@ -426,7 +426,7 @@ int!error load(FileStore *self, Buf *out, i64 *version)
     return 0;
 }
 
-int!error save(FileStore *self, Str doc, i64 base_version, i64 *new_version)
+int!error save(FileStore *self, StrS doc, i64 base_version, i64 *new_version)
 {
     i64 cur = 0;
 
@@ -451,7 +451,7 @@ int!error save(FileStore *self, Str doc, i64 base_version, i64 *new_version)
 }
 
 /* 附件路径：<dir>/files/<name>。名字先过白名单（防穿越）再拼。 */
-static int!error file_path_for(FileStore *self, Str name, char *path, int cap)
+static int!error file_path_for(FileStore *self, StrS name, char *path, int cap)
 {
     if (!self || !path || cap <= 0)
         return err(INVAL, "store: null arg");
@@ -462,7 +462,7 @@ static int!error file_path_for(FileStore *self, Str name, char *path, int cap)
     return 0;
 }
 
-int!error read_file(FileStore *self, Str name, Buf *out)
+int!error read_file(FileStore *self, StrS name, Buf *out)
 {
     char path[STORE_PATH_MAX] = { 0 };
 
@@ -473,7 +473,7 @@ int!error read_file(FileStore *self, Str name, Buf *out)
     return 0;
 }
 
-int!error write_file(FileStore *self, Str name, Str data)
+int!error write_file(FileStore *self, StrS name, StrS data)
 {
     char path[STORE_PATH_MAX] = { 0 };
     char dir[STORE_PATH_MAX] = { 0 };
@@ -512,7 +512,7 @@ void close(FileStore *self)
 /* 算派生路径 + 建目录 + 开锁文件。失败时调用方负责 free context。 */
 static int!error file_store_init(FileStore *self, Cfg *cfg)
 {
-    Str dir = cfg->dir;
+    StrS dir = cfg->dir;
 
     if (dir.len <= 0 || !dir.data)
         dir = S(".");
@@ -589,7 +589,7 @@ int store_open(Cfg *cfg, Store *out)
     {
         const char *m = f"未知 store_kind：{cfg->store_kind}";
 
-        air.util.log_emit(0, S("store"), (Str){ (char *)m, (int)strlen(m) });
+        air.util.log_emit(0, S("store"), (StrS){ (char *)m, (int)strlen(m) });
     }
     return 0;
 }
@@ -617,7 +617,7 @@ static int store_test_setup(char *dir, int cap, const char *tag, Cfg *c,
         return 0;
     memset(c, 0, sizeof *c);
     c->store_kind = S("file");
-    c->dir = (Str){ dir, (int)strlen(dir) };
+    c->dir = (StrS){ dir, (int)strlen(dir) };
     return store_open(c, s);
 }
 
@@ -636,7 +636,7 @@ static void store_test_cleanup(const char *dir)
 /* 测试专用的「跑一趟、把错误 id 交回来」壳。C6 的 catch 块必须以 return
  * 结尾，所以「预期内的失败」不能就地吞掉继续断言，只能这样把 id 带出来；
  * *err_id = 0 表示成功。 */
-static void store_test_save(Store *s, Str doc, i64 base, i64 *newv,
+static void store_test_save(Store *s, StrS doc, i64 base, i64 *newv,
                             int *err_id)
 {
     *err_id = 0;
@@ -661,7 +661,7 @@ static void store_test_load(Store *s, Buf *out, i64 *ver, int *err_id)
     }
 }
 
-static void store_test_write(Store *s, Str name, Str data, int *err_id)
+static void store_test_write(Store *s, StrS name, StrS data, int *err_id)
 {
     *err_id = 0;
     {
@@ -673,7 +673,7 @@ static void store_test_write(Store *s, Str name, Str data, int *err_id)
     }
 }
 
-static void store_test_read(Store *s, Str name, Buf *out, int *err_id)
+static void store_test_read(Store *s, StrS name, Buf *out, int *err_id)
 {
     *err_id = 0;
     {
@@ -715,11 +715,11 @@ test "附件名白名单：穿越、绝对路径、空格、空名全拒绝" {
                       (char *)"usage/n-1.json" };
 
     foreach (char *p = bad) {
-        if (store_name_ok((Str){ p, (int)strlen(p) }))
+        if (store_name_ok((StrS){ p, (int)strlen(p) }))
             return err(1, "非法名被放行");
     }
     foreach (char *p = good) {
-        if (!store_name_ok((Str){ p, (int)strlen(p) }))
+        if (!store_name_ok((StrS){ p, (int)strlen(p) }))
             return err(2, "合法名被拒");
     }
     if (store_name_ok(S("UPPER.json")))
@@ -745,7 +745,7 @@ test "FileStore：save/load 回环，版本 +1，权限 0700/0600" {
     defer store_test_cleanup(dir);
     defer s.close();
     n = snprintf(doc, sizeof doc, "{\"version\":1,\"users\":[]}");
-    store_test_save(&s, (Str){ doc, n }, 0, &newv, &eid);
+    store_test_save(&s, (StrS){ doc, n }, 0, &newv, &eid);
     if (eid != 0)
         return err(2, "第一次 save 应该成功");
     if (newv != 1)
@@ -757,7 +757,7 @@ test "FileStore：save/load 回环，版本 +1，权限 0700/0600" {
         return err(4, "load 应该成功");
     if (ver != 1)
         return err(5, "load 的版本应该来自文档");
-    if (!air.util.str_eq(air.util.buf_str(&out), (Str){ doc, n }))
+    if (!air.util.str_eq(air.util.buf_str(&out), (StrS){ doc, n }))
         return err(6, "load 回来的文档不一致");
     /* 权限：目录 0700、文档 0600（CONFIG §3.1；umask 帮不上 0600 以外的忙） */
     n = snprintf(sp, sizeof sp, "%s/state.json", dir);
@@ -789,12 +789,12 @@ test "FileStore：同 base_version 再 save 得 CONFLICT 并给出当前版本" 
     defer store_test_cleanup(dir);
     defer s.close();
     n = snprintf(doc, sizeof doc, "{\"version\":1,\"users\":[]}");
-    store_test_save(&s, (Str){ doc, n }, 0, &newv, &eid);
+    store_test_save(&s, (StrS){ doc, n }, 0, &newv, &eid);
     if (eid != 0 || newv != 1)
         return err(2, "第一次 save 应该成功并回填 1");
     /* 第二个写者还拿着旧的 base（0）：必须冲突，不能覆盖 */
     n = snprintf(doc, sizeof doc, "{\"version\":1,\"users\":[1]}");
-    store_test_save(&s, (Str){ doc, n }, 0, &newv, &eid);
+    store_test_save(&s, (StrS){ doc, n }, 0, &newv, &eid);
     if (eid != CONFLICT)
         return err(3, "旧的 base 应该报 CONFLICT");
     if (newv != 1)
@@ -908,7 +908,7 @@ test "FileStore：别的进程持锁时 save 超时报错且不写坏文档" {
     defer store_test_cleanup(dir);
     defer s.close();
     n = snprintf(doc, sizeof doc, "{\"version\":1}");
-    store_test_save(&s, (Str){ doc, n }, 0, &newv, &eid);
+    store_test_save(&s, (StrS){ doc, n }, 0, &newv, &eid);
     if (eid != 0)
         return err(2, "第一次 save 应该成功");
     ln = snprintf(lp, sizeof lp, "%s/state.lock", dir);
@@ -963,7 +963,7 @@ test "FileStore：别的进程持锁时 save 超时报错且不写坏文档" {
     store_test_load(&s, &out, &ver, &eid);
     if (eid != 0)
         return err(8, "load 应该成功");
-    if (ver != 1 || !air.util.str_eq(air.util.buf_str(&out), (Str){ doc, n }))
+    if (ver != 1 || !air.util.str_eq(air.util.buf_str(&out), (StrS){ doc, n }))
         return err(9, "失败的那次写改坏了文档");
 }
 
