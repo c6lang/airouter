@@ -1,0 +1,1102 @@
+/* bench/fake_upstream：吞吐靶子（假上游），给 bench/run_bench.sh 与
+ * docs/DESIGN.md §9 的「直连 vs 代理 ≥95%」门禁当对端。
+ *
+ * 唯一目标是「快，而且不成为瓶颈」：它 **不** 是正确性判定器 —— 录制/回放、
+ * fail-first、SSE 时序由 tests/fake_upstream.py 负责（那份要慢、要能断言，
+ * 这份要快）。所以这里没有 JSON 解析、没有路由表、没有日志、没有 per-request
+ * 分配，只有「读一个请求头 → 写一段预生成的字节」。
+ *
+ * 为什么 keep-alive 是必须的：hey -c 64 只建 64 条 TCP 连接，请求靠同一条
+ * 连接上反复发。如果靶子每请求都 `Connection: close`（std.net.httpd 就是这样），
+ * 每请求会多出 2 次内核握手/挥手 + 1 次 accept，测出来的 rps 是「连接建立
+ * 速率」而不是「转发速率」，代理侧的 95% 门禁就失去意义。
+ *
+ * 为什么响应体预生成：稳态下响应要么整段一个常量（JSON 200 / 503 / 404），
+ * 要么是「头 + 同一个 chunk 重复 N 次 + 结束块」（SSE）。全部在启动期拼进
+ * 全局缓冲，请求路径上一次 `send` 就能回完（SSE 是 1 + N + 1 次），既没有
+ * 分配也没有 `snprintf`。
+ *
+ * 为什么每 worker 一个 **进程**（而不是线程 + 各自的 epoll）：c6c 0.6.7 的
+ * 协程调度器是进程级单例（c6c/lib/rt.c6：「单线程的进程级状态（没有 per-thread
+ * 结构：调度器只有一个）」），两个线程同时进 `__c6_co_run()` 会踩同一个
+ * runlist/epoll。所以 `--workers N` 用 fork 出 N 个进程：每个进程有自己的
+ * epoll、自己的连接、自己的 accept 线程，真并行且互不干扰；`--reuseport`
+ * 让每个进程各自 `bind` 同一个端口，内核在 socket 层分流（无 accept 惊群）。
+ * 代价是进程之间不共享状态 —— 对靶子来说是好事（没有任何状态要共享）。
+ *
+ * 为什么 accept 在一条 pthread 里而不是协程里：`await c6_io(lfd, READ)` 只能
+ * 被「监听 fd 就绪」唤醒，停机时没有这样的事件可等（shutdown() 对监听 socket
+ * 无效）。把阻塞 accept 放进线程，停机只要往 wake 管道写 1 字节，poll 就能
+ * 干净返回；事件循环那侧靠「通知管道 EOF」得知该收尾。accept 线程只做
+ * accept + 写 4 字节 fd，不碰任何请求数据。
+ *
+ * 边界（明确不做）：不解析 body（只按 Content-Length 跳过）、不做 TLS、
+ * 不做分块请求体、不做 HTTP/2、不实现 /healthz、不打印逐请求日志。
+ * `--latency-ms` 会 **阻塞** 该 worker 的事件循环（c6 0.6.7 没有异步 sleep
+ * 原语），只适合看时序，别和吞吐门禁一起用。
+ *
+ * 构建：c6c -o build/fake_upstream bench/fake_upstream.c6
+ * 运行：./build/fake_upstream --listen 127.0.0.1:8899 --workers 2
+ */
+#define _GNU_SOURCE 1
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <time.h>
+#include <unistd.h>
+#include <signal.h>
+#include <poll.h>
+#include <pthread.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <arpa/inet.h>
+
+/* c6 的 errno.h 没列 ECONNABORTED（Linux 固定是 103）：accept 撞上它要重试，
+ * 不能当成致命错误把 accept 线程弄死。 */
+#ifndef ECONNABORTED
+#define ECONNABORTED 103
+#endif
+
+/* ---- 常量 ---- */
+
+#define FU_IN_MAX      8192     /* 每连接输入缓冲：请求头 + 小 body */
+#define FU_RESP_MAX    2048     /* 预生成响应（头 + body）的上限 */
+#define FU_LINE_MAX    512      /* 预生成 SSE 响应头的上限 */
+#define FU_MAXCONN     4096     /* 连接槽位数（每槽只存 fd，缓冲在协程帧里） */
+#define FU_MAXSEG      66       /* SSE 响应最多拆成几段（1 头 + 64 chunk + 1 尾） */
+#define FU_MAXWORKER   64
+#define FU_BACKLOG     4096
+
+/* ---- 配置（启动期写一次，之后只读，等价 AGENTS §0.2 的 cfg） ---- */
+
+struct FuOpt {
+    char host[64];
+    int port;
+    int workers;
+    int reuseport;
+    int latency_ms;
+    int fail_every;
+    int stream;
+    int chunks;
+    int help;
+};
+
+static struct FuOpt fu_opt = { 0 };
+
+/* ---- 预生成响应 ---- */
+
+static char fu_ok[FU_RESP_MAX];
+static int fu_ok_len = 0;
+static char fu_bad[FU_RESP_MAX];
+static int fu_bad_len = 0;
+static char fu_r404[FU_RESP_MAX];
+static int fu_r404_len = 0;
+static char fu_r431[FU_RESP_MAX];
+static int fu_r431_len = 0;
+static char fu_sse_head[FU_LINE_MAX];
+static int fu_sse_head_len = 0;
+static char fu_sse_chunk[FU_RESP_MAX];
+static int fu_sse_chunk_len = 0;
+static const char fu_sse_end[] = "0\r\n\r\n";
+
+/* OpenAI chat.completions 形状（docs/API.md §4）：字段齐全，便于客户端/代理
+ * 走真实解析路径；`created` 是固定值，不取时钟（少了每请求一次系统调用）。 */
+static const char FU_BODY_OK[] =
+    "{\"id\":\"chatcmpl-bench\",\"object\":\"chat.completion\","
+    "\"created\":1734000000,\"model\":\"gpt-4o-mini\","
+    "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+    "\"content\":\"pong\"},\"finish_reason\":\"stop\"}],"
+    "\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,"
+    "\"total_tokens\":6}}";
+
+static const char FU_BODY_503[] =
+    "{\"error\":{\"message\":\"fake upstream injected failure\","
+    "\"type\":\"upstream_error\",\"code\":\"injected\"}}";
+
+static const char FU_BODY_404[] =
+    "{\"error\":{\"message\":\"only POST /v1/chat/completions is served\","
+    "\"type\":\"invalid_request_error\",\"code\":\"not_found\"}}";
+
+static const char FU_BODY_431[] =
+    "{\"error\":{\"message\":\"request headers too large\","
+    "\"type\":\"invalid_request_error\",\"code\":\"headers_too_large\"}}";
+
+/* 一个 SSE 事件；重复发送同一个 chunk 足以测代理的逐块透传（不改、不聚合）。 */
+static const char FU_SSE_DATA[] =
+    "data: {\"id\":\"chatcmpl-bench\","
+    "\"object\":\"chat.completion.chunk\",\"created\":1734000000,"
+    "\"model\":\"gpt-4o-mini\",\"choices\":[{\"index\":0,"
+    "\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n";
+
+/* ---- 进程级状态 ---- */
+
+static int fu_lfd = -1;         /* 监听 fd（-1 = 由 worker 自己 bind） */
+static int fu_qr = -1;          /* accept → 事件循环：4 字节 fd 记录 */
+static int fu_qw = -1;
+static int fu_wake_r = -1;      /* 信号 → accept 线程：1 字节 */
+static int fu_wake_w = -1;
+static volatile sig_atomic_t fu_stop = 0;
+static int fu_done = 0;         /* dispatch 协程收尾（只有事件循环线程写） */
+static int fu_conns[FU_MAXCONN];
+static int fu_conn_hint = 0;
+static long fu_seq = 0;         /* 本进程处理的请求数（--fail-every 用） */
+static long fu_dropped = 0;     /* 通知管道满而丢掉的连接数 */
+
+/* ---- 参数 ---- */
+
+static void fu_defaults(void)
+{
+    strcpy(fu_opt.host, "127.0.0.1");
+    fu_opt.port = 8899;
+    fu_opt.workers = 1;
+    fu_opt.chunks = 4;
+}
+
+static void fu_usage(void)
+{
+    printf("用法: fake_upstream [选项]\n"
+           "  --listen 127.0.0.1:PORT  监听地址（默认 127.0.0.1:8899）\n"
+           "  --workers N              并行 worker 数（每 worker 一个进程）\n"
+           "  --reuseport              SO_REUSEPORT，每 worker 各自 bind\n"
+           "  --latency-ms N           回包前等待 N 毫秒（默认 0；会阻塞 worker）\n"
+           "  --fail-every N           每 N 个请求回 503（默认 0 = 关）\n"
+           "  --stream                 用 SSE（chunked）响应\n"
+           "  --chunks N               SSE 每响应发 N 个 chunk（默认 4）\n"
+           "  --help                   打印这段\n");
+}
+
+/* "host:port" → fu_opt；只认 IPv4 字面量（靶子只在 loopback/内网用） */
+static int fu_split_addr(const char *s)
+{
+    const char *colon = strrchr(s, ':');
+    int n = 0;
+
+    if (!colon)
+        return -1;
+    n = (int)(colon - s);
+    if (n <= 0 || n >= (int)sizeof fu_opt.host)
+        return -1;
+    memcpy(fu_opt.host, s, (size_t)n);
+    fu_opt.host[n] = 0;
+    fu_opt.port = atoi(colon + 1);
+    if (fu_opt.port <= 0 || fu_opt.port > 65535)
+        return -1;
+    return 0;
+}
+
+static int fu_num(const char *s, int lo, int hi)
+{
+    int v = atoi(s);
+
+    if (v < lo)
+        return lo;
+    if (v > hi)
+        return hi;
+    return v;
+}
+
+static int fu_parse_args(int argc, char **argv)
+{
+    int i = 0;
+
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+
+        if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
+            fu_opt.help = 1;
+        } else if (!strcmp(a, "--listen") && i + 1 < argc) {
+            if (fu_split_addr(argv[++i]) != 0)
+                return -1;
+        } else if (!strcmp(a, "--workers") && i + 1 < argc) {
+            fu_opt.workers = fu_num(argv[++i], 1, FU_MAXWORKER);
+        } else if (!strcmp(a, "--latency-ms") && i + 1 < argc) {
+            fu_opt.latency_ms = fu_num(argv[++i], 0, 60000);
+        } else if (!strcmp(a, "--fail-every") && i + 1 < argc) {
+            fu_opt.fail_every = fu_num(argv[++i], 0, 1000000);
+        } else if (!strcmp(a, "--chunks") && i + 1 < argc) {
+            fu_opt.chunks = fu_num(argv[++i], 0, 64);
+        } else if (!strcmp(a, "--reuseport")) {
+            fu_opt.reuseport = 1;
+        } else if (!strcmp(a, "--stream")) {
+            fu_opt.stream = 1;
+        } else {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* ---- 预生成响应 ---- */
+
+/* 头 + body 拼成一段；`extra` 放额外头（如 Connection: keep-alive） */
+static int fu_make(char *dst, int cap, const char *status, const char *extra,
+                   const char *body)
+{
+    int blen = (int)strlen(body);
+    int n = snprintf(dst, (size_t)cap,
+                     "HTTP/1.1 %s\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %d\r\n%s\r\n%s",
+                     status, blen, extra, body);
+
+    if (n <= 0 || n >= cap)
+        return -1;
+    return n;
+}
+
+static int fu_build(void)
+{
+    int n = 0;
+
+    fu_ok_len = fu_make(fu_ok, (int)sizeof fu_ok, "200 OK",
+                        "Connection: keep-alive\r\n", FU_BODY_OK);
+    fu_bad_len = fu_make(fu_bad, (int)sizeof fu_bad, "503 Service Unavailable",
+                         "Connection: keep-alive\r\n", FU_BODY_503);
+    fu_r404_len = fu_make(fu_r404, (int)sizeof fu_r404, "404 Not Found", "",
+                          FU_BODY_404);
+    fu_r431_len = fu_make(fu_r431, (int)sizeof fu_r431,
+                          "431 Request Header Fields Too Large", "",
+                          FU_BODY_431);
+    n = snprintf(fu_sse_head, sizeof fu_sse_head,
+                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                 "Cache-Control: no-store\r\nTransfer-Encoding: chunked\r\n"
+                 "Connection: keep-alive\r\n\r\n");
+    if (n <= 0 || n >= (int)sizeof fu_sse_head)
+        return -1;
+    fu_sse_head_len = n;
+    n = snprintf(fu_sse_chunk, sizeof fu_sse_chunk, "%x\r\n%s\r\n",
+                 (unsigned int)strlen(FU_SSE_DATA), FU_SSE_DATA);
+    if (n <= 0 || n >= (int)sizeof fu_sse_chunk)
+        return -1;
+    fu_sse_chunk_len = n;
+    if (fu_ok_len < 0 || fu_bad_len < 0 || fu_r404_len < 0
+        || fu_r431_len < 0)
+        return -1;
+    return 0;
+}
+
+/* ---- socket ---- */
+
+static int fu_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+
+    if (fl < 0)
+        return -1;
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 ? -1 : 0;
+}
+
+static int fu_listen(const char *host, int port, int reuse)
+{
+    struct sockaddr_in sa = { 0 };
+    socklen_t slen = (socklen_t)sizeof sa;
+    int fd = -1;
+    int one = 1;
+
+    if (port <= 0 || port > 65535)
+        return -1;
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    if (host[0] == 0)
+        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    else if (inet_pton(AF_INET, host, &sa.sin_addr) != 1)
+        return -1;
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, (socklen_t)sizeof one);
+    if (reuse)
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, (socklen_t)sizeof one);
+    if (bind(fd, (struct sockaddr *)&sa, slen) != 0
+        || listen(fd, FU_BACKLOG) != 0 || fu_nonblock(fd) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* ---- 异步原语 ---- */
+
+/* 等可读再 read 一次，结果放 n：>0 字节 / 0 = 对端关闭 / -1 = 错。
+ *
+ * 为什么是宏而不是 `static async int`：在 c6 里 `await f(...)` 每调用一次都会
+ * 建一个**子任务**（任务块 malloc + 挂到父任务链 + 销毁），实测一次嵌套
+ * await 往返约 100 us，而同一个 await 内联在调用方函数体里只要 15 us。靶子每
+ * 请求都要读一次，这 6 倍差距直接决定能不能过 30k/60k 的门禁，所以热路径上的
+ * await 一律内联（宏只做文本展开，展开后就在 fu_serve_conn 的帧里）。 */
+#define FU_READ_AT(fd, dst, cap, n)                                     \
+    do {                                                                \
+        for (;;) {                                                      \
+            int rev_ = await c6_io((fd), C6_CO_EV_READ);                \
+            long k_ = -1;                                               \
+                                                                        \
+            if (rev_ <= 0) {                                            \
+                (n) = -1;                                               \
+                break;                                                  \
+            }                                                           \
+            k_ = (long)read((fd), (dst), (size_t)(cap));                \
+            if (k_ < 0 && (errno == EAGAIN || errno == EWOULDBLOCK      \
+                           || errno == EINTR))                          \
+                continue;                /* 假就绪：再等一次 */        \
+            (n) = (k_ < 0) ? -1 : (int)k_;                              \
+            break;                                                      \
+        }                                                               \
+    } while (0)
+
+/* 等可读再 read 一次：>0 字节 / 0 = 对端关闭 / -1 = 错（非热路径用） */
+static async int fu_read_some(int fd, char *dst, int cap)
+{
+    for (;;) {
+        long n = 0;
+        int rev = await c6_io(fd, C6_CO_EV_READ);
+
+        if (rev <= 0)
+            return -1;
+        n = (long)read(fd, dst, (size_t)cap);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            return -1;
+        }
+        return (int)n;
+    }
+}
+
+/* 写满 n 字节；只有 EAGAIN/部分写才 await 可写（稳态就是一次 send） */
+static async int fu_write_all(int fd, const char *p, int n)
+{
+    int off = 0;
+
+    while (off < n) {
+        long w = (long)send(fd, p + off, (size_t)(n - off), MSG_NOSIGNAL);
+
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                return -1;
+            w = 0;
+        }
+        off += (int)w;
+        if (off < n) {
+            int rev = await c6_io(fd, C6_CO_EV_WRITE);
+
+            if (rev <= 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+/* 人为延迟。c6 0.6.7 没有异步 sleep 原语，所以这里是 **阻塞** 当前 worker 的
+ * 事件循环：只在「看首字节/时序」时用，吞吐门禁必须让它是 0。 */
+static void fu_wait_ms(int ms)
+{
+    struct timespec ts = { 0, 0 };
+
+    if (ms <= 0)
+        return;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, 0);
+}
+
+/* ---- 请求头扫描（零分配：全是缓冲内的指针扫描） ---- */
+
+/* 头结束下标（\r\n\r\n 之后）；没有 -1 */
+static int fu_find_head(const char *b, int n)
+{
+    int i = 0;
+
+    for (i = 3; i < n; i++)
+        if (b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n'
+            && b[i - 3] == '\r')
+            return i + 1;
+    return -1;
+}
+
+/* 大小写不敏感比较 a 与 b 的前 n 字节（不能拿 strcmp 比头名：HTTP 头大小写
+ * 不敏感，客户端发 Content-Length 还是 content-length 都得认） */
+static int fu_ieq(const char *a, const char *b, int n)
+{
+    int i = 0;
+
+    for (i = 0; i < n; i++) {
+        char x = a[i];
+        char y = b[i];
+
+        if (x >= 'A' && x <= 'Z')
+            x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z')
+            y = (char)(y - 'A' + 'a');
+        if (x != y)
+            return 0;
+    }
+    return 1;
+}
+
+/* 在头块里找 name，返回值起点；*vlen = 值长度（去掉前后空白）；-1 = 没有 */
+static int fu_find_hdr(const char *b, int n, const char *name, int *vlen)
+{
+    int nlen = (int)strlen(name);
+    int at = 0;
+
+    if (vlen)
+        *vlen = 0;
+    while (at < n) {
+        int e = at;
+        int v = 0;
+        int ve = 0;
+
+        while (e < n && b[e] != '\n')
+            e++;
+        if (e - at > nlen && b[at + nlen] == ':'
+            && fu_ieq(b + at, name, nlen)) {
+            v = at + nlen + 1;
+            while (v < e && (b[v] == ' ' || b[v] == '\t'))
+                v++;
+            ve = e;
+            while (ve > v && (b[ve - 1] == '\r' || b[ve - 1] == ' '))
+                ve--;
+            if (vlen)
+                *vlen = ve - v;
+            return v;
+        }
+        at = e + 1;
+    }
+    return -1;
+}
+
+/* Content-Length：没写 = 0（GET 类）；写坏了 -1 */
+static int fu_content_len(const char *b, int n)
+{
+    int vlen = 0;
+    int at = fu_find_hdr(b, n, "content-length", &vlen);
+    long v = 0;
+    int i = 0;
+
+    if (at < 0)
+        return 0;
+    if (vlen <= 0)
+        return -1;
+    for (i = 0; i < vlen; i++) {
+        if (b[at + i] < '0' || b[at + i] > '9')
+            return -1;
+        v = v * 10 + (b[at + i] - '0');
+        if (v > 1073741824L)
+            return -1;
+    }
+    return (int)v;
+}
+
+/* 请求头里有 `Connection: close` → 回完就关（HTTP/1.1 默认 keep-alive） */
+static int fu_conn_close(const char *b, int n)
+{
+    int vlen = 0;
+    int at = fu_find_hdr(b, n, "connection", &vlen);
+
+    if (at < 0 || vlen != 5)
+        return 0;
+    return fu_ieq(b + at, "close", 5);
+}
+
+/* 字面量匹配：返回新的下标，不匹配 -1 */
+static int fu_lit(const char *b, int n, int i, const char *pat)
+{
+    int p = 0;
+
+    while (pat[p]) {
+        if (i >= n || b[i] != pat[p])
+            return -1;
+        i++;
+        p++;
+    }
+    return i;
+}
+
+/* 是不是 `POST /v1/chat/completions[?query] HTTP/1.x`；是 → 1 且 *minor = x。
+ * 靶子只认这一个入口（其余 404），因为门禁只压这一条路径。 */
+static int fu_chat_req(const char *b, int n, int *minor)
+{
+    int i = 0;
+
+    while (i < n && (b[i] == '\r' || b[i] == '\n'))
+        i++;
+    if ((i = fu_lit(b, n, i, "POST ")) < 0)
+        return 0;
+    if ((i = fu_lit(b, n, i, "/v1/chat/completions")) < 0)
+        return 0;
+    if (i < n && b[i] == '?') {
+        while (i < n && b[i] != ' ' && b[i] != '\r')
+            i++;
+    }
+    if ((i = fu_lit(b, n, i, " HTTP/1.")) < 0)
+        return 0;
+    if (i >= n || b[i] < '0' || b[i] > '9')
+        return 0;
+    *minor = b[i] - '0';
+    return 1;
+}
+
+/* ---- 一个请求 ---- */
+
+/* 一个请求的解析结果（栈上，零分配） */
+struct FuReq {
+    int cl;             /* Content-Length（已修正为 >= 0） */
+    int close;          /* 回完就关 */
+    int sse;            /* 用 SSE 响应（--stream） */
+    int fail;           /* 注入 503（--fail-every） */
+};
+
+/* 同步：路由 + 头字段。返回 0 = 不认（只认 POST .../chat/completions） */
+static int fu_plan(const char *b, int head, struct FuReq *rq)
+{
+    int minor = 1;
+
+    if (!fu_chat_req(b, head, &minor)) {
+        rq->close = 1;
+        return 0;
+    }
+    rq->cl = fu_content_len(b, head);
+    if (rq->cl < 0)
+        rq->cl = 0;
+    rq->close = (minor == 0) || fu_conn_close(b, head);
+    rq->sse = fu_opt.stream ? 1 : 0;
+    rq->fail = 0;
+    fu_seq++;
+    if (fu_opt.fail_every > 0 && (fu_seq % fu_opt.fail_every) == 0)
+        rq->fail = 1;
+    return 1;
+}
+
+/* 同步：把响应拆成要发的段（普通响应 1 段；SSE = 头 + N×chunk + 尾）。
+ * 段表由调用方的栈提供，不分配。返回段数。 */
+static int fu_segs(const struct FuReq *rq, const char **seg, int *seglen)
+{
+    int i = 0;
+    int n = 0;
+
+    if (rq->fail) {
+        seg[0] = fu_bad;
+        seglen[0] = fu_bad_len;
+        return 1;
+    }
+    if (!rq->sse) {
+        seg[0] = fu_ok;
+        seglen[0] = fu_ok_len;
+        return 1;
+    }
+    seg[n] = fu_sse_head;
+    seglen[n] = fu_sse_head_len;
+    n++;
+    for (i = 0; i < fu_opt.chunks && n < FU_MAXSEG - 1; i++, n++) {
+        seg[n] = fu_sse_chunk;
+        seglen[n] = fu_sse_chunk_len;
+    }
+    seg[n] = fu_sse_end;
+    seglen[n] = (int)sizeof fu_sse_end - 1;
+    return n + 1;
+}
+
+/* 同步：一条请求处理完，缓冲里剩的字节（pipelining 的下一条）前移 */
+static int fu_shift(char *in, int len, int head, const struct FuReq *rq)
+{
+    int rest = len - head - rq->cl;
+
+    if (rest <= 0)
+        return 0;
+    memmove(in, in + head + rq->cl, (size_t)rest);
+    return rest;
+}
+
+/* 大 body（超出连接缓冲）边读边丢。返回 0 = ok，-1 = 连接坏了。
+ * 只有这种少见情况用嵌套 await——它不在 bench 的请求路径上。 */
+static async int fu_drain_body(int fd, char *in, int len, int head, int cl)
+{
+    int left = cl - (len - head);
+
+    while (left > 0) {
+        int cap = left < FU_IN_MAX ? left : FU_IN_MAX;
+        long n = await fu_read_some(fd, in, cap);
+
+        if (n <= 0)
+            return -1;
+        left -= (int)n;
+    }
+    return 0;
+}
+
+/* 把 nseg 段发出去：稳态每段一次 send，只有发不完才 await 可写。
+ * 和 FU_READ_AT 一样是宏：热路径上的 await 不能包进 async 函数。 */
+#define FU_SEND_SEGS(fd, seg, seglen, nseg, keep)                       \
+    do {                                                                \
+        int i_ = 0;                                                     \
+                                                                        \
+        for (i_ = 0; i_ < (nseg) && (keep) > 0; i_++) {                 \
+            int w_ = 0;                                                 \
+                                                                        \
+            while (w_ < (seglen)[i_]) {                                 \
+                long k_ = (long)send((fd), (seg)[i_] + w_,              \
+                                     (size_t)((seglen)[i_] - w_),       \
+                                     MSG_NOSIGNAL);                     \
+                                                                        \
+                if (k_ < 0) {                                           \
+                    if (errno == EINTR)                                 \
+                        continue;                                       \
+                    if (errno != EAGAIN && errno != EWOULDBLOCK) {      \
+                        (keep) = 0;                                     \
+                        break;                                          \
+                    }                                                   \
+                    k_ = 0;                                             \
+                }                                                       \
+                w_ += (int)k_;                                          \
+                if (w_ < (seglen)[i_]                                 \
+                    && await c6_io((fd), C6_CO_EV_WRITE) <= 0) {        \
+                    (keep) = 0;                                         \
+                    break;                                              \
+                }                                                       \
+            }                                                           \
+        }                                                               \
+    } while (0)
+
+/* 一条连接：keep-alive 循环。in 在协程帧里（每连接一块，随协程销毁），稳态
+ * 请求路径上一次分配都没有。
+ *
+ * 这里有意把 await 全内联（两个宏）：`await f(...)` 每调用一次都会建一个子
+ * 任务，见 FU_READ_AT 上面的实测数字。 */
+static async int fu_serve_conn(void *arg)
+{
+    int slot = (int)(long)arg;
+    int fd = fu_conns[slot];
+    char in[FU_IN_MAX] = { 0 };
+    const char *seg[FU_MAXSEG] = { 0 };
+    int seglen[FU_MAXSEG] = { 0 };
+    int len = 0;
+    int keep = 1;
+
+    while (keep > 0 && !fu_stop) {
+        struct FuReq rq = { 0 };
+        int head = fu_find_head(in, len);
+        int nseg = 0;
+        int n = 0;
+
+        /* 1. 攒够请求头（pipelining 时上一条剩下的字节已经在这里了） */
+        while (head < 0 && len < FU_IN_MAX - 1) {
+            FU_READ_AT(fd, in + len, FU_IN_MAX - 1 - len, n);
+            if (n <= 0) {
+                keep = 0;
+                break;
+            }
+            len += n;
+            head = fu_find_head(in, len);
+        }
+        if (keep <= 0)
+            break;
+        if (head < 0) {                 /* 头超过缓冲：431 然后关 */
+            keep = await fu_write_all(fd, fu_r431, fu_r431_len);
+            break;
+        }
+        if (!fu_plan(in, head, &rq)) {  /* 不认的路径：404 然后关 */
+            await fu_write_all(fd, fu_r404, fu_r404_len);
+            break;
+        }
+        /* 2. 吃掉 body（不看内容；大 body 边读边丢） */
+        if (rq.cl > FU_IN_MAX - head) {
+            if (await fu_drain_body(fd, in, len, head, rq.cl) != 0) {
+                keep = 0;
+                break;
+            }
+            len = 0;
+        } else {
+            while (len - head < rq.cl) {
+                FU_READ_AT(fd, in + len, FU_IN_MAX - len, n);
+                if (n <= 0) {
+                    keep = 0;
+                    break;
+                }
+                len += n;
+            }
+            if (keep <= 0)
+                break;
+        }
+        /* 3. 发响应 */
+        nseg = fu_segs(&rq, seg, seglen);
+        fu_wait_ms(fu_opt.latency_ms);
+        FU_SEND_SEGS(fd, seg, seglen, nseg, keep);
+        if (keep <= 0)
+            break;
+        /* 4. 剩余字节前移，下一轮接着解 */
+        len = fu_shift(in, len, head, &rq);
+        if (rq.close)
+            keep = 0;
+    }
+    if (fd > 0)
+        close(fd);
+    fu_conns[slot] = 0;
+    return 0;
+}
+
+/* ---- 连接槽位（停机时要把挂着的协程 wake 起来） ---- */
+
+static int fu_track(int fd)
+{
+    int i = 0;
+
+    for (i = 0; i < FU_MAXCONN; i++) {
+        int s = (fu_conn_hint + i) & (FU_MAXCONN - 1);
+
+        if (fu_conns[s] == 0) {
+            fu_conns[s] = fd;
+            fu_conn_hint = (s + 1) & (FU_MAXCONN - 1);
+            return s;
+        }
+    }
+    return -1;
+}
+
+/* 停机：把活连接全部 shutdown，挂着的读立刻返回 0，协程自己走清理路径 */
+static void fu_drain(void)
+{
+    int i = 0;
+
+    for (i = 0; i < FU_MAXCONN; i++)
+        if (fu_conns[i] > 0)
+            shutdown(fu_conns[i], SHUT_RDWR);
+}
+
+/* ---- accept 线程 + 事件循环 ---- */
+
+/* accept 一次：1 = 已投递（继续拿）；0 = 本轮没了（EAGAIN）；-1 = 出错 */
+static int fu_accept_one(void)
+{
+    struct sockaddr_in sa = { 0 };
+    socklen_t slen = (socklen_t)sizeof sa;
+    int fd = accept(fu_lfd, (struct sockaddr *)&sa, &slen);
+    int one = 1;
+
+    if (fd < 0) {
+        if (errno == EINTR || errno == ECONNABORTED)
+            return 1;
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return 0;
+        return -1;
+    }
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof one);
+    fu_nonblock(fd);
+    if (fu_qw < 0 || write(fu_qw, &fd, sizeof fd) != (ssize_t)sizeof fd) {
+        close(fd);          /* 通知管道满：丢连接，绝不阻塞 accept 线程 */
+        fu_dropped++;
+        return 1;
+    }
+    return 1;
+}
+
+/* 线程体：poll 监听 fd + wake 管道；停机 = wake 可读 → 关通知管道 → 退出。
+ * 只碰 fd，不碰任何请求数据，所以不需要锁。 */
+static void *fu_accept_thread(void *arg)
+{
+    struct pollfd pf[2] = { { 0, 0, 0 }, { 0, 0, 0 } };
+
+    (void)arg;
+    pf[0].fd = fu_lfd;
+    pf[0].events = POLLIN;
+    pf[0].revents = 0;
+    pf[1].fd = fu_wake_r;
+    pf[1].events = POLLIN;
+    pf[1].revents = 0;
+    while (!fu_stop) {
+        int rc = poll(pf, 2, -1);
+
+        if (rc < 0) {
+            if (errno == EINTR && !fu_stop)
+                continue;
+            break;
+        }
+        if (pf[1].revents)
+            break;
+        if (!(pf[0].revents & POLLIN))
+            continue;
+        while (fu_accept_one() == 1)
+            ;
+        pf[0].revents = 0;
+        pf[1].revents = 0;
+    }
+    close(fu_qw);
+    fu_qw = -1;
+    return 0;
+}
+
+/* 从通知管道读一个完整的 4 字节 fd 记录：1 = 拿到，0 = EOF，-1 = 错。
+ * 记录对齐靠「写端只写 4 字节、读端只按 4 字节读」保证。 */
+static async int fu_read_fd(int qr, int *fd)
+{
+    char b[4] = { 0 };
+    int got = 0;
+    unsigned int u = 0;
+
+    while (got < 4) {
+        long n = await fu_read_some(qr, b + got, 4 - got);
+
+        if (n <= 0)
+            return 0;
+        got += (int)n;
+    }
+    u = (unsigned int)(unsigned char)b[0]
+        | ((unsigned int)(unsigned char)b[1] << 8)
+        | ((unsigned int)(unsigned char)b[2] << 16)
+        | ((unsigned int)(unsigned char)b[3] << 24);
+    *fd = (int)u;
+    return 1;
+}
+
+/* 事件循环里的唯一入口协程：来一个连接 co 一个，管道 EOF 时收尾。 */
+static async int fu_dispatch(void *arg)
+{
+    int qr = (int)(long)arg;
+
+    while (!fu_stop) {
+        int fd = 0;
+        int rc = await fu_read_fd(qr, &fd);
+
+        if (rc <= 0)
+            break;
+        if (fu_stop) {
+            close(fd);
+            continue;
+        }
+        rc = fu_track(fd);
+        if (rc < 0) {
+            close(fd);
+            continue;
+        }
+        co fu_serve_conn((void *)(long)rc);
+    }
+    fu_drain();
+    fu_done = 1;
+    return 0;
+}
+
+/* ---- 信号 ---- */
+
+static void fu_on_signal(int sig)
+{
+    int e = errno;
+
+    (void)sig;
+    fu_stop = 1;
+    if (fu_wake_w >= 0) {
+        ssize_t r = write(fu_wake_w, "x", 1);
+
+        (void)r;
+    }
+    errno = e;
+}
+
+static void fu_install_signals(void)
+{
+    struct sigaction sa = { 0 };
+
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGPIPE, &sa, 0);
+    sa.sa_handler = fu_on_signal;
+    sa.sa_flags = 0;        /* 不设 SA_RESTART：epoll_wait 要被 EINTR 打断 */
+    sigaction(SIGINT, &sa, 0);
+    sigaction(SIGTERM, &sa, 0);
+}
+
+/* ---- worker / supervisor ---- */
+
+/* 驱动协程调度直到 dispatch 收尾。信号会把 epoll_wait 打断（它不受
+ * SA_RESTART 影响），__c6_co_run 于是提前返回：先补一刀 drain，再继续驱动，
+ * 等 accept 线程把通知管道关上。spin 上限只是防御（正常一轮就收）。 */
+static void fu_pump(void)
+{
+    int spin = 0;
+
+    for (;;) {
+        __c6_co_run();
+        if (fu_done)
+            break;
+        if (!fu_stop)
+            break;
+        fu_drain();
+        if (++spin > 100000)
+            break;
+    }
+}
+
+static int fu_worker(int lfd)
+{
+    int q[2] = { -1, -1 };
+    int wk[2] = { -1, -1 };
+    pthread_t th = 0;
+    int i = 0;
+
+    if (lfd < 0) {
+        printf("fake_upstream: worker 没有监听 fd\n");
+        return 1;
+    }
+    if (pipe(q) != 0 || pipe(wk) != 0) {
+        printf("fake_upstream: pipe 失败（errno=%d）\n", errno);
+        return 1;
+    }
+    for (i = 0; i < 2; i++) {
+        fu_nonblock(q[i]);
+        fu_nonblock(wk[i]);
+    }
+    fu_lfd = lfd;
+    fu_qr = q[0];
+    fu_qw = q[1];
+    fu_wake_r = wk[0];
+    fu_wake_w = wk[1];
+    fu_install_signals();
+    if (pthread_create(&th, 0, fu_accept_thread, 0) != 0) {
+        printf("fake_upstream: accept 线程起不来\n");
+        return 1;
+    }
+    co fu_dispatch((void *)(long)fu_qr);
+    fu_pump();
+    pthread_join(th, 0);
+    printf("fake_upstream: worker 退出（requests=%ld dropped=%ld）\n",
+           fu_seq, fu_dropped);
+    for (i = 0; i < 2; i++) {
+        close(q[i]);
+        close(wk[i]);
+    }
+    return 0;
+}
+
+static int fu_kids[FU_MAXWORKER];
+static int fu_nkids = 0;
+
+static void fu_on_parent_signal(int sig)
+{
+    int i = 0;
+
+    (void)sig;
+    fu_stop = 1;
+    for (i = 0; i < fu_nkids; i++)
+        if (fu_kids[i] > 0)
+            kill(fu_kids[i], SIGTERM);
+}
+
+static void fu_install_parent_signals(void)
+{
+    struct sigaction sa = { 0 };
+
+    sa.sa_handler = fu_on_parent_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, 0);
+    sigaction(SIGTERM, &sa, 0);
+}
+
+static void fu_forget_kid(int pid)
+{
+    int i = 0;
+
+    for (i = 0; i < fu_nkids; i++)
+        if (fu_kids[i] == pid)
+            fu_kids[i] = 0;
+    if (fu_nkids > 0)
+        fu_nkids--;
+}
+
+static void fu_kill_kids(void)
+{
+    int i = 0;
+
+    for (i = 0; i < FU_MAXWORKER; i++)
+        if (fu_kids[i] > 0) {
+            kill(fu_kids[i], SIGTERM);
+            fu_kids[i] = 0;
+        }
+    fu_nkids = 0;
+}
+
+/* 父进程只当监工：fork N 个 worker、转发 SIGTERM、收尸；自己不 accept。 */
+static int fu_supervise(int lfd)
+{
+    int i = 0;
+    int rc = 0;
+
+    fu_install_parent_signals();
+    for (i = 0; i < fu_opt.workers; i++) {
+        pid_t pid = fork();
+
+        if (pid < 0) {
+            printf("fake_upstream: fork 失败（worker %d）\n", i);
+            fu_kill_kids();
+            return 1;
+        }
+        if (pid == 0) {
+            int fd = lfd;
+
+            if (fu_opt.reuseport)
+                fd = fu_listen(fu_opt.host, fu_opt.port, 1);
+            _exit(fu_worker(fd));
+        }
+        fu_kids[fu_nkids++] = (int)pid;
+    }
+    while (fu_nkids > 0) {
+        int st = 0;
+        pid_t pid = waitpid(-1, &st, 0);
+
+        if (pid < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        fu_forget_kid((int)pid);
+        if (!fu_stop && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+            printf("fake_upstream: worker %d 异常退出（status=%d）\n",
+                   (int)pid, st);
+            rc = 1;
+            fu_kill_kids();
+        }
+    }
+    return rc;
+}
+
+int main(int argc, char **argv)
+{
+    int lfd = -1;
+
+    fu_defaults();
+    if (fu_parse_args(argc, argv) != 0) {
+        fu_usage();
+        return 2;
+    }
+    if (fu_opt.help) {
+        fu_usage();
+        return 0;
+    }
+    if (fu_build() != 0) {
+        printf("fake_upstream: 预生成响应失败\n");
+        return 1;
+    }
+    /* 非 reuseport（或单 worker）：父进程把监听建好，fork 出来的 worker
+     * 共享同一个 accept 队列；reuseport 多 worker 时每个 worker 自己 bind。 */
+    if (!fu_opt.reuseport || fu_opt.workers <= 1) {
+        lfd = fu_listen(fu_opt.host, fu_opt.port, fu_opt.reuseport);
+        if (lfd < 0) {
+            printf("fake_upstream: listen %s:%d 失败（端口被占用？）\n",
+                   fu_opt.host, fu_opt.port);
+            return 1;
+        }
+    }
+    printf("listen %s:%d workers=%d\n", fu_opt.host, fu_opt.port,
+           fu_opt.workers);
+    if (fu_opt.stream)
+        printf("mode stream chunks=%d latency=%dms fail_every=%d\n",
+               fu_opt.chunks, fu_opt.latency_ms, fu_opt.fail_every);
+    fflush(stdout);
+    if (fu_opt.workers <= 1)
+        return fu_worker(lfd);
+    return fu_supervise(lfd);
+}
