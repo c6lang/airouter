@@ -68,14 +68,18 @@ static StrS up_trim(StrS s)
 
 /* ---- 字符串扫描（零分配） ---- */
 
-static int up_find_crlf(const char *p, int n)
+/* 不能加 static：import 是文本包含，单 TU 测试能直接看见这个函数；但 c6c
+ * build 按模块独立编 TU（CTU），static 不外链，air.up 是跨模块调用者，
+ * 会静默解析成 0 并在读上游头/chunk 时崩。别再把这三个改回 static。 */
+int up_find_crlf(const char *p, int n)
 {
     for (int i = 0; i + 1 < n; i++)
         if (p[i] == '\r' && p[i + 1] == '\n') return i;
     return -1;
 }
 
-static int up_find_head(const char *p, int n)
+/* 非 static 理由同 up_find_crlf：air.up 跨 TU 调它找响应头空行 */
+int up_find_head(const char *p, int n)
 {
     for (int i = 0; i + 3 < n; i++)
         if (p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r'
@@ -149,8 +153,9 @@ static int up_hexval(char ch)
     return -1;
 }
 
-/* chunk 长度行 "1a" / "1a;ext"；扩展参数忽略 */
-static int up_parse_hex(const char *p, int n, i64 *out)
+/* chunk 长度行 "1a" / "1a;ext"；扩展参数忽略。
+ * 非 static 理由同 up_find_crlf：air.up 跨 TU 调它解分块长度行。 */
+int up_parse_hex(const char *p, int n, i64 *out)
 {
     i64 v = 0;
     int i = 0;
@@ -328,11 +333,18 @@ test "up_head_parse：chunked 大小写不敏感且优先于 CL；1xx 空头" {
     char raw[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, Chunked\r\n"
                  "Content-Length: 99\r\n\r\n";
     UpHead h = { 0 };
+    i64 sz = 0;
 
     UP_T(1, "chunked 优先", up_test_parse(raw, &h) == 1 && h.chunked
         && h.content_length == -1);
     UP_T(2, "1xx", up_test_parse("HTTP/1.1 100 Continue\r\n\r\n", &h) == 1
         && h.status == 100 && h.headers.len == 0);
+    /* 下面三个导出函数给 air.up 跨 TU 调；本测试只钉行为，导出符号看 nm */
+    UP_T(3, "find_head", up_find_head("ab\r\n\r\ncd", 8) == 2);
+    UP_T(4, "find_crlf", up_find_crlf("ab\r\ncd", 6) == 2
+        && up_find_crlf("abcd", 4) == -1);
+    UP_T(5, "parse_hex", up_parse_hex("1a;ext", 6, &sz) && sz == 26
+        && !up_parse_hex("", 0, &sz) && !up_parse_hex("zz", 2, &sz));
 }
 
 test "up_head_parse：Connection 与 HTTP/1.0 的 keep-alive 默认值" {
