@@ -11,14 +11,12 @@
  * cluster 反向 import 会成环。所以 app 拥有监听与 accept 循环，cluster 只做
  * 启动期编排（timer 收割线程、state poller）与跨线程共享的原子计数/端点。
  *
- * 为什么运行时只有 1 个事件循环：当前配对的 rt.c6（v2）调度器状态是
- * **进程级** static（C6_CO2_TASKS/RUN/CUR/FDS/EVS 全都没有 __thread，注释也
- * 写明「单线程的进程级状态」），多线程各自 __c6_co_run() 会共享同一任务表与
- * epoll 等待集。实测 4 条线程各跑 co + __c6_co_run() 时，A 线程的任务会被
- * B 线程的 fd 就绪唤醒、read 落到空 fd 返回 -11（EAGAIN）甚至挂死。因此
- * cluster_workers_effective() 把解析出的 worker 数折成 1：配置仍接受 0..16
- * 并记录“请求了几个”，实际只跑 1 个单线程事件循环；多 worker 需要先把
- * rt.c6 调度器改成 __thread，不在本模块范围。
+ * 多 worker：配对的运行时（rt_local.c6）把 v2 调度器的任务表、runlist、
+ * epoll 等待集、当前任务和错误槽都改成每线程一份，所以每个 worker 线程
+ * 可以各自跑 `__c6_co_run()`。cluster_workers_effective() 算出真正的事件
+ * 循环数（0=auto min(cpu,8)，其余钳 1..16），由 air.app 按这个数起线程：
+ * 主线程是 worker 0，其余 worker 各自建一个 SO_REUSEPORT 监听套接字。
+ * 跨 worker 共享的状态只允许原子计数（下面 cluster_*_a）与只读配置快照。
  */
 #include <stdio.h>
 #include <string.h>
@@ -106,12 +104,12 @@ static int cluster_workers_resolve(int req, int cpu)
     return n;
 }
 
-/* rt v2 调度器是进程级单线程状态，多线程 __c6_co_run 会互相踩（见文件头），
- * 所以实际事件循环数恒为 1；单独抽成函数让单测钉住这个决定。 */
-static int cluster_workers_effective(int resolved)
+/* 实际事件循环数：调度器状态每线程一份后，解析出的 worker 数就是实际数。
+ * 入参既接受原始请求值（0=auto → min(cpu_count,8)），也接受已经 resolve
+ * 过的值；统一再钳一次 1..16，保证旁路调用也落在合法区间。 */
+int cluster_workers_effective(int requested)
 {
-    (void)resolved;
-    return 1;
+    return cluster_workers_resolve(requested, std.os.thread.cpu_count());
 }
 
 static void cluster_copy_node(StrS node)
@@ -429,11 +427,8 @@ int!error cluster_run(Cfg *cfg)
         air.timer.tmr_thread_start();
         if (cfg->state_poll_ms > 0)
             cluster_poll_start(cfg->state_poll_ms);
-        if (req > cluster_workers_act)
-            air.util.log_emit(1, S("air.cluster"),
-                S("多 worker 不可用：rt v2 调度器单线程，降为 1 事件循环"));
         air.util.log_emit(2, S("air.cluster"),
-            cluster_text(f"workers={cluster_workers_act} requested={req}"));
+            cluster_text(f"workers={cluster_workers_act} (requested={req})"));
     }
     return 0;
 }
@@ -705,8 +700,32 @@ test "worker 解析：0=auto min(cpu,8)、上限 16、负值钳 1" {
         return err(8, "极大值钳 16");
     if (cluster_workers_resolve(-5, 8) != 1)
         return err(9, "负值钳 1");
-    if (cluster_workers_effective(8) != 1)
-        return err(10, "运行时只跑 1 个事件循环");
+    /* 配对的运行时调度器已按线程隔离，解析出的 worker 数不再折成 1 */
+    if (cluster_workers_effective(8) != 8)
+        return err(10, "8 个 worker 应全部生效");
+}
+
+test "worker 生效数：0=auto min(cpu,8)，1/4/16 原样，越界钳到 1..16" {
+    int cpu = std.os.thread.cpu_count();
+    int exp = cpu < 1 ? 1 : (cpu > 8 ? 8 : cpu);
+    int n = cluster_workers_effective(0);
+
+    if (n != exp)
+        return err(1, "0=auto 应等于 min(cpu,8)");
+    if (n < 1 || n > 8)
+        return err(2, "auto 结果必须落在 1..8");
+    if (cluster_workers_effective(1) != 1)
+        return err(3, "1 原样");
+    if (cluster_workers_effective(4) != 4)
+        return err(4, "4 原样");
+    if (cluster_workers_effective(16) != 16)
+        return err(5, "16 原样");
+    if (cluster_workers_effective(17) != 16)
+        return err(6, "超过上限钳到 16");
+    if (cluster_workers_effective(999999) != 16)
+        return err(7, "极大值钳到 16");
+    if (cluster_workers_effective(-3) != 1)
+        return err(8, "负值钳到 1");
 }
 
 test "连接/请求计数：上限准入、归还配对、非负，测试后复位" {
@@ -740,6 +759,26 @@ test "连接/请求计数：上限准入、归还配对、非负，测试后复�
     cluster_requests_a.store(req0);
 }
 
+test "全局连接上限：跨 worker 共享同一份原子额度，不超发" {
+    i64 base = cluster_conns();
+    int max = (int)base + 1;
+
+    /* 模拟 worker A 占住唯一名额 */
+    if (!cluster_conn_try_acquire(max))
+        return err(1, "worker A 应拿到空额");
+    /* 模拟 worker B 在同一进程级上限下申请：必须被拒 */
+    if (cluster_conn_try_acquire(max)) {
+        cluster_conn_release();
+        cluster_conn_release();
+        return err(2, "worker B 不该突破进程级上限");
+    }
+    if (cluster_conns() != base + 1)
+        return err(3, "另一个 worker 被拒后计数不应变化");
+    cluster_conn_release();
+    if (cluster_conns() != base)
+        return err(4, "释放后应回到 base");
+}
+
 test "cluster_run：记录请求/实际 worker，零 max_conns 不起后台线程" {
     Cfg c = { 0 };
     int old_drain = cluster_is_draining();
@@ -757,21 +796,24 @@ test "cluster_run：记录请求/实际 worker，零 max_conns 不起后台线�
         return err(2, "应返回 0");
     if (cluster_workers_requested() != cluster_workers_resolve(0, cpu))
         return err(3, "auto 应记下解析值");
-    if (cluster_workers_active() != 1)
-        return err(4, "实际只能是 1 个事件循环");
+    /* 调度器已每线程化：active 应等于 effective 生效数，不再恒为 1 */
+    if (cluster_workers_active() != cluster_workers_effective(0))
+        return err(4, "active 应等于生效 worker 数");
     if (cluster_draining() != 0)
         return err(5, "启动应清掉排空标志");
     c.workers = 99;
     rc = cluster_run(&c) catch e {
         return err(6, "钳制路径不该失败");
     };
-    if (rc != 0 || cluster_workers_requested() != 16)
-        return err(7, "超出上限应钳到 16");
+    if (rc != 0 || cluster_workers_requested() != 16
+        || cluster_workers_active() != 16)
+        return err(7, "超出上限应钳到 16 并生效 16");
     c.workers = -3;
     rc = cluster_run(&c) catch e {
         return err(8, "负值路径不该失败");
     };
-    if (rc != 0 || cluster_workers_requested() != 1)
+    if (rc != 0 || cluster_workers_requested() != 1
+        || cluster_workers_active() != 1)
         return err(9, "负值应钳到 1");
     cluster_set_draining(old_drain);
 }

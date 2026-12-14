@@ -1,8 +1,8 @@
 /* air.app：组装根 —— 连接循环 + 路由 switch + 优雅退出。
  *
- * 依赖：air.{base,cfg,util,http,state,auth,openai,mcp,cluster}、std.net.tcp。
+ * 依赖：air.{base,cfg,util,http,state,auth,openai,mcp,cluster}。
  * 不做：不含业务分支（转发在 air.openai、JSON-RPC 在 air.mcp、鉴权在
- *       air.auth）、不做 worker 编排（M9 归 air.cluster）。
+ *       air.auth）、不做 worker 数规划（在 air.cluster）。
  *
  * M9b 第 1 部分（数据面接线）：
  *   - 每个连接一个 air.http.HttpConn（in/body 缓冲跟连接同生共死，keep-alive
@@ -16,13 +16,13 @@
  *   - 方法校验：/v1/* 与 /mcp、/admin/mcp、/auth/login 只收 POST，
  *     探针/元数据只收 GET；未知路径 404；
  *   - 连接上限按 cfg->max_conns 计数（air.cluster 的原子计数），超限回 503
- *     并关；计数用 defer 归还；
- *   - 多 worker：v2 运行时的任务表/等待集/当前任务是进程级无锁 static
- *     （rt.c6 写明「单线程的进程级状态」），多线程各自 __c6_co_run() 会共享
- *     同一任务表。实测 4 线程会把 A 的任务用 B 的 fd 就绪唤醒（read 落到
- *     空 fd 返回 -11）。因此本文件只跑 1 个事件循环，cluster 记录请求数并
- *     打降级告警；真正多 worker 需先改 rt.c6 调度器为 __thread，不在本模块；
- *   - state 轮询 / timer 收割由 main 调 cluster_run 起，本文件不启动后台线程。
+ *     并关；计数用 defer 归还；计数是进程级原子，多 worker 共享同一上限；
+ *   - 多 worker：运行时调度器已按线程隔离，主线程是 worker 0，其余 worker
+ *     各自建自己的 SO_REUSEPORT 监听套接字（setsockopt 必须在 bind 前）并
+ *     跑自己的 `__c6_co_run()`；内核按连接分流，无跨线程共享任务表；
+ *   - 共享状态审计：本文件没有可变的非原子 static；启动期写入的连接/请求体
+ *     上限用 Atomic 保存，之后所有 worker 只读；/metrics 的计数走 cluster 原子；
+ *   - state 轮询 / timer 收割由 main 调 cluster_run 起一次，本文件不启动后台线程。
  *
  * 为什么监听在这里而不是 cluster_run：cluster 要调 app_serve_conn，app 要调
  * cluster 的 handler，双向 import 是编译错误。所以监听与连接循环留在 app，
@@ -36,6 +36,8 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <netdb.h>
+#include <arpa/inet.h>
 
 module air.app;
 import air.auth;
@@ -47,8 +49,8 @@ import air.mcp;
 import air.openai;
 import air.state;
 import air.util;
+import std.core.atomic;
 import std.core.types;
-import std.net.tcp;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
@@ -81,11 +83,12 @@ static const char APP_404[] = "{\"error\":{\"message\":\"not found\","
 static const char APP_501[] = "{\"error\":{\"message\":\"not implemented\","
                              "\"type\":\"not_implemented\"}}";
 
-/* 启动时从 cfg 抄一次，之后只读（AGENTS §0.2.6 允许的 cfg 只读全局） */
-static int app_max_conns = 0;            /* 0 = 不限 */
-static i64 app_cfg_max_body = APP_MAX_BODY_DEFAULT;
-/* 连接数由 air.cluster 的原子计数持有（cluster_conns / try_acquire），
- * 这样 /metrics 能看到当前活跃连接，将来多 worker 时准入也不会超发。 */
+/* 启动时从 cfg 写一次，之后只读；用 Atomic 发布，保证 worker 线程启动后读到
+ * 的值一定可见，也满足「跨线程共享只允许原子/只读快照」的审计要求。 */
+static Atomic app_max_conns_a = { 0 };          /* 0 = 不限 */
+static Atomic app_cfg_max_body_a = { APP_MAX_BODY_DEFAULT };
+/* 连接数由 air.cluster 的原子计数持有（cluster_conns / try_acquire）：
+ * 额度是进程级共享的，多 worker 同时准入也不会超过 max_conns。 */
 
 static const char *app_reason(int status)
 {
@@ -492,7 +495,7 @@ static i64 app_max_body(void)
     if (r.st)
         v = r.st->lim.max_request_bytes;
     air.state.state_release(r);
-    return app_body_limit_pick(app_cfg_max_body, v);
+    return app_body_limit_pick((i64)app_cfg_max_body_a.load(), v);
 }
 
 /* 超限：回 503（OpenAI 形状）再关，拒绝路径不占常驻连接状态与计数额度 */
@@ -518,8 +521,10 @@ async int app_serve_conn(void *arg)
 
     if (fd < 0)
         return -1;
-    /* 准入也走 cluster 的原子 CAS：计数被 /metrics 读取，满额绝不超发 */
-    if (!air.cluster.cluster_conn_try_acquire(app_max_conns))
+    /* 准入也走 cluster 的原子 CAS：计数被 /metrics 读取，多 worker 共享同一
+     * 进程级上限，满额时任何 worker 都不会超发 */
+    if (!air.cluster.cluster_conn_try_acquire(
+            (int)app_max_conns_a.load()))
         return await app_reject_overload(fd);
     /* 用 defer 保证每条退出路径（EOF、解析错、handler 关、IO 错）都归还额度 */
     defer air.cluster.cluster_conn_release();
@@ -577,15 +582,44 @@ static async int app_accept_loop(int lfd)
     }
 }
 
-/* "host:port" -> 监听 fd（非阻塞）。启动期调用一次，允许阻塞解析。 */
-static int app_listen(StrS addr, int backlog)
+/* 端口转十进制服务名，给 getaddrinfo 用（不改全局状态，便于多 worker 并发） */
+static void app_port_text(int port, char *buf, int cap)
+{
+    char rev[8] = { 0 };
+    int n = 0;
+    int i = 0;
+
+    while (port > 0 && n < 8) {
+        rev[n++] = (char)('0' + port % 10);
+        port /= 10;
+    }
+    if (n >= cap)
+        n = cap - 1;
+    for (i = 0; i < n; i++)
+        buf[i] = rev[n - 1 - i];
+    buf[n] = 0;
+}
+
+/* "host:port" -> 监听 fd（非阻塞）。
+ *
+ * 为什么不用 std.net.tcp 的 tcp_listen：它只设 SO_REUSEADDR，多个 worker 各建
+ * 自己的监听时第二个 bind 会 EADDRINUSE。这里在 bind 前加 SO_REUSEPORT，让
+ * 内核把新连接按哈希分给某个 worker 的监听套接字（无 accept 惊群、无共享锁）。
+ * reuseport=0 是配置里的调试开关（--no-reuseport），此时由 app_run 建唯一
+ * 监听 fd 给所有 worker 共享。 */
+static int app_listen(StrS addr, int backlog, int reuseport)
 {
     char host[64] = { 0 };
+    char svc[8] = { 0 };
+    struct addrinfo hints = { 0 };
+    struct addrinfo *res = 0;
+    struct addrinfo *ai = 0;
     int port = 0;
     int colon = -1;
     int i = 0;
     int ok = 0;
-    Tcp t = { -1 };
+    int fd = -1;
+    int one = 1;
 
     colon = air.util.str_find_from(addr, S(":"), 0);
     if (colon > 0 && colon < 63) {
@@ -601,45 +635,110 @@ static int app_listen(StrS addr, int backlog)
             host[i] = addr.data[i];
         host[i] = 0;
     }
-    if (port <= 0)
+    if (port <= 0 || port > 65535)
         return -1;
-    t = tcp_listen(host[0] ? host : (const char *)0, port, backlog);
-    if (!t.ok())
+    if (backlog <= 0)
+        backlog = 8;
+    app_port_text(port, svc, (int)sizeof svc);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(host[0] ? host : (const char *)0, svc, &hints, &res) != 0)
         return -1;
-    if (app_set_nonblock(t.fd) != 0) {
-        t.close_socket();
+    for (ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0)
+            continue;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one,
+                   (socklen_t)sizeof one);
+        if (reuseport) {
+            if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one,
+                           (socklen_t)sizeof one) != 0) {
+                close(fd);
+                fd = -1;
+                continue;
+            }
+        }
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) != 0
+            || listen(fd, backlog) != 0
+            || app_set_nonblock(fd) != 0) {
+            close(fd);
+            fd = -1;
+            continue;
+        }
+        break;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+/* 每个 worker 的入口：建/复用监听 → 起 accept 协程 → 跑自己的调度器。
+ * 共享监听只在 --no-reuseport 调试模式出现；默认每个 worker 走 app_listen
+ * 里带 SO_REUSEPORT 的分支，调度器状态由运行时按线程隔离。 */
+static int app_worker_start(int idx, Cfg *cfg, int shared_fd)
+{
+    int lfd = shared_fd;
+
+    if (lfd < 0)
+        lfd = app_listen(cfg->listen, cfg->backlog, cfg->reuseport ? 1 : 0);
+    if (lfd < 0) {
+        fprintf(stderr, "airouter: worker %d listen 失败"
+                        "（--listen 无效或端口被占用）\n", idx);
         return -1;
     }
-    return t.fd;
+    co app_accept_loop(lfd);
+    return 0;
+}
+
+static int app_worker(int idx, Cfg *cfg, int shared_fd)
+{
+    if (app_worker_start(idx, cfg, shared_fd) != 0)
+        return 1;
+    for (;;)
+        __c6_co_run();
+    return 0;
 }
 
 int app_run(Cfg *cfg)
 {
     char addr[128] = { 0 };
-    int lfd = 0;
+    int n = 0;
+    int share_fd = -1;
     int i = 0;
 
     if (!cfg)
         return 1;
-    lfd = app_listen(cfg->listen, cfg->backlog);
-    if (lfd < 0) {
-        fprintf(stderr, "airouter: listen 失败（--listen 无效或端口被占用）\n");
-        return 1;
-    }
+    n = air.cluster.cluster_workers_effective(cfg->workers);
+    if (n < 1)
+        n = 1;
     /* 启动期写入连接/请求体上限，之后只读；app_max_body 取这里 cfg 与
      * State.lim.max_request_bytes 的较小值（CLI 为进程级硬上限）。 */
-    app_max_conns = cfg->max_conns;
-    app_cfg_max_body = cfg->max_request_bytes;
+    app_max_conns_a.store((i64)cfg->max_conns);
+    app_cfg_max_body_a.store(cfg->max_request_bytes);
     for (i = 0; i < cfg->listen.len && i < 127; i++)
         addr[i] = cfg->listen.data[i];
     addr[i] = 0;
-    /* 只跑一个事件循环：v2 调度器全局单线程（见文件头），cluster_run 已把
-     * 请求/实际 worker 数记下并打过降级告警。 */
-    printf("airouter %s listening on %s (workers=%d, keep-alive, "
-           "max_conns=%d)\n", AIR_VERSION, addr,
-           air.cluster.cluster_workers_active(), cfg->max_conns);
+    /* --no-reuseport 调试模式：先建唯一监听 fd，所有 worker 共享同一个；
+     * 默认模式每个 worker 自己建带 SO_REUSEPORT 的监听。 */
+    if (!cfg->reuseport) {
+        share_fd = app_listen(cfg->listen, cfg->backlog, 0);
+        if (share_fd < 0) {
+            fprintf(stderr, "airouter: listen 失败"
+                            "（--listen 无效或端口被占用）\n");
+            return 1;
+        }
+    }
+    if (app_worker_start(0, cfg, share_fd) != 0) {
+        if (share_fd >= 0)
+            close(share_fd);
+        return 1;
+    }
+    for (i = 1; i < n; i++)
+        spawn app_worker(i, cfg, share_fd);
+    printf("airouter %s listening on %s (workers=%d (requested=%d), "
+           "keep-alive, max_conns=%d)\n", AIR_VERSION, addr, n,
+           air.cluster.cluster_workers_requested(), cfg->max_conns);
     fflush(stdout);
-    co app_accept_loop(lfd);
     for (;;)
         __c6_co_run();
     return 0;
@@ -882,4 +981,49 @@ test "app_path_of：剥离 query、无 query 原样、空 path 边界" {
         return err(3, "空 query");
     if (app_path_of(S("?a=1")).len != 0)
         return err(4, "query-only 应剩空 path");
+}
+
+test "app_listen：SO_REUSEPORT 允许两个 worker 绑同端口且非阻塞" {
+    int probe = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = { 0 };
+    socklen_t slen = (socklen_t)sizeof sa;
+    char addr[64] = { 0 };
+    StrS a = S("");
+    int p1 = -1;
+    int p2 = -1;
+    int port = 0;
+
+    if (probe < 0)
+        return err(1, "socket");
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(0);
+    if (bind(probe, (struct sockaddr *)&sa, (socklen_t)sizeof sa) != 0) {
+        close(probe);
+        return err(2, "bind 临时端口失败");
+    }
+    if (getsockname(probe, (struct sockaddr *)&sa, &slen) != 0) {
+        close(probe);
+        return err(3, "getsockname");
+    }
+    port = (int)ntohs(sa.sin_port);
+    close(probe);
+    snprintf(addr, sizeof addr, "127.0.0.1:%d", port);
+    a = (StrS){ addr, (int)strlen(addr) };
+    p1 = app_listen(a, 16, 1);
+    if (p1 < 0)
+        return err(4, "第一个 listener 失败");
+    p2 = app_listen(a, 16, 1);
+    if (p2 < 0) {
+        close(p1);
+        return err(5, "第二个 listener 应因 SO_REUSEPORT 成功");
+    }
+    if (p1 == p2 || (fcntl(p1, F_GETFL, 0) & O_NONBLOCK) == 0
+        || (fcntl(p2, F_GETFL, 0) & O_NONBLOCK) == 0) {
+        close(p1);
+        close(p2);
+        return err(6, "两个监听 fd 应独立且都是非阻塞");
+    }
+    close(p1);
+    close(p2);
 }

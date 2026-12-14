@@ -558,7 +558,10 @@ static int store_open_file(Cfg *cfg, Store *out)
     fs->lock.handle = -1;
     {
         int rc = file_store_init(fs, cfg) catch e {
-            air.util.log_emit(0, S("store"), e.msg);
+            /* e.msg 是 const char *，log_emit 第三参要的是 16 字节切片：
+             * C99 发射会把指针当切片结构体读，必须显式转成 (ptr,len)。 */
+            air.util.log_emit(0, S("store"),
+                (StrS){ (char *)e.msg, e.msg ? (int)strlen(e.msg) : 0 });
             free(fs);
             return 0;
         };
@@ -994,4 +997,16 @@ test "store_open：file 成功；未知 kind 与连不上的 redis 都返回 0" 
     dt = air.base.air_mono_ms() - t0;
     if (dt > 500)
         return err(5, "store_open 不该挂住超过 500ms");
+}
+
+test "store_open：file_store_init 失败时 catch 记日志不崩（e.msg 不是切片）" {
+    Cfg c = { 0 };
+    Store s = { 0 };
+    char big[STORE_PATH_MAX + 8] = { 0 };
+
+    memset(big, 'a', sizeof big);
+    c.store_kind = S("file");
+    c.dir = (StrS){ big, (int)sizeof big };
+    if (store_open(&c, &s) != 0)
+        return err(1, "--dir 过长应该失败返回 0");
 }
