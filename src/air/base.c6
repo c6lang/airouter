@@ -234,7 +234,7 @@ int rl_nofile_raise(i64 want)
 
 /* 解析一行 "MemAvailable:<空白><数字>"，成功 1 并写 kB。前缀不匹配返回 0。
  * 只认这一行：MemFree 是 0 也常见（页缓存全占），拿它当可用内存会疯狂误报。 */
-static int rl_mem_line(Str s, i64 *out)
+static int rl_mem_line(StrS s, i64 *out)
 {
     static const char key[] = "MemAvailable:";
     int klen = (int)sizeof(key) - 1;
@@ -281,7 +281,7 @@ i64 rl_mem_avail(void)
         return 0;
     while (fgets(line, RL_MEM_LINE, f)) {
         n = (int)strlen(line);
-        if (rl_mem_line((Str){ line, n }, &kb)) {
+        if (rl_mem_line((StrS){ line, n }, &kb)) {
             fclose(f);
             return kb * 1024ll;
         }
