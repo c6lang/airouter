@@ -1,32 +1,40 @@
-/* air.state：State 类型、不可变快照 + 引用计数、查找函数。
+/* air.state：不可变 State 快照 + 引用计数 + 查找，以及引导快照的构造。
  *
- * 依赖：air.base（Str/Error）、air.cfg（Cfg）、air.store（Store）、
- *       air.util（StrMap）、std.core.mem（Arena）、std.core.types。
- * 不做：不做 HTTP/MCP、不碰 JSON 文本（air.state_json）、不发网络请求。
+ * 依赖：air.state_json（文档模型 + decode/encode/validate + 索引）、air.base、
+ *       air.cfg、air.store（CAS）、air.util（Buf/StrMap/日志）、std.core.*。
+ * 不做：HTTP/MCP、不碰 JSON 文本（air.state_json）、不发网络请求。
  *
- * 语义（DESIGN §5、§6.3）：State 是**不可变快照**。读者 state_acquire()
- * 拿一份引用，用完 state_release()；写者 state_mutable() 克隆 → 改 →
- * state_commit()（Store CAS）→ 原子安装新快照。旧快照引用计数归零才释放。
+ * 语义（DESIGN §5、§6.3）：State 是**不可变快照**。读者 state_acquire() 取一份
+ * 引用、用完 state_release()；写者 state_mutable() 克隆 → 改 → state_commit()
+ * （Store CAS）→ 原子安装。旧快照引用计数归零才释放，在飞的读者永远自洽。
  *
- * M0：只有类型、签名与「诚实失败」。载入/克隆/CAS 是 M2 的活
- * （TODO(M2)）。所有 Str 字段都将指向 arena 里的内存（同一块 Arena，
- * reset 即整体释放）。
+ * 并发：只有一个全局槽（AGENTS §0.2.6 的「state 持有者」），用 std.core.atomic
+ * 的 64 位原子存指针位模式。「取指针+加引用」与「换指针+放引用」由一把短自旋锁
+ * 原子配对，否则读者会拿到刚换下并释放的快照；锁里只碰指针，不分配不做 IO。
+ *
+ * state_new_boot/state_alloc 放这里而非 state_json：不碰 JSON 文本、只造快照内存。
+ * 自测覆盖：编解码往返、引导（含 CONFLICT）、CAS、重载、引用计数与热路径查找。
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 module air.state;
+import air.state_json;
 import air.base;
 import air.cfg;
 import air.store;
 import air.util;
+import std.core.atomic;
+import std.encoding.base64;
+import std.encoding.md5;
+import std.encoding.random;
 import std.core.mem;
 import std.core.types;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
-typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
+typedef char[:] StrS;  /* 不叫 Str：本文件经 air.state_json 见到 std.text.str，同名会撞 */
 
 /* 槽号由 errbase.def 钉在 0x6105 */
 enum Error {
@@ -35,255 +43,1158 @@ enum Error {
     EXPIRED = 10, STATE = 11
 };
 
-struct User {
-    i64 uid;
-    StrS email;
-    StrS name;
-    StrS role;
-    StrS pwd_alt;
-    StrS pwd_md5;
-    StrS note;
-    int enabled;
-    i64 created_ms;
-    i64 quota_micro;
-};
+/* 快照 arena 的起步/上限（解码与克隆在冷路径上按需翻倍） */
+#define STATE_ARENA_MIN  (64 << 10)
+#define STATE_ARENA_MAX  (64 << 20)
+#define STATE_ERR_MAX    192
+#define STATE_PWD_LEN    24          /* 一次性口令长度（DESIGN §12.2） */
+#define STATE_PWD_MAX    128         /* 口令 8..128 字节（CONFIG §2.3） */
 
-struct ApiKey {
-    i64 id;
-    StrS email;
-    StrS name;
-    StrS prefix;
-    StrS sha256;
-    StrS scopes;
-    int enabled;
-    i64 created_ms;
-    i64 expires_ms;
-};
+/* 当前快照（指针位模式）+ 换指针/取引用的短锁。 */
+static Atomic state_slot = { 0 };
+static SpinLock state_gate = { 0 };
+/* state_boot 记下的 Store：reload/commit 的签名不带 Store，只能缓存接口值。
+ * 它指向的对象由调用方持有（store_open 之后一直活到进程结束）。 */
+static Store state_store = { 0 };
+static int state_ready = 0;
+/* 释放计数：只给自测看「引用归零是否真释放了」，不参与业务。 */
+static Atomic32 state_freed = { 0 };
+/* 最近一次跨函数传递的错误（T!error 不是一等值，而引导/重载要按码分叉） */
+static char state_err_buf[STATE_ERR_MAX];
 
-struct Bind {
-    StrS provider;
-    int weight;
-    int priority;
-};
-
-struct Provider {
-    StrS id;
-    StrS kind;
-    StrS base_url;
-    StrS api_key;
-    StrS sni;
-    StrS pin_sha256;
-    StrS *hdr_name;
-    StrS *hdr_val;
-    int nhdr;
-    int tls_verify;
-    int enabled;
-    int max_conns;
-    int weight;
-    int priority;
-    i64 timeout_ms;
-    i64 first_byte_ms;
-    i64 cost_cap_micro;
-};
-
-struct Model {
-    StrS name;
-    StrS upstream;
-    StrS kind;
-    int enabled;
-    Bind *binds;
-    int nbinds;
-};
-
-struct AuthCfg {
-    StrS jwt_secret;
-    StrS jwt_issuer;
-    StrS pwd_alt;
-    i64 jwt_ttl_s;
-};
-
-struct Limits {
-    int per_user_rps;
-    int global_rps;
-    int per_user_inflight;
-    int max_attempts;
-    i64 user_quota_micro;
-    i64 max_request_bytes;
-};
-
-struct State {
-    i64 version;
-    i64 updated_ms;
-    AuthCfg auth;
-    Limits lim;
-    User *users;
-    int nusers;
-    ApiKey *keys;
-    int nkeys;
-    Provider *provs;
-    int nprovs;
-    Model *models;
-    int nmodels;
-    Arena arena;
-    int refs;                      /* 原子（std.core.atomic） */
-    StrMap user_idx;
-    StrMap prov_idx;
-    StrMap model_idx;
-    StrMap key_idx;
-};
-
-struct StateRef {
-    State *st;
-};
-
-/* 当前快照。唯一允许的模块间全局（AGENTS §0.2.6：state 持有者）。 */
-static State *state_cur = 0;
-
-/* TODO(M2): 从 Store 载入；空库时引导超管用户 + 随机 JWT 密钥 */
-int!error state_boot(Store *store, Cfg *cfg)
+static int state_err_save(int id, const char *msg)
 {
-    if (!store || !cfg)
-        return err(INVAL, "state: null arg");
-    return err(UNSUP, "state_boot: M2");
+    snprintf(state_err_buf, STATE_ERR_MAX, "%s", msg ? msg : "");
+    return id;
+}
+
+/* 跨模块比较错误码：id = (slot<<12)|code，低 12 位是模块内 enum 的声明值
+ * （errbase.def）。两边都要掩——enum 成员当 int 用时会带上自己的槽号。 */
+static int state_ecode_is(int id, int code)
+{
+    return (id & 0xfff) == (code & 0xfff);
+}
+
+/* ---- 快照内存：State 结构体与它的 arena 一次给齐 ---- */
+
+/* 造一份空快照；成功后 amem/acap/aown/heap 都置位，state_free 负责整套回收。 */
+static State *state_alloc(int cap)
+{
+    State *st = 0;
+    u8 *mem = 0;
+
+    if (cap <= 0) return 0;
+    st = (State *)calloc(1, (usize)sizeof(State));
+    if (!st) return 0;
+    mem = (u8 *)calloc(1, (usize)cap);
+    if (!mem) {
+        free(st);
+        return 0;
+    }
+    st->arena = arena_make(mem, cap);
+    st->amem = mem;
+    st->acap = cap;
+    st->aown = 1;
+    st->heap = 1;
+    return st;
+}
+
+/* 释放快照内存：索引槽（malloc）+ arena + 结构体。栈上的 State（aown/heap
+ * = 0，自测里用）只会放掉索引槽。0 容错。 */
+static void state_mem_free(State *st)
+{
+    if (!st) return;
+    air.util.strmap_free(&st->user_idx);
+    air.util.strmap_free(&st->prov_idx);
+    air.util.strmap_free(&st->model_idx);
+    air.util.strmap_free(&st->key_idx);
+    if (st->aown && st->amem)
+        free(st->amem);
+    if (st->heap)
+        free(st);
+}
+
+void state_free(State *st)
+{
+    if (!st) return;
+    ((Atomic32 *)&state_freed)->inc();
+    state_mem_free(st);
+}
+
+/* 只给自测。为什么不让 test 直接读 state_freed：工程级 c6c test 把 test 块编进
+ * 另一个 TU，文件作用域 static 被复制一份，直接读恒为 0；非 static 才读模块那份。 */
+int state_freed_count(void) { return ((Atomic32 *)&state_freed)->load(); }
+
+/* ---- 安装 / 取用 ---- */
+
+/* 原子安装：新快照接手全局那一份引用，旧的还回去（归零就释放）。 */
+static void state_install(State *next)
+{
+    State *old = 0;
+    int left = 0;
+
+    state_gate.lock();
+    old = (State *)(usize)state_slot.load();
+    state_slot.store((i64)(usize)next);
+    if (old)
+        left = ((Atomic32 *)&old->refs)->dec();
+    state_gate.unlock();
+    if (old && left <= 0)
+        state_free(old);
 }
 
 StateRef state_acquire(void)
 {
     StateRef r = { 0 };
+    State *p = 0;
 
-    r.st = state_cur;
-    /* TODO(M2): refs++ 原子加 */
+    state_gate.lock();
+    p = (State *)(usize)state_slot.load();
+    if (p)
+        ((Atomic32 *)&p->refs)->inc();
+    state_gate.unlock();
+    r.st = p;
     return r;
 }
 
 void state_release(StateRef r)
 {
-    if (!r.st)
-        return;
-    /* TODO(M2): refs--，归零时 state_free */
+    if (!r.st) return;
+    if (((Atomic32 *)&r.st->refs)->dec() <= 0)
+        state_free(r.st);
 }
 
-/* 版本更新则替换：1 换了 / 0 无变化（TODO(M2)） */
-int!error state_reload(void)
+i64 state_version(void)
 {
-    return err(UNSUP, "state_reload: M2");
+    StateRef r = state_acquire();
+    i64 v = r.st ? r.st->version : 0;
+
+    state_release(r);
+    return v;
 }
 
-/* 克隆当前快照交给调用方改；调用方必须 state_commit 或 state_free */
-State *state_mutable(void)
+/* ---- Store 调用：只留错误码，消息进静态缓冲 ---- */
+
+static int state_load_once(Buf *doc, i64 *ver)
 {
-    /* TODO(M2): 深拷贝到新 Arena */
+    int rc = state_store.load(doc, ver) catch e {
+        return state_err_save(e.id, e.msg);
+    };
+    return rc;
+}
+
+static int state_save_once(StrS doc, i64 base, i64 *ver)
+{
+    int rc = state_store.save(doc, base, ver) catch e {
+        return state_err_save(e.id, e.msg);
+    };
+    return rc;
+}
+
+static int state_buf_init(Buf *b)
+{
+    int rc = air.util.buf_init(b, 0) catch e {
+        return state_err_save(e.id, e.msg);
+    };
+    return rc;
+}
+
+/* state_decode 的包装：arena 不够（NOMEM）要放大重试，所以只要错误码。 */
+static int state_decode_id(StrS doc, State *st, u8 *mem, int cap)
+{
+    int rc = air.state_json.state_decode(doc, st, mem, cap) catch e {
+        return state_err_save(e.id, e.msg);
+    };
+    return rc;
+}
+
+static int state_encode_id(State *st, Buf *out)
+{
+    int rc = air.state_json.state_encode(st, out) catch e {
+        return state_err_save(e.id, e.msg);
+    };
+    return rc;
+}
+
+/* 解码成一份**未安装**的新快照；arena 在 NOMEM 上翻倍重试。
+ * 失败给 0（错误码留在 state_last_err，消息在 state_err_buf）。 */
+static int state_last_err = 0;
+
+static State *state_decode_new(StrS doc, int cap0)
+{
+    int cap = cap0 > STATE_ARENA_MIN ? cap0 : STATE_ARENA_MIN;
+    int tries = 0;
+
+    state_last_err = 0;
+    for (tries = 0; tries < 8 && cap <= STATE_ARENA_MAX; tries++) {
+        State *st = state_alloc(cap);
+        int rc = 0;
+
+        if (!st) {
+            state_last_err = state_err_save(NOMEM, "state: arena 分配失败");
+            return 0;
+        }
+        rc = state_decode_id(doc, st, st->amem, cap);
+        if (rc == 0) return st;
+        state_mem_free(st);
+        state_last_err = rc;
+        if (!state_ecode_is(rc, NOMEM)) return 0;
+        cap = cap * 2;
+    }
     return 0;
 }
 
-/* CAS 写 Store + 原子安装；失败 free(next)（TODO(M2)） */
-int!error state_commit(State *next)
+/* 解码 + 安装。only_if_newer=1 时，文档版本不比当前新就丢弃。
+ * 返回 0 = 已安装，1 = 跳过了，其它 = 错误码。 */
+static int state_load_install(StrS doc, i64 ver, int only_if_newer)
 {
-    if (!next)
-        return err(INVAL, "state: null");
-    return err(UNSUP, "state_commit: M2");
+    State *st = state_decode_new(doc, 0);
+
+    if (!st)
+        return state_last_err ? state_last_err : state_err_save(PARSE, "state: 解码失败");
+    if (st->version <= 0)
+        st->version = ver > 0 ? ver : 1;
+    if (only_if_newer && st->version <= state_version()) {
+        state_free(st);
+        return 1;
+    }
+    state_install(st);
+    return 0;
 }
 
-void state_free(State *st)
+/* ---- 引导快照（version=1、一个 enabled 超管、随机密钥） ---- */
+
+static const char pwd_alpha[] =
+    "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/* 24 字符随机口令：去掉容易看错的 0/O/1/l/I。24 × log2(58) ≈ 140 bit，模 58
+ * 的那点偏差对强度没有实际影响。 */
+static int gen_pwd(char *out, int cap)
 {
-    if (!st)
-        return;
-    /* TODO(M2): Arena 整体释放 + 索引释放 */
+    u8 raw[STATE_PWD_LEN] = { 0 };
+    int i = 0;
+
+    if (!out || cap < (int)sizeof raw + 1) return 0;
+    air.base.air_rand_bytes(raw, (int)sizeof raw);
+    for (i = 0; i < (int)sizeof raw; i++)
+        out[i] = pwd_alpha[raw[i] % (int)(sizeof pwd_alpha - 1)];
+    out[sizeof raw] = 0;
+    return (int)sizeof raw;
 }
+
+/* 口令规则（CONFIG §2.3）：8..128 字节、不含 NUL、不等于 email */
+static int pwd_ok(StrS p, StrS email)
+{
+    int i = 0;
+
+    if (p.len < 8 || p.len > STATE_PWD_MAX || !p.data) return 0;
+    for (i = 0; i < p.len; i++) if (p.data[i] == 0) return 0;
+    return !air.util.str_eq(p, email);
+}
+
+/* 口令摘要 = md5_hex(ascii(pwd_alt) || password)（DESIGN §7.1） */
+static void pwd_md5(StrS alt, StrS pwd, char *out33)
+{
+    char cat[STATE_PWD_MAX + 40] = { 0 };
+    int n = 0;
+
+    if (alt.len > 0 && alt.len < (int)sizeof cat) {
+        memcpy(cat, alt.data, (usize)alt.len);
+        n = alt.len;
+    }
+    if (pwd.len > 0 && n + pwd.len < (int)sizeof cat) {
+        memcpy(cat + n, pwd.data, (usize)pwd.len);
+        n += pwd.len;
+    }
+    std.encoding.md5.md5_hex(cat, (usize)n, out33);
+}
+
+/* 引导快照的超管（uid=1、enabled、superadmin）；失败给 0。 */
+static int boot_user(State *st, StrS email, StrS pass)
+{
+    User *u = 0;
+    char hex[64] = { 0 };
+    char md5out[40] = { 0 };
+
+    st->users = (User *)st->arena.alloc((int)sizeof(User), 8);
+    if (!st->users || !std.encoding.random.rand_hex(hex, 16)) return 0;
+    st->nusers = 1;
+    u = &st->users[0];
+    u->uid = 1;
+    u->enabled = 1;
+    u->role = S("superadmin");
+    u->name = S("admin");
+    u->note = S("");
+    u->created_ms = st->updated_ms;
+    u->email = air.state_json.state_dup(&st->arena, email);
+    u->pwd_alt = air.state_json.state_dup(&st->arena, (StrS){ hex, 32 });
+    pwd_md5(u->pwd_alt, pass, md5out);
+    u->pwd_md5 = air.state_json.state_dup(&st->arena, (StrS){ md5out, 32 });
+    return u->email.data && u->pwd_alt.data && u->pwd_md5.data;
+}
+
+/* 校验 + 建索引：state_new_boot 不是 !error 函数，错误压成 0/1（直接在条件里
+ * 写 `state_validate(st) != 0` 会把错误往上抛）。 */
+static int boot_check(State *st)
+{
+    int a = air.state_json.state_validate(st) catch e { return 0; };
+    int b = air.state_json.state_reindex(st) catch e { return 0; };
+    return a == 0 && b == 0;
+}
+
+/* 建引导快照。口令：cfg->boot_password 非空就用它（**不写 pwd_out**，调用方
+ * 据此决定要不要打印）；空则生成 24 字符随机口令写进 pwd_out（NUL 结尾）。
+ * 返回 0 表示失败（口令不合规、随机源不可用、arena 放不下）。 */
+State *state_new_boot(Cfg *cfg, const char *pwd_out, int pwd_cap)
+{
+    State *st = 0;
+    char hex[64] = { 0 };
+    char b64[64] = { 0 };
+    char pwd[STATE_PWD_LEN + 1] = { 0 };
+    u8 raw[32] = { 0 };
+    StrS email = S("admin@local");
+    StrS pass = { 0 };
+    int n = 0;
+
+    if (!cfg || !pwd_out || pwd_cap < 2) return 0;
+    if (cfg->boot_email.len > 0)
+        email = cfg->boot_email;
+    if (cfg->boot_password.len > 0) {
+        pass = cfg->boot_password;
+    } else {
+        n = gen_pwd(pwd, (int)sizeof pwd);
+        if (n <= 0 || pwd_cap < n + 1) return 0;
+        pass = (StrS){ pwd, n };
+    }
+    if (!pwd_ok(pass, email)) {
+        air.util.log_emit(0, S("state"), S("引导口令不合规（8..128 字节、不含 NUL）"));
+        return 0;
+    }
+    st = state_alloc(STATE_ARENA_MIN);
+    if (!st) return 0;
+    /* 全局槽自己持有第 1 份引用（与 state_decode 同口径）。漏了这句，装上去的
+     * 快照 refs=0，第一个读者的 acquire/release 就把它释放掉，槽里留下悬空指针。 */
+    st->refs = 1;
+    st->version = 1;
+    st->updated_ms = air.base.air_now_ms();
+    st->auth.jwt_issuer = S("airouter");
+    st->auth.jwt_ttl_s = 86400;
+    st->lim.per_user_rps = 20;
+    st->lim.per_user_inflight = 64;
+    st->lim.max_request_bytes = 16777216;
+    st->lim.max_attempts = 3;
+    /* jwt_secret = base64(32 字节随机) */
+    air.base.air_rand_bytes(raw, (int)sizeof raw);
+    n = std.encoding.base64.b64_encode((StrS){ (char *)raw, (int)sizeof raw },
+                                       b64, (int)sizeof b64);
+    st->auth.jwt_secret = air.state_json.state_dup(&st->arena, (StrS){ b64, n });
+    /* 全局 pwd_alt = 16 字节随机 hex（DESIGN §7.1） */
+    if (!std.encoding.random.rand_hex(hex, 16))
+        n = 0;
+    st->auth.pwd_alt = air.state_json.state_dup(&st->arena,
+                                                    (StrS){ hex, n > 0 ? 32 : 0 });
+    if (!st->auth.jwt_secret.data || !st->auth.pwd_alt.data
+        || !boot_user(st, email, pass)) {
+        state_mem_free(st);
+        return 0;
+    }
+    if (!boot_check(st)) {
+        state_mem_free(st);
+        return 0;
+    }
+    /* 随机口令只交给调用方打印一次（DESIGN §12.2） */
+    if (cfg->boot_password.len <= 0)
+        memcpy((char *)pwd_out, pwd, (usize)n + 1);
+    return st;
+}
+/* ---- 引导 / 重载 / 克隆 / 提交（DESIGN §6.3） ---- */
+
+/* 空库：造引导快照 → save(base 0) → 安装。CONFLICT 说明另一个进程抢先写成功，
+ * 重新 load 一次并安装它写的（两进程只有一个写成功）。 */
+static int state_boot_first(Cfg *cfg)
+{
+    Buf doc = { 0, 0, 0 };
+    char pwd[STATE_PWD_LEN + 1] = { 0 };
+    i64 ver = 0;
+    State *st = state_new_boot(cfg, pwd, (int)sizeof pwd);
+    int rc = 0;
+
+    if (!st) return state_err_save(INVAL, "state_boot: 引导快照建不出来（见日志）");
+    /* 一次性口令只打印这一次（DESIGN §12.2）；用 --admin-password 时 pwd 是空串 */
+    if (pwd[0] != 0)
+        air.util.log_emit(1, S("state"), (StrS){ pwd, (int)strlen(pwd) });
+    rc = state_buf_init(&doc);
+    if (rc == 0)
+        rc = state_encode_id(st, &doc);
+    if (rc != 0) {
+        air.util.buf_free(&doc);
+        state_free(st);
+        return rc;
+    }
+    rc = state_save_once(air.util.buf_str(&doc), 0, &ver);
+    if (rc == 0) {
+        st->version = ver > 0 ? ver : 1;
+        state_install(st);
+        air.util.buf_free(&doc);
+        return 0;
+    }
+    state_free(st);
+    if (!state_ecode_is(rc, CONFLICT)) {
+        air.util.buf_free(&doc);
+        return rc;
+    }
+    /* 另一个进程抢先写成功了：再 load 一次，装上它写的那份（只重试一次） */
+    air.util.buf_reset(&doc);
+    rc = state_load_once(&doc, &ver);
+    if (rc == 0) rc = state_load_install(air.util.buf_str(&doc), ver, 0);
+    air.util.buf_free(&doc);
+    return rc;
+}
+
+/* 引导：load → 解码安装；空库 → state_new_boot + save(base 0)。
+ * 成功返回 1（装了一份快照），其余错误原样上抛。 */
+int!error state_boot(Store *store, Cfg *cfg)
+{
+    Buf doc = { 0, 0, 0 };
+    i64 ver = 0;
+    int rc = 0;
+
+    if (!store || !cfg) return err(INVAL, "state_boot: 空参数");
+    state_store = *store;
+    try air.util.buf_init(&doc, 0);
+    defer air.util.buf_free(&doc);
+    rc = state_load_once(&doc, &ver);
+    if (rc != 0) {
+        if (!state_ecode_is(rc, NOTFOUND)) return err(rc, state_err_buf);
+        rc = state_boot_first(cfg);
+        if (rc != 0) return err(rc, state_err_buf);
+        state_ready = 1;
+        return 1;
+    }
+    rc = state_load_install(air.util.buf_str(&doc), ver, 0);
+    if (rc != 0) return err(rc, state_err_buf);
+    state_ready = 1;
+    return 1;
+}
+
+/* 版本更新则替换：1 换了 / 0 无变化。文档被删（NOTFOUND）时保持现状 ——
+ * 一次读失败不该让节点突然变成空配置。 */
+int!error state_reload(void)
+{
+    Buf doc = { 0, 0, 0 };
+    i64 ver = 0;
+    int rc = 0;
+
+    if (!state_ready) return err(STATE, "state_reload: 还没 state_boot");
+    try air.util.buf_init(&doc, 0);
+    defer air.util.buf_free(&doc);
+    rc = state_load_once(&doc, &ver);
+    if (rc != 0) {
+        if (state_ecode_is(rc, NOTFOUND)) return 0;
+        return err(rc, state_err_buf);
+    }
+    rc = state_load_install(air.util.buf_str(&doc), ver, 1);
+    if (rc == 1) return 0;   /* 版本没更新：保持现状 */
+    if (rc != 0) return err(rc, state_err_buf);
+    return 1;
+}
+
+/* 克隆当前快照交给写者改。克隆 = 编码再解码：往返由自测钉住，天然保证
+ * 「零共享可变内存」，也避免手写深拷贝在加字段时静默共享指针。
+ * 版本号预置成 cur->version + 1 —— CAS 基准是 next->version - 1。 */
+State *state_mutable(void)
+{
+    StateRef r = state_acquire();
+    Buf doc = { 0, 0, 0 };
+    Arena *a = 0;
+    State *next = 0;
+    i64 cur_ver = 0;
+    int cap = 0;
+    int rc = 0;
+
+    if (!r.st) return 0;
+    a = &r.st->arena;
+    cur_ver = r.st->version;
+    cap = a->used() * 2 + STATE_ARENA_MIN;
+    rc = state_buf_init(&doc);
+    if (rc == 0) rc = state_encode_id(r.st, &doc);
+    if (rc == 0) next = state_decode_new(air.util.buf_str(&doc), cap);
+    air.util.buf_free(&doc);
+    state_release(r);
+    if (!next) return 0;
+    next->version = cur_ver + 1;
+    next->updated_ms = air.base.air_now_ms();
+    return next;
+}
+
+/* CAS 写 Store + 原子安装；失败 state_free(next) 并上抛（绝不安装半成品）。 */
+int!error state_commit(State *next)
+{
+    Buf doc = { 0, 0, 0 };
+    i64 ver = 0;
+    int rc = 0;
+
+    if (!next) return err(INVAL, "state_commit: null");
+    if (!state_ready) return err(STATE, "state_commit: 还没 state_boot");
+    try air.util.buf_init(&doc, 0);
+    defer air.util.buf_free(&doc);
+    /* 语义兜底：坏状态不许进 Store（正常流程里 decode/admin 已经校验过） */
+    rc = air.state_json.state_validate(next) catch e {
+        rc = state_err_save(e.id, e.msg);
+        state_free(next);
+        return err(rc, state_err_buf);
+    };
+    rc = state_encode_id(next, &doc);
+    if (rc == 0)
+        rc = state_save_once(air.util.buf_str(&doc), next->version - 1, &ver);
+    if (rc != 0) {
+        state_free(next);
+        return err(rc, state_err_buf);
+    }
+    next->version = ver > 0 ? ver : next->version;
+    state_install(next);
+    return 0;
+}
+
+/* ---- 查找与取用（热路径：零分配、O(1)） ---- */
 
 int state_find_user(State *st, StrS email)
 {
-    if (!st || email.len <= 0)
-        return -1;
-    /* TODO(M2): strmap 查 user_idx */
-    return -1;
+    if (!st || email.len <= 0) return -1;
+    return air.util.strmap_get(&st->user_idx, email);
 }
 
 int state_find_provider(State *st, StrS id)
 {
-    if (!st || id.len <= 0)
-        return -1;
-    return -1;
+    if (!st || id.len <= 0) return -1;
+    return air.util.strmap_get(&st->prov_idx, id);
 }
 
 int state_find_model(State *st, StrS name)
 {
-    if (!st || name.len <= 0)
-        return -1;
-    return -1;
+    if (!st || name.len <= 0) return -1;
+    return air.util.strmap_get(&st->model_idx, name);
 }
 
 int state_find_key(State *st, StrS prefix)
 {
-    if (!st || prefix.len <= 0)
-        return -1;
-    return -1;
+    if (!st || prefix.len <= 0) return -1;
+    return air.util.strmap_get(&st->key_idx, prefix);
 }
 
 User *state_user(State *st, int i)
 {
-    if (!st || i < 0 || i >= st->nusers)
-        return 0;
+    if (!st || i < 0 || i >= st->nusers) return 0;
     return &st->users[i];
 }
 
 Provider *state_provider(State *st, int i)
 {
-    if (!st || i < 0 || i >= st->nprovs)
-        return 0;
+    if (!st || i < 0 || i >= st->nprovs) return 0;
     return &st->provs[i];
 }
 
 Model *state_model(State *st, int i)
 {
-    if (!st || i < 0 || i >= st->nmodels)
-        return 0;
+    if (!st || i < 0 || i >= st->nmodels) return 0;
     return &st->models[i];
 }
 
-i64 state_version(void)
+/* ---- 自测 ---- */
+
+/* 32 字节全零的 base64（44 字符）：校验只要求「能解出 >= 32 字节」。 */
+static char sec44[] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+static char sec32[] = "0123456789abcdef0123456789abcdef"; /* pwd_alt/pwd_md5 */
+static StrS tstr(char *z) { return (StrS){ z, (int)strlen(z) }; }
+
+static int buf_ok(Buf *b)
 {
-    return state_cur ? state_cur->version : 0;
+    int rc = air.util.buf_init(b, 0) catch e { return 0; };
+    return rc == 0;
 }
 
-test "结构体布局：切片是两字、State 里索引齐全" {
-    if (sizeof(StrS) != 2 * sizeof(void *))
-        return err(1, "Str 应为两个机器字");
-    if (sizeof(StateRef) != sizeof(void *))
-        return err(2, "StateRef 只有一个指针");
-    if (sizeof(struct User) < 8)
-        return err(3, "User 太窄");
+static int enc_ok(State *st, Buf *out)
+{
+    int rc = air.state_json.state_encode(st, out) catch e { return 0; };
+    return rc == 0;
 }
 
-test "没有快照时查找一律 -1，取指针一律 0" {
-    if (state_version() != 0)
-        return err(1, "空快照版本应为 0");
-    if (state_find_user(0, S("a@b")) != -1)
-        return err(2, "空 State 查用户");
-    if (state_find_model(0, S("gpt-4o")) != -1)
-        return err(3, "空 State 查模型");
-    if (state_user(0, 0) != 0)
-        return err(4, "空 State 取用户");
+static int dec_ok(StrS doc, State *st, u8 *mem, int cap)
+{
+    int rc = air.state_json.state_decode(doc, st, mem, cap) catch e {
+        return e.id == 0 ? -1 : e.id;
+    };
+    return rc;
 }
 
-test "acquire/release 在空快照上安全" {
-    StateRef r = state_acquire();
+/* 最小可用文档：版本号 + 一个超管（引导/CAS/重载的夹具） */
+static void mk_doc(char *buf, int cap, int ver)
+{
+    snprintf(buf, (usize)cap, "{\"version\":%d,\"auth\":{\"jwt_secret_b64\":"
+             "\"%s\",\"pwd_alt\":\"%s\"},\"users\":[{\"uid\":1,"
+             "\"email\":\"root@example.com\",\"name\":\"Root\","
+             "\"role\":\"superadmin\",\"enabled\":1,\"pwd_alt\":\"%s\","
+             "\"pwd_md5\":\"%s\"}]}", ver, sec44, sec32, sec32, sec32);
+}
 
-    if (r.st != 0)
-        return err(1, "空快照应给 0");
-    state_release(r);
+/* 真实形状的全量文档：2 用户 / 2 key / 2 供应商（带 headers）/ 2 模型 3 binding */
+static char doc_full[] =
+    "{\"version\":7,\"updated_ms\":1700000000123,\"auth\":{\"jwt_secret_b64\":\"A"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"jwt_issuer\":\"airouter\",\""
+    "jwt_ttl_s\":3600,\"pwd_alt\":\"0123456789abcdef0123456789abcdef\"},\"limits"
+    "\":{\"per_user_rps\":30,\"global_rps\":100,\"per_user_inflight\":32,\"user_q"
+    "uota_micro\":5000000,\"max_request_bytes\":8388608,\"max_attempts\":4},\"use"
+    "rs\":[{\"uid\":1,\"email\":\"root@example.com\",\"name\":\"Root\",\"role\":"
+    "\"superadmin\",\"enabled\":1,\"pwd_alt\":\"0123456789abcdef0123456789abcdef"
+    "\",\"pwd_md5\":\"fedcba9876543210fedcba9876543210\",\"note\":\"引导\",\"create"
+    "d_ms\":1700000000001},{\"uid\":2,\"email\":\"alice@example.com\",\"name\":\""
+    "Alice\",\"role\":\"user\",\"enabled\":0,\"pwd_alt\":\"\",\"pwd_md5\":\"fedcb"
+    "a9876543210fedcba9876543210\",\"quota_micro\":100000,\"created_ms\":17000000"
+    "00002,\"note\":\"a+b \\\"q\\\" \\\\ \\n中文\"}],\"keys\":[{\"id\":1,\"email\":"
+    "\"alice@example.com\",\"name\":\"laptop\",\"prefix\":\"sk-air-1a2b3c4d\",\"s"
+    "ha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+    ",\"scopes\":\"infer,self\",\"enabled\":1,\"created_ms\":1700000000011},{\"id"
+    "\":2,\"email\":\"root@example.com\",\"name\":\"ci\",\"prefix\":\"sk-air-9f8e"
+    "7d6c\",\"sha256\":\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba98"
+    "76543210\",\"scopes\":\"infer\",\"enabled\":0,\"created_ms\":1700000000012,"
+    "\"expires_ms\":1700000900000}],\"providers\":[{\"id\":\"openai-main\",\"kind"
+    "\":\"openai\",\"base_url\":\"https://api.openai.com\",\"api_key\":\"sk-up-1"
+    "\",\"sni\":\"\",\"pin_sha256\":\"\",\"tls_verify\":1,\"enabled\":1,\"timeout"
+    "_ms\":300000,\"first_byte_ms\":120000,\"max_conns\":128,\"weight\":100,\"pri"
+    "ority\":0,\"cost_cap_micro\":0,\"headers\":{\"OpenAI-Beta\":\"responses=v1\""
+    ",\"X-Trace\":\"1\"}},{\"id\":\"azure.eu-1\",\"kind\":\"openai\",\"base_url\""
+    ":\"http://127.0.0.1:8080/v1\",\"api_key\":\"k2\",\"sni\":\"api.example.com\""
+    ",\"pin_sha256\":\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876"
+    "543210\",\"tls_verify\":0,\"enabled\":0,\"timeout_ms\":60000,\"first_byte_ms"
+    "\":30000,\"max_conns\":16,\"weight\":50,\"priority\":5,\"cost_cap_micro\":10"
+    "00,\"headers\":{}}],\"models\":[{\"name\":\"gpt-4o\",\"upstream\":\"gpt-4o-2"
+    "024-11-20\",\"kind\":\"chat\",\"enabled\":1,\"bindings\":[{\"provider\":\"op"
+    "enai-main\",\"weight\":100,\"priority\":0},{\"provider\":\"azure.eu-1\",\"we"
+    "ight\":50,\"priority\":1}]},{\"name\":\"o3\",\"kind\":\"responses\",\"enable"
+    "d\":0,\"bindings\":[{\"provider\":\"openai-main\",\"weight\":1,\"priority\":"
+    "100}]}]}";
+
+/* 假 Store：内存里的 state.json + 版本号，可注入 N 次 CONFLICT。doc 为空即
+ * NOTFOUND；next 是「撞过 CONFLICT 之后 load 看到的那份」（别人写的）。方法名
+ * 与 interface Store 一致（结构化转换按名字对位）。 */
+struct Fake {
+    StrS doc;
+    StrS next;
+    int conflicts;
+    int loads;
+    int saves;
+    i64 version;
+    i64 last_base;
+    char saved[4096];
+    int saved_len;
+};
+
+static int!error load(Fake *self, Buf *out, i64 *version)
+{
+    StrS d = { 0 };
+    if (!self || !out || !version) return err(INVAL, "fake: 空参数");
+    self->loads++;
+    d = self->conflicts == 0 && self->next.len > 0 ? self->next : self->doc;
+    if (d.len <= 0) return err(NOTFOUND, "fake: 空库");
+    air.util.buf_reset(out);
+    try air.util.buf_puts(out, d);
+    *version = self->version;
+    return 0;
+}
+
+static int!error save(Fake *self, StrS doc, i64 base, i64 *ver)
+{
+    if (!self || !ver) return err(INVAL, "fake: 空参数");
+    self->saves++;
+    self->last_base = base;
+    if (self->conflicts > 0) {
+        self->conflicts--;
+        return err(CONFLICT, "fake: 版本冲突");
+    }
+    if (base != self->version) return err(CONFLICT, "fake: 版本冲突");
+    self->version = base + 1;
+    *ver = self->version;
+    self->saved_len = doc.len < (int)sizeof self->saved ? doc.len
+                                                        : (int)sizeof self->saved - 1;
+    memcpy(self->saved, doc.data, (usize)self->saved_len);
+    self->saved[self->saved_len] = 0;
+    return 0;
+}
+
+static int!error read_file(Fake *self, StrS name, Buf *out)
+{
+    if (!self || !out) return err(INVAL, "fake: 空参数");
+    return err(NOTFOUND, "fake: 没有附件");
+}
+
+static int!error write_file(Fake *self, StrS name, StrS data)
+{
+    if (!self || !data.data) return err(INVAL, "fake: 空参数");
+    return err(UNSUP, "fake: 不写附件");
+}
+
+static int kind(Fake *self) { return self ? 9 : 0; }
+
+static void close(Fake *self) { (void)self; }
+
+test "没有快照时查找一律 -1、取指针一律 0、state_free(0) 安全" {
+    if (state_find_user(0, S("a@b")) != -1) return err(1, "空 State 查用户");
+    if (state_find_provider(0, S("p")) != -1 || state_find_model(0, S("m")) != -1)
+        return err(2, "空 State 查供应商/模型");
+    if (state_find_key(0, S("sk-air-1a2b3c4d")) != -1) return err(3, "空 State 查 key");
+    if (state_user(0, 0) != 0 || state_provider(0, 0) != 0 || state_model(0, 0) != 0)
+        return err(4, "空 State 取指针");
     state_free(0);
+    if (state_user(0, 99) != 0) return err(5, "越界下标");
 }
 
-test "写路径未实现时显式报 UNSUP" {
+test "state_new_boot：version 1、一个超管、随机密钥与一次性口令" {
     Cfg c = { 0 };
-    Store s = { 0 };
-    int rc = state_boot(&s, &c) catch e {
-        if (e.id != UNSUP)
-            return err(1, "应该是 UNSUP");
+    char pwd[64] = { 0 };
+    char cat[80] = { 0 };
+    char want[40] = { 0 };
+    Buf out = { 0, 0, 0 };
+    State rt = { 0 };
+    u8 mem[16384] = { 0 };
+    State *st = state_new_boot(&c, pwd, (int)sizeof pwd);
+    if (!st) return err(1, "引导快照建不出来");
+    defer state_free(st);
+    if (st->version != 1 || st->updated_ms <= 0) return err(2, "版本应为 1 且有 updated_ms");
+    if (st->nusers != 1 || st->users[0].uid != 1 || !st->users[0].enabled)
+        return err(3, "应有唯一 enabled 的 uid=1");
+    if (!air.util.str_eq(st->users[0].role, S("superadmin"))) return err(4, "角色不对");
+    if (!air.util.str_eq(st->users[0].email, S("admin@local"))) return err(5, "默认邮箱不对");
+    if ((int)strlen(pwd) != STATE_PWD_LEN) return err(6, "随机口令应是 24 字符");
+    if (st->auth.jwt_secret.len != 44 || st->auth.pwd_alt.len != 32)
+        return err(7, "jwt_secret 44 / pwd_alt 32");
+    if (st->auth.jwt_ttl_s != 86400 || st->lim.max_attempts != 3) return err(8, "默认值");
+    if (st->lim.max_request_bytes != 16777216 || st->lim.per_user_rps != 20)
+        return err(9, "限流默认值不对");
+    if (state_find_user(st, S("admin@local")) != 0) return err(10, "索引里应查得到超管");
+    /* 口令摘要 = md5_hex(ascii(pwd_alt) || password) */
+    memcpy(cat, st->users[0].pwd_alt.data, 32);
+    memcpy(cat + 32, pwd, strlen(pwd));
+    std.encoding.md5.md5_hex(cat, 32 + strlen(pwd), want);
+    if (!air.util.str_eq(st->users[0].pwd_md5, (StrS){ want, 32 }))
+        return err(11, "口令摘要拼法不对");
+    /* 能编码、能再解码（引导快照本身就是合法文档） */
+    if (!buf_ok(&out) || !enc_ok(st, &out)) return err(12, "编码失败");
+    defer air.util.buf_free(&out);
+    if (dec_ok(air.util.buf_str(&out), &rt, mem, (int)sizeof mem) != 0)
+        return err(13, "解码失败");
+    if (!air.util.str_eq(rt.users[0].pwd_md5, st->users[0].pwd_md5))
+        return err(14, "口令摘要往返不一致");
+    if (!air.util.str_eq(rt.auth.jwt_secret, st->auth.jwt_secret))
+        return err(15, "jwt_secret 往返不一致");
+    state_mem_free(&rt);
+}
+
+test "state_new_boot：给了 boot_password 就不回填 pwd_out" {
+    Cfg c = { 0 };
+    char pwd[64] = { 0 };
+    State *st = 0;
+    c.boot_email = S("ops@corp.example");
+    c.boot_password = S("S3cret-pass!");
+    st = state_new_boot(&c, pwd, (int)sizeof pwd);
+    if (!st) return err(1, "引导快照建不出来");
+    defer state_free(st);
+    if (pwd[0] != 0) return err(2, "配置了口令就不该回填 pwd_out");
+    if (!air.util.str_eq(st->users[0].email, S("ops@corp.example")))
+        return err(3, "应使用 boot_email");
+    if (state_find_user(st, S("ops@corp.example")) != 0) return err(4, "索引里应查得到");
+}
+
+test "state_new_boot：口令不合规、参数不合法一律给 0" {
+    Cfg c = { 0 };
+    char pwd[64] = { 0 };
+    State *st = 0;
+    c.boot_password = S("short");
+    st = state_new_boot(&c, pwd, (int)sizeof pwd);
+    if (st) state_free(st);
+    if (st != 0) return err(1, "5 字符口令应被拒绝");
+    c.boot_password = S("");
+    if (state_new_boot(0, pwd, (int)sizeof pwd) != 0) return err(2, "cfg 为空应给 0");
+    c.boot_password = S("good-enough-pwd");
+    if (state_new_boot(&c, 0, 16) != 0) return err(3, "pwd_out 为空应给 0");
+    /* 配置了口令就不写 pwd_out，cap 小没关系；随机口令才需要空间 */
+    st = state_new_boot(&c, pwd, 2);
+    if (st) state_free(st);
+    if (st == 0) return err(4, "配置口令时 pwd_cap 小不该失败");
+    c.boot_password = S("");
+    if (state_new_boot(&c, pwd, 4) != 0) return err(5, "随机口令放不下应给 0");
+}
+
+/* 最小文档：只有超管 + auth，其余字段全靠缺省值；带一堆未知字段 */
+static char doc_min[] =
+    "{\"zzz\":{\"a\":[1,2]},\"unknown\":[true,null,3.5],\"note\":\"x\",\"auth\":{"
+    "\"jwt_secret_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\",\"pwd_al"
+    "t\":\"0123456789abcdef0123456789abcdef\"},\"users\":[{\"uid\":5,\"email\":\""
+    "root@example.com\",\"role\":\"superadmin\",\"pwd_md5\":\"fedcba9876543210fed"
+    "cba9876543210\",\"pwd_alt\":\"0123456789abcdef0123456789abcdef\"}]}";
+
+/* 需要转义的字符串：+ 引号 反斜杠 换行 制表 中文 */
+static char doc_str[] =
+    "{\"version\":1,\"auth\":{\"jwt_secret_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAA=\",\"pwd_alt\":\"0123456789abcdef0123456789abcdef\"},\"users\""
+    ":[{\"uid\":1,\"email\":\"root@example.com\",\"role\":\"superadmin\",\"enable"
+    "d\":1,\"pwd_alt\":\"0123456789abcdef0123456789abcdef\",\"pwd_md5\":\"fedcba9"
+    "876543210fedcba9876543210\",\"note\":\"a+b \\\"q\\\" \\\\ \\n\\t中文\"}]}";
+
+/* 自测：校验通过/被拒绝 */
+static int val_ok(State *st)
+{
+    int rc = air.state_json.state_validate(st) catch e { return 0; };
+    return rc == 0;
+}
+
+static int val_bad(State *st)
+{
+    int rc = air.state_json.state_validate(st) catch e { return 1; };
+    return rc != 0;
+}
+
+test "state_decode：用户字段与索引逐项对得上" {
+    State st = { 0 };
+    u8 mem[65536] = { 0 };
+    User *u = 0;
+    if (dec_ok(tstr(doc_full), &st, mem, (int)sizeof mem) != 0) return err(1, "解码失败");
+    defer state_mem_free(&st);
+    if (st.version != 7 || st.updated_ms != 1700000000123) return err(2, "版本/时间");
+    if (st.nusers != 2) return err(3, "应有 2 个用户");
+    u = &st.users[0];
+    if (u->uid != 1 || u->enabled != 1 || u->created_ms != 1700000000001)
+        return err(4, "用户 0 的数值字段");
+    if (!air.util.str_eq(u->email, S("root@example.com"))) return err(5, "user0 email");
+    if (!air.util.str_eq(u->name, S("Root"))) return err(6, "用户 0 的 name");
+    if (!air.util.str_eq(u->role, S("superadmin"))) return err(7, "用户 0 的 role");
+    if (!air.util.str_eq(u->note, S("引导"))) return err(8, "用户 0 的 note");
+    u = &st.users[1];
+    if (u->uid != 2 || u->enabled != 0 || u->quota_micro != 100000)
+        return err(9, "用户 1 的数值字段");
+    if (u->pwd_alt.len != 0) return err(10, "空 pwd_alt 应是空串");
+    if (u->note.len != 17) return err(11, "note 的字节数（转义后）");
+    if (!air.util.str_eq(u->note, S("a+b \"q\" \\ \n中文"))) return err(12, "转义还原不对");
+    if (state_find_user(&st, S("root@example.com")) != 0) return err(13, "索引 0");
+    if (state_find_user(&st, S("alice@example.com")) != 1) return err(14, "索引 1");
+    if (state_find_user(&st, S("nobody@example.com")) != -1) return err(15, "未知用户应 -1");
+    if (state_find_user(&st, S("")) != -1) return err(16, "空键应给 -1");
+}
+
+test "state_decode：供应商、headers 与 key 字段逐项对得上" {
+    State st = { 0 };
+    u8 mem[65536] = { 0 };
+    Provider *p = 0;
+    ApiKey *k = 0;
+    if (dec_ok(tstr(doc_full), &st, mem, (int)sizeof mem) != 0) return err(1, "解码失败");
+    defer state_mem_free(&st);
+    if (st.nprovs != 2 || st.nkeys != 2) return err(2, "应有 2 供应商 + 2 key");
+    p = &st.provs[0];
+    if (!air.util.str_eq(p->id, S("openai-main"))) return err(3, "供应商 0 的 id");
+    if (!air.util.str_eq(p->kind, S("openai"))) return err(4, "kind 缺省应为 openai");
+    if (!air.util.str_eq(p->base_url, S("https://api.openai.com")))
+        return err(5, "base_url");
+    if (!air.util.str_eq(p->api_key, S("sk-up-1"))) return err(6, "api_key");
+    if (p->tls_verify != 1 || p->enabled != 1 || p->max_conns != 128)
+        return err(7, "供应商 0 的开关与连接数");
+    if (p->timeout_ms != 300000 || p->first_byte_ms != 120000) return err(8, "超时字段");
+    if (p->weight != 100 || p->priority != 0 || p->cost_cap_micro != 0)
+        return err(9, "权重/优先级/成本上限");
+    if (p->nhdr != 2) return err(10, "应有 2 条 headers");
+    if (!air.util.str_eq(p->hdr_name[0], S("OpenAI-Beta"))) return err(11, "hdr0 name");
+    if (!air.util.str_eq(p->hdr_val[0], S("responses=v1"))) return err(12, "hdr0 val");
+    if (!air.util.str_eq(p->hdr_name[1], S("X-Trace"))) return err(13, "hdr_name[1]");
+    p = &st.provs[1];
+    if (!air.util.str_eq(p->sni, S("api.example.com"))) return err(14, "sni");
+    if (p->pin_sha256.len != 64 || p->nhdr != 0 || p->weight != 50)
+        return err(15, "供应商 1 的 pin/headers/weight");
+    if (state_find_provider(&st, S("azure.eu-1")) != 1) return err(17, "供应商索引");
+    k = &st.keys[0];
+    if (k->id != 1 || k->enabled != 1 || k->expires_ms != 0) return err(18, "key 0 数值");
+    if (!air.util.str_eq(k->prefix, S("sk-air-1a2b3c4d"))) return err(19, "prefix");
+    if (!air.util.str_eq(k->scopes, S("infer,self"))) return err(20, "key 0 的 scopes");
+    if (k->sha256.len != 64) return err(21, "sha256 应是 64 hex");
+    k = &st.keys[1];
+    if (k->id != 2 || k->enabled != 0 || k->expires_ms != 1700000900000)
+        return err(22, "key 1 的数值字段");
+    if (state_find_key(&st, S("sk-air-1a2b3c4d")) != 0) return err(23, "key 索引 0");
+    if (state_find_key(&st, S("sk-air-1a2b3c4e")) != -1) return err(24, "不存在的 prefix");
+}
+
+test "state_decode：模型、绑定、upstream 缺省与 limits" {
+    State st = { 0 };
+    u8 mem[65536] = { 0 };
+    Model *m = 0;
+    if (dec_ok(tstr(doc_full), &st, mem, (int)sizeof mem) != 0) return err(1, "解码失败");
+    defer state_mem_free(&st);
+    if (st.nmodels != 2) return err(2, "应有 2 个模型");
+    m = &st.models[0];
+    if (!air.util.str_eq(m->name, S("gpt-4o"))) return err(3, "模型 0 的 name");
+    if (!air.util.str_eq(m->upstream, S("gpt-4o-2024-11-20"))) return err(4, "up");
+
+    if (!air.util.str_eq(m->kind, S("chat")) || m->enabled != 1) return err(5, "kind");
+    if (m->nbinds != 2) return err(6, "模型 0 应有 2 条绑定");
+    if (!air.util.str_eq(m->binds[1].provider, S("azure.eu-1"))) return err(7, "绑定 1");
+    if (m->binds[0].weight != 100 || m->binds[1].priority != 1) return err(8, "绑定的权重");
+    m = &st.models[1];
+    if (!air.util.str_eq(m->name, S("o3"))) return err(9, "模型 1 的 name");
+    if (!air.util.str_eq(m->upstream, S("o3"))) return err(10, "缺省 upstream 应等于 name");
+    if (!air.util.str_eq(m->kind, S("responses")) || m->enabled != 0)
+        return err(11, "模型 1 的 kind/enabled");
+    if (m->nbinds != 1 || m->binds[0].priority != 100) return err(12, "模型 1 的绑定");
+    if (state_find_model(&st, S("o3")) != 1 || state_model(&st, 2) != 0)
+        return err(13, "模型索引/越界");
+    if (st.lim.per_user_rps != 30 || st.lim.global_rps != 100) return err(14, "限流字段");
+    if (st.lim.per_user_inflight != 32 || st.lim.max_attempts != 4)
+        return err(15, "在飞/重试字段");
+    if (st.lim.user_quota_micro != 5000000 || st.lim.max_request_bytes != 8388608)
+        return err(16, "配额/请求体上限");
+    if (st.auth.jwt_ttl_s != 3600 || !air.util.str_eq(st.auth.jwt_issuer,
+                                                      S("airouter")))
+        return err(17, "auth 字段");
+}
+
+test "state_encode 确定性：解→编→解→编 字节完全一样" {
+    State a = { 0 };
+    State b = { 0 };
+    u8 ma[65536] = { 0 };
+    u8 mb[65536] = { 0 };
+    Buf x = { 0, 0, 0 };
+    Buf y = { 0, 0, 0 };
+    if (dec_ok(tstr(doc_full), &a, ma, (int)sizeof ma) != 0) return err(1, "解码失败");
+    defer state_mem_free(&a);
+    if (!buf_ok(&x) || !enc_ok(&a, &x)) return err(2, "第一次编码失败");
+    defer air.util.buf_free(&x);
+    if (dec_ok(air.util.buf_str(&x), &b, mb, (int)sizeof mb) != 0)
+        return err(3, "编码结果解不开");
+    defer state_mem_free(&b);
+    if (!buf_ok(&y) || !enc_ok(&b, &y)) return err(4, "第二次编码失败");
+    defer air.util.buf_free(&y);
+    if (!air.util.str_eq(air.util.buf_str(&x), air.util.buf_str(&y)))
+        return err(5, "两次编码字节不同");
+    if (!air.util.str_prefix(air.util.buf_str(&x),
+                             S("{\"version\":7,\"updated_ms\":")))
+        return err(6, "键序应从 version/updated_ms 开始");
+    if (air.util.buf_str(&x).len < 1024) return err(7, "编码结果太短，字段可能漏了");
+}
+
+test "字符串边界：+ 引号 反斜杠 换行 制表 中文 往返不变" {
+    State a = { 0 };
+    State b = { 0 };
+    u8 ma[65536] = { 0 };
+    u8 mb[65536] = { 0 };
+    Buf x = { 0, 0, 0 };
+    char big[201] = { 0 };
+    memset(big, 'x', sizeof big);
+    big[0] = '+';
+    big[1] = '"';
+    big[2] = '\\';
+    if (dec_ok(tstr(doc_str), &a, ma, (int)sizeof ma) != 0) return err(1, "解码失败");
+    defer state_mem_free(&a);
+    if (a.users[0].note.len != 18) return err(2, "note 字节数不对");
+    if (!air.util.str_eq(a.users[0].note, S("a+b \"q\" \\ \n\t中文")))
+        return err(3, "解码没还原转义");
+    /* 大于 42 字节的串在编码时走堆缓冲，往返也必须一致 */
+    a.users[0].note = (StrS){ big, (int)sizeof big };
+    if (!buf_ok(&x) || !enc_ok(&a, &x)) return err(4, "编码失败");
+    defer air.util.buf_free(&x);
+    if (dec_ok(air.util.buf_str(&x), &b, mb, (int)sizeof mb) != 0)
+        return err(5, "编码结果解不开");
+    defer state_mem_free(&b);
+    if (b.users[0].note.len != (int)sizeof big) return err(6, "长串长度不对");
+    if (!air.util.str_eq(b.users[0].note, a.users[0].note)) return err(7, "长串内容不对");
+}
+
+test "state_decode：未知字段忽略、缺失字段取 CONFIG §2 默认值" {
+    State st = { 0 };
+    u8 mem[16384] = { 0 };
+    if (dec_ok(tstr(doc_min), &st, mem, (int)sizeof mem) != 0) return err(1, "未知字段应忽略");
+    defer state_mem_free(&st);
+    if (st.version != 0 || st.updated_ms <= 0) return err(2, "version/updated 缺省");
+    if (!air.util.str_eq(st.auth.jwt_issuer, S("airouter"))) return err(3, "issuer");
+    if (st.auth.jwt_ttl_s != 86400 || st.auth.pwd_alt.len != 32) return err(4, "auth");
+    if (st.lim.per_user_rps != 20 || st.lim.global_rps != 0) return err(5, "rps");
+    if (st.lim.per_user_inflight != 64 || st.lim.max_attempts != 3) return err(6, "x");
+    if (st.lim.max_request_bytes != 16777216 || st.lim.user_quota_micro != 0)
+        return err(7, "limits 缺省值（请求体/配额）");
+    if (st.nkeys != 0 || st.nprovs != 0 || st.nmodels != 0) return err(8, "空数组");
+    if (st.users[0].enabled != 1 || st.users[0].name.len != 0) return err(9, "用户缺省");
+    if (st.users[0].created_ms != 0 || st.users[0].quota_micro != 0)
+        return err(10, "数值");
+}
+
+test "state_boot：空库引导后 save(base 0) 并装上 version 1" {
+    Fake f = { 0 };
+    Cfg c = { 0 };
+    Store s = f;
+    State rt = { 0 };
+    u8 mem[16384] = { 0 };
+    int rc = state_boot(&s, &c) catch e { return err(1, "空库引导失败"); };
+    if (rc != 1 || f.loads != 1 || f.saves != 1 || f.last_base != 0)
+        return err(2, "引导的 Store 调用不对");
+    if (f.version != 1 || state_version() != 1 || f.saved_len <= 0)
+        return err(3, "引导后的版本/落盘不对");
+    if (dec_ok((StrS){ f.saved, f.saved_len }, &rt, mem, (int)sizeof mem) != 0)
+        return err(4, "落盘文档解不开");
+    if (rt.nusers != 1 || !rt.users[0].enabled) return err(5, "落盘超管");
+    state_mem_free(&rt);
+}
+
+test "state_boot：save 撞 CONFLICT → 重新 load 并安装别人写的" {
+    Fake f = { 0 };
+    Cfg c = { 0 };
+    Store s = f;
+    char d9[512] = { 0 };
+    int rc = 0;
+    mk_doc(d9, (int)sizeof d9, 9);
+    f.next = tstr(d9);
+    f.version = 9;
+    f.conflicts = 1;
+    rc = state_boot(&s, &c) catch e { return err(1, "引导失败"); };
+    if (rc != 1 || f.loads != 2 || f.saves != 1) return err(2, "撞 CONFLICT 后应重新 load");
+    if (state_version() != 9 || f.version != 9) return err(3, "应安装别人写的版本 9");
+}
+
+test "state_commit：CAS 成功后装上 Store 返回的版本、CONFLICT 不安装" {
+    Fake f = { 0 };
+    Cfg c = { 0 };
+    Store s = f;
+    char d1[512] = { 0 };
+    State *m = 0;
+    int rc = 0;
+    int before = 0;
+    mk_doc(d1, (int)sizeof d1, 1);
+    f.doc = tstr(d1);
+    f.version = 1;
+    rc = state_boot(&s, &c) catch e { return err(1, "引导失败"); };
+    m = state_mutable();
+    if (!m || m->version != 2) return err(2, "克隆体版本应为 2");
+    rc = state_commit(m) catch e { return err(3, "提交失败"); };
+    if (f.last_base != 1 || f.version != 2 || state_version() != 2)
+        return err(4, "CAS 基准应是 1、新版本应是 2");
+    m = state_mutable();
+    before = state_freed_count();
+    f.conflicts = 1;
+    rc = state_commit(m) catch e {
+        if (!state_ecode_is(e.id, CONFLICT)) return err(5, "应报 CONFLICT");
+        if (state_version() != 2 || f.version != 2) return err(6, "失败不许安装、不许改 Store ");
+        if (state_freed_count() != before + 1) return err(7, "失败应释放克隆体");
         return 0;
     };
+    if (rc == 0) return err(8, "CONFLICT 时 state_commit 应失败");
+}
 
-    if (rc != 0)
-        return err(2, "意外成功");
+test "引用计数：读者手里的旧快照最后一个 release 才释放" {
+    Fake f = { 0 };
+    Cfg c = { 0 };
+    Store s = f;
+    char d1[512] = { 0 };
+    char d9[512] = { 0 };
+    StateRef a = { 0 };
+    int rc = 0;
+    mk_doc(d1, (int)sizeof d1, 1);
+    mk_doc(d9, (int)sizeof d9, 9);
+    f.doc = tstr(d1);
+    f.version = 1;
+    rc = state_boot(&s, &c) catch e { return err(1, "引导失败"); };
+    int before = state_freed_count();
+    a = state_acquire();
+    f.doc = tstr(d9);
+    f.version = 9;
+    rc = state_boot(&s, &c) catch e { return err(2, "再引导失败"); };
+    if (state_version() != 9 || !a.st || a.st->version != 1) return err(3, "应换成版本 9");
+    if (state_freed_count() != before) return err(4, "还有人拿着旧快照，不该释放");
+    state_release(a);
+    if (state_freed_count() != before + 1) return err(5, "最后一个 release");
+}
+
+test "state_reload：版本更新返回 1、同版本与空库返回 0" {
+    Fake f = { 0 };
+    Cfg c = { 0 };
+    Store s = f;
+    char d1[512] = { 0 };
+    char d9[512] = { 0 };
+    int rc = 0;
+    mk_doc(d1, (int)sizeof d1, 1);
+    mk_doc(d9, (int)sizeof d9, 9);
+    f.doc = tstr(d1);
+    f.version = 1;
+    rc = state_boot(&s, &c) catch e { return err(1, "引导失败"); };
+    f.doc = tstr(d9);
+    f.version = 9;
+    rc = state_reload() catch e { return err(2, "重载失败"); };
+    if (rc != 1 || state_version() != 9) return err(3, "版本变了应返回 1 并换快照");
+    rc = state_reload() catch e { return err(4, "重载失败"); };
+    if (rc != 0) return err(5, "同版本应返回 0");
+    f.doc = (StrS){ 0 };
+    f.version = 0;
+    rc = state_reload() catch e { return err(6, "空库不该报错"); };
+    if (rc != 0 || state_version() != 9) return err(7, "空库时应保持原快照");
+}
+
+test "state_mutable：克隆体与原快照零共享、版本 +1" {
+    Fake f = { 0 };
+    Cfg c = { 0 };
+    Store s = f;
+    StateRef cur = { 0 };
+    State *m = 0;
+    int rc = 0;
+    f.doc = tstr(doc_full);
+    f.version = 7;
+    rc = state_boot(&s, &c) catch e { return err(1, "引导失败"); };
+    cur = state_acquire();
+    m = state_mutable();
+    if (!m || m->version != 8 || m->nusers != 2) return err(2, "克隆体的版本/内容不对");
+    if (m->users[0].email.data == cur.st->users[0].email.data) return err(3, "字符串不许与");
+    if (m->provs[0].hdr_name == cur.st->provs[0].hdr_name) return err(4, "headers");
+    m->users[0].name = S("changed");
+    if (air.util.str_eq(cur.st->users[0].name, S("changed"))) return err(5, "改克隆体不该影");
+    if (state_find_user(m, S("alice@example.com")) != 1) return err(6, "克隆体的索引应重建");
+    state_release(cur);
+    state_free(m);
+}
+
+test "state_validate：坏字段、悬空绑定、重复与缺超管一律拒绝" {
+    State st = { 0 };
+    u8 mem[65536] = { 0 };
+    if (dec_ok(tstr(doc_full), &st, mem, (int)sizeof mem) != 0) return err(1, "解码失败");
+    defer state_mem_free(&st);
+    if (!val_ok(&st)) return err(2, "原文档应通过");
+    st.users[1].role = S("root");
+    if (!val_bad(&st)) return err(3, "坏 role");
+    st.users[1].role = S("user");
+    st.users[0].email = S("root.example.com");
+    if (!val_bad(&st)) return err(4, "坏 email");
+    st.users[0].email = S("root@example.com");
+    st.users[0].pwd_md5 = S("0123456789abcdeg0123456789abcdef");
+    if (!val_bad(&st)) return err(5, "非 hex 摘要");
+    st.users[0].pwd_md5 = S("fedcba9876543210fedcba9876543210");
+    st.users[1].email = st.users[0].email;
+    if (!val_bad(&st)) return err(6, "重复 email");
+    st.users[1].email = S("alice@example.com");
+    st.models[0].binds[0].provider = S("nope");
+    if (!val_bad(&st)) return err(7, "悬空绑定");
+    st.models[0].binds[0].provider = S("openai-main");
+    st.models[0].binds[0].weight = 0;
+    if (!val_bad(&st)) return err(8, "weight 0");
+    st.models[0].binds[0].weight = 1001;
+    if (!val_bad(&st)) return err(9, "weight 1001");
+    st.models[0].binds[0].weight = 100;
+    st.models[0].binds[0].priority = 101;
+    if (!val_bad(&st)) return err(10, "priority 101");
+    st.models[0].binds[0].priority = 0;
+    st.provs[0].base_url = S("ftp://x.example");
+    if (!val_bad(&st)) return err(11, "ftp:// 不行");
+    st.provs[0].base_url = S("https://api.openai.com");
+    st.provs[1].id = st.provs[0].id;
+    if (!val_bad(&st)) return err(12, "重复 provider id");
+    st.provs[1].id = S("Azure");
+    if (!val_bad(&st)) return err(13, "provider id 字符集");
+    st.provs[1].id = S("azure.eu-1");
+    st.provs[0].pin_sha256 = S("xyz");
+    if (!val_bad(&st)) return err(14, "坏 pin_sha256");
+    st.provs[0].pin_sha256 = S("");
+    st.users[0].enabled = 0;
+    if (!val_bad(&st)) return err(15, "没有 enabled 超管");
+    st.users[0].enabled = 1;
+    if (!val_ok(&st)) return err(16, "改回来应重新通过");
 }

@@ -1,27 +1,48 @@
-/* air.state_json：State 文档的编解码与校验（唯一碰 JSON 文本的地方）。
+/* air.state_json：State 的文档模型 + 编解码 + 校验 + 引导快照（唯一碰 JSON 文本
+ * 的地方）。依赖 air.base/air.cfg/air.util 与 std.{data.json,core.mem,
+ * encoding.base64/md5/random}。不做 HTTP/MCP、Store IO、快照安装（air.state）。
  *
- * 依赖：air.base、air.cfg、air.state（类型）、air.util（Buf）、
- *       std.data.json（Arena DOM，温/冷路径允许分配）。
- * 不做：不做 HTTP/MCP、不碰 Store IO、不做快照安装（那是 air.state）。
+ * 为什么 §4 的结构体定义在这里而不是 state.c6：C6 的 import 是**文本包含**，
+ * 两个模块不能互相 import（循环 import 会展开成「#include 嵌套太深」），而
+ * DESIGN §5.5 把 state_boot/commit/mutable 钉在 air.state，它们必须调用本模块
+ * 的 decode/encode（§6.3），所以依赖方向只能是 air.state_json → air.state：
+ * 结构体放在被依赖的这一侧，air.state import 之后原样暴露。**字段集合与
+ * DESIGN §4 一致**，只是换了声明文件。
  *
- * M0：签名冻结，实现是 M2 的活（TODO(M2)）。校验规则见 DESIGN §4：
- * role 白名单、email 唯一、hex 长度、base_url 必须 http(s)、
- * bindings[].provider 必须存在；未知字段容忍，非法字段值拒绝整份文档。
+ * 内存：State 的 StrS 一律指向它自己的 Arena（state_alloc 一次给齐结构体 +
+ * arena）。解码的 DOM 住在另一块临时 arena 里，解出的字符串逐个拷进 State 的
+ * arena，快照里不留 DOM 节点。每个 malloc 都有配对的 free。
+ *
+ * JSON 口径（CONFIG §2）：未知字段忽略；缺字段取默认值；类型不符/越界整份
+ * 拒绝，消息带字段路径（models[2].bindings[0].provider）。布尔字段收 1/0 与
+ * true/false，写出统一 true/false（AGENTS §0.2.10）。
+ *
+ * 自测（decode/encode/validate/往返/字符串边界）写在 air.state 的 test 块里：
+ * 本文件已经贴着 AGENTS §1 的 1200 行上限。
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 module air.state_json;
+/* std.data.json 用**原版**：它的字符串口径是 std.text.str 的 `struct Str`
+ * （里面裹一个 char[:]），不是工程的切片别名。两者共存的前提是工程这边不叫
+ * `Str` —— 所以本文件的切片别名是 `StrS`（AGENTS §0.2.11）。桥接只有
+ * state_ss / state_sl 两个小 helper，全部 DOM 访问都经它们，不手抄字段。 */
+import std.data.json;
+import std.encoding.base64;
+import std.encoding.md5;
+import std.encoding.random;
+import std.core.atomic;
+import std.core.mem;
+import std.core.types;
 import air.base;
 import air.cfg;
-import air.state;
 import air.util;
-import std.core.types;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
-typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
+typedef char[:] StrS;
 
 /* 槽号由 errbase.def 钉在 0x6106 */
 enum Error {
@@ -30,90 +51,1083 @@ enum Error {
     EXPIRED = 10, STATE = 11
 };
 
-/* 把 doc 解析进 out；arena_buf 是调用方给的 State Arena 内存 */
-int!error state_decode(StrS doc, State *out, u8 *arena_buf, int cap)
+/* 边界（CONFIG §2） */
+#define STATE_DOM_MIN   (8 << 10)    /* 临时 DOM arena 起步 */
+#define STATE_DOM_MAX   (64 << 20)   /* 单份文档的 DOM 预算上限 */
+#define STATE_ARENA_MIN (64 << 10)   /* 快照 arena 起步（解码/克隆） */
+#define STATE_MSG_MAX   192          /* 带字段路径的错误消息缓冲 */
+#define STATE_PWD_MAX   128          /* 口令 8..128 字节（CONFIG §2.3） */
+#define STATE_PWD_LEN   24           /* 一次性口令长度 */
+#define STATE_BIND_MAX  16           /* 每模型 <= 16 binding（CONFIG §2.6） */
+#define STATE_HDR_MAX   64           /* 每供应商追加头 <= 64 条 */
+
+/* ---- 文档模型：字段集合与 DESIGN §4 冻结，同类型的字段并在一行 ---- */
+
+struct User {
+    i64 uid, created_ms, quota_micro;
+    StrS email, name, role, pwd_alt, pwd_md5, note;
+    int enabled;
+};
+
+struct ApiKey {
+    i64 id, created_ms, expires_ms;
+    StrS email, name, prefix, sha256, scopes;
+    int enabled;
+};
+
+struct Bind {
+    StrS provider;
+    int weight, priority;
+};
+
+struct Provider {
+    StrS id, kind, base_url, api_key, sni, pin_sha256;
+    StrS *hdr_name, *hdr_val;
+    int nhdr, tls_verify, enabled;
+    int max_conns, weight, priority;
+    i64 timeout_ms, first_byte_ms, cost_cap_micro;
+};
+
+struct Model {
+    StrS name, upstream, kind;
+    Bind *binds;
+    int nbinds, enabled;
+};
+
+struct AuthCfg {
+    StrS jwt_secret, jwt_issuer, pwd_alt;
+    i64 jwt_ttl_s;
+};
+
+struct Limits {
+    int per_user_rps, global_rps, per_user_inflight, max_attempts;
+    i64 user_quota_micro, max_request_bytes;
+};
+
+struct State {
+    i64 version, updated_ms;
+    struct AuthCfg auth;
+    struct Limits lim;      /* struct 关键字消歧：std.core.types 有 enum Limits */
+    User *users;
+    int nusers;
+    ApiKey *keys;
+    int nkeys;
+    Provider *provs;
+    int nprovs;
+    Model *models;
+    int nmodels;
+    Arena arena;
+    int refs;                    /* 原子（std.core.atomic）：读者持有份数 */
+    StrMap user_idx, prov_idx, model_idx, key_idx;
+    /* 以下 4 个是实现私有字段，不属于文档模型 */
+    u8 *amem;                    /* arena 那块内存的起点（谁 malloc 谁 free） */
+    int acap;                    /* 上面那块的字节数 */
+    int aown;                    /* 1 = 拥有 amem，释放时 free 它 */
+    int heap;                    /* 1 = State 结构体自己是 calloc 出来的 */
+};
+
+struct StateRef {
+    State *st;
+};
+
+/* 错误消息：err() 的 msg 是 const char *，而 f".." 的借用只活到当前帧结束
+ * （一返回，catch 到的就是空串）。带字段路径的消息先拷进这个静态缓冲。只在
+ * 解码/校验（冷路径）用；两线程同时解码最多让消息串味，不会越界。 */
+static char state_msg_buf[STATE_MSG_MAX];
+
+static const char *state_msg_keep(const char *s)
 {
-    if (!out || !arena_buf || cap <= 0)
-        return err(INVAL, "state_json: bad arg");
-    if (doc.len <= 0 || !doc.data)
-        return err(PARSE, "state_json: empty doc");
-    return err(UNSUP, "state_decode: M2");
+    snprintf(state_msg_buf, STATE_MSG_MAX, "%s", s ? s : "");
+    return state_msg_buf;
 }
 
-/* 序列化：键序固定，便于 diff 与测试；out 由调用方 buf_free */
-int!error state_encode(State *st, Buf *out)
+/* ---- 字符串口径桥接（stdlib 的 struct Str <-> 工程的 StrS 切片） ----
+ *
+ * std.data.json 的 DOM 字段（Json.s / Json.raw / key()）与 json_parse 的入参都
+ * 是 std.text.str 的 `struct Str`（里面裹一个 char[:]）。工程的其余部分只认
+ * （char *data, int len）这种切片，所以每次过边界都转一次；两个方向都是零拷贝
+ * 视图，长度与指针原样搬，不分配。 */
+static StrS state_sl(struct Str s) { return s.s; }
+static struct Str state_ss(StrS s) { return (struct Str){ s }; }
+
+/* n 个 elem 字节的元素（8 字节对齐）；n*elem 溢出直接给 0 */
+static void *state_arr(Arena *a, int n, int elem)
 {
-    if (!st || !out)
-        return err(INVAL, "state_json: null arg");
-    return err(UNSUP, "state_encode: M2");
+    if (!a || n <= 0 || elem <= 0 || n > (1 << 24) / elem) return 0;
+    return a->alloc(n * elem, 8);
 }
 
-/* 整份文档的语义校验；不合法返回 PARSE/INVAL */
-int!error state_validate(State *st)
+/* 把 StrS 拷进 arena（DOM 的临时缓冲随后就 free，快照里不许留悬空视图）。
+ * 公开给 air.state 造引导快照用。 */
+StrS state_dup(Arena *a, StrS s)
 {
-    if (!st)
-        return err(INVAL, "state_json: null");
-    return err(UNSUP, "state_validate: M2");
+    char *p = 0;
+
+    if (!a || s.len <= 0 || !s.data) return (StrS){ (char *)0, 0 };
+    p = (char *)a->alloc(s.len + 1, 1);
+    if (!p) return (StrS){ (char *)0, 0 };
+    memcpy(p, s.data, (usize)s.len);
+    p[s.len] = 0;
+    return (StrS){ p, s.len };
 }
 
-/* 空库引导：建超管用户 + 随机 JWT 密钥，把一次性口令写进 pwd_out */
-State *state_new_boot(Cfg *cfg, const char *pwd_out, int pwd_cap)
+/* 长度正好 n 且全是十六进制 */
+static int is_hex(StrS s, int n)
 {
-    if (!cfg || !pwd_out || pwd_cap <= 0)
-        return 0;
-    /* TODO(M2): 在 Arena 上建 State，生成 32 字节随机 JWT 密钥与超管口令 */
-    pwd_out[0] = 0;
+    int i = 0;
+
+    if (s.len != n || !s.data) return 0;
+    for (i = 0; i < n; i++) {
+        int c = (unsigned char)s.data[i];
+
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+              || (c >= 'A' && c <= 'F')))
+            return 0;
+    }
+    return 1;
+}
+
+/* email 形状（CONFIG §2.3）：3..254 字节、恰好一个 '@'、本地部分与域名都非空、
+ * 无空白/控制字符。**不要求域名有点**：引导默认超管就是 `admin@local`
+ * （CONFIG §2.1），要求点会把开箱即用的引导挡在外面。也不做 DNS、不做小写
+ * 归一化（归一化是写入侧的事，这里只拒绝明显不是 email 的东西）。 */
+static int is_email(StrS s)
+{
+    int at = -1;
+    int i = 0;
+
+    if (s.len < 3 || s.len > 254 || !s.data) return 0;
+    for (i = 0; i < s.len; i++) {
+        int c = (unsigned char)s.data[i];
+
+        if (c <= 0x20 || c == 0x7f) return 0;
+        if (c != '@') continue;
+        if (at >= 0) return 0;
+        at = i;
+    }
+    return at > 0 && at + 1 < s.len;
+}
+
+/* 上游地址必须 http(s)，且主机部分非空（CONFIG §2.5） */
+static int is_url(StrS s)
+{
+    if (!s.data) return 0;
+    if (air.util.str_prefix(s, S("https://"))) return s.len > 8;
+    if (air.util.str_prefix(s, S("http://"))) return s.len > 7;
     return 0;
 }
 
-test "空文档/坏参数被拒（不做半截解析）" {
-    State st = { 0 };
-    u8 arena[64] = { 0 };
-    int rc = state_decode(S(""), &st, arena, 64) catch e {
-        if (e.id != PARSE)
-            return err(1, "空文档该报 PARSE");
-        return 0;
-    };
-
-    if (rc != 0)
-        return err(2, "意外成功");
+/* jwt_secret_b64 解出 >= 32 字节（CONFIG §2.1）。decoded_len 先完整校验
+ * 表/填充，不落地明文、不吃栈。带不带 `=` 都接受：b64_encode 默认会补齐填充，
+ * 而手写的密钥常常省掉它，两种写法解出的字节数一致。 */
+static int is_secret(StrS s)
+{
+    return s.len > 0 && std.encoding.base64.b64_decoded_len(s, 0, 1) >= 32;
 }
 
-test "decode 的 arena 参数必须给" {
-    State st = { 0 };
-    int rc = state_decode(S("{}"), &st, 0, 0) catch e {
-        if (e.id != INVAL)
-            return err(1, "该报 INVAL");
-        return 0;
-    };
+/* provider id：[a-z0-9._-]{1,64}（CONFIG §2.5） */
+static int is_pid(StrS s)
+{
+    int i = 0;
 
-    if (rc != 0)
-        return err(2, "意外成功");
-}
+    if (s.len <= 0 || s.len > 64 || !s.data) return 0;
+    for (i = 0; i < s.len; i++) {
+        int c = (unsigned char)s.data[i];
 
-test "state_new_boot 在空参数上返回 0 且不写口令" {
-    char pwd[8] = { 'x' };
-
-    if (state_new_boot(0, pwd, 8) != 0)
-        return err(1, "空 cfg 应给 0");
-    if (state_new_boot(0, pwd, 0) != 0)
-        return err(2, "cap=0 应给 0");
-}
-
-test "encode/validate 未实现时显式报 UNSUP" {
-    State st = { 0 };
-    Buf b = { 0, 0, 0 };
-
-    try air.util.buf_init(&b, 0);
-    defer air.util.buf_free(&b);
-    {
-        int rc = state_encode(&st, &b) catch e {
-            if (e.id != UNSUP)
-                return err(1, "该报 UNSUP");
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+              || c == '.' || c == '_' || c == '-'))
             return 0;
-        };
-
-        if (rc != 0)
-            return err(2, "意外成功");
     }
+    return 1;
+}
+
+/* key 前缀：sk-air-（7 字节）+ 8 hex（DESIGN §4）。hex 从第 7 字节起算 ——
+ * 写成 11 会把前缀长度当成 11，任何合法 key 都会被判非法。 */
+static int is_prefix(StrS s)
+{
+    if (s.len != 15 || !s.data || !air.util.str_prefix(s, S("sk-air-"))) return 0;
+    return is_hex((StrS){ s.data + 7, 8 }, 8);
+}
+
+/* ---- 字段读取：类型不符就整份拒绝，消息带 "路径.字段名" ---- */
+
+/* 读字符串；缺省给 def（字面量，生命周期 = 进程） */
+static int!error d_str(Arena *a, Json *o, char *key, const char *path, StrS def,
+                       StrS *out)
+{
+    Json *v = o->get(key);
+
+    *out = def;
+    if (!v) return 0;
+    if (v->kind != JSTR) return err(PARSE, state_msg_keep(f"{path}.{key}: 需要字符串"));
+    *out = state_dup(a, state_sl(v->s));
+    if (!out->data && v->s.s.len > 0)
+        return err(NOMEM, state_msg_keep(f"{path}.{key}: arena 放不下"));
+    return 0;
+}
+
+/* 读整数：优先按原文解析（超过 f64 精度的整数也能原样读回），原文是科学
+ * 计数法时退回 f64 */
+static int!error d_i64(Json *o, char *key, const char *path, i64 def, i64 *out)
+{
+    Json *v = o->get(key);
+    i64 x = 0;
+    int ok = 0;
+
+    *out = def;
+    if (!v) return 0;
+    if (v->kind != JNUM) return err(PARSE, state_msg_keep(f"{path}.{key}: 需要整数"));
+    x = air.util.str_to_i64(state_sl(v->raw), &ok);
+    *out = ok ? x : (i64)v->num;
+    return 0;
+}
+
+/* 读 int 字段：先按 i64 读，窄化前挡一次溢出（文档里的数不可信） */
+static int!error d_int(Json *o, char *key, const char *path, int def, int *out)
+{
+    i64 x = 0;
+
+    try d_i64(o, key, path, def, &x);
+    if (x < -2147483647ll - 1 || x > 2147483647ll)
+        return err(PARSE, state_msg_keep(f"{path}.{key}: 超出 int 范围"));
+    *out = (int)x;
+    return 0;
+}
+
+/* 读布尔：1/0 与 true/false 都收（见模块头），其它类型拒绝 */
+static int!error d_bool(Json *o, char *key, const char *path, int def, int *out)
+{
+    Json *v = o->get(key);
+    i64 x = 0;
+    int ok = 0;
+
+    *out = def;
+    if (!v) return 0;
+    if (v->kind == JBOOL) {
+        *out = v->b ? 1 : 0;
+        return 0;
+    }
+    if (v->kind != JNUM)
+        return err(PARSE, state_msg_keep(f"{path}.{key}: 需要 1/0 或 true/false"));
+    x = air.util.str_to_i64(state_sl(v->raw), &ok);
+    *out = (!ok ? (i64)v->num : x) != 0;
+    return 0;
+}
+
+/* 读对象成员；缺省时 *out = 0（调用方按「全默认」处理） */
+static int!error d_obj(Json *o, char *key, const char *path, Json **out)
+{
+    Json *v = o->get(key);
+
+    *out = 0;
+    if (!v) return 0;
+    if (v->kind != JOBJ) return err(PARSE, state_msg_keep(f"{path}: 需要对象"));
+    *out = v;
+    return 0;
+}
+
+/* 读数组成员；缺省时 *n = 0 */
+static int!error d_arr(Json *o, char *key, const char *path, Json **out, int *n)
+{
+    Json *v = o->get(key);
+
+    *out = 0;
+    *n = 0;
+    if (!v) return 0;
+    if (v->kind != JARR) return err(PARSE, state_msg_keep(f"{path}: 需要数组"));
+    *out = v;
+    *n = v->count();
+    return 0;
+}
+
+/* 线性找供应商：校验可能在建索引**之前**跑（decode 的顺序是解析 → 校验 →
+ * 建索引），所以这里不能依赖 prov_idx。条数很小，冷路径上二次方够用。 */
+static int has_prov(State *st, StrS id)
+{
+    int i = 0;
+
+    for (i = 0; i < st->nprovs; i++)
+        if (air.util.str_eq(st->provs[i].id, id)) return 1;
+    return 0;
+}
+
+/* ---- 校验（DESIGN §4 规则表 + CONFIG §2 边界） ---- */
+
+static int!error val_auth(State *st)
+{
+    if (!is_secret(st->auth.jwt_secret))
+        return err(PARSE, "auth.jwt_secret_b64: base64 解出必须 >= 32 字节");
+    if (st->auth.jwt_issuer.len < 1 || st->auth.jwt_issuer.len > 64)
+        return err(PARSE, "auth.jwt_issuer: 1..64 字节");
+    if (st->auth.jwt_ttl_s < 300 || st->auth.jwt_ttl_s > 2592000)
+        return err(PARSE, "auth.jwt_ttl_s: 300..2592000");
+    if (!is_hex(st->auth.pwd_alt, 32)) return err(PARSE, "auth.pwd_alt: 需要 32 hex");
+    return 0;
+}
+
+static int!error val_limits(struct Limits *l)
+{
+    if (l->per_user_rps < 0 || l->per_user_rps > 100000)
+        return err(PARSE, "limits.per_user_rps: 0..100000");
+    if (l->global_rps < 0 || l->global_rps > 1000000)
+        return err(PARSE, "limits.global_rps: 0..1000000");
+    if (l->per_user_inflight < 1 || l->per_user_inflight > 4096)
+        return err(PARSE, "limits.per_user_inflight: 1..4096");
+    if (l->max_attempts < 1 || l->max_attempts > 8)
+        return err(PARSE, "limits.max_attempts: 1..8");
+    if (l->user_quota_micro < 0) return err(PARSE, "limits.user_quota_micro: 不能为负");
+    if (l->max_request_bytes < 1024 || l->max_request_bytes > 268435456)
+        return err(PARSE, "limits.max_request_bytes: 1024..268435456");
+    return 0;
+}
+
+/* users[i]：角色白名单、email 形状、摘要 hex、uid/email 唯一 */
+static int!error val_user(State *st, int i)
+{
+    User *u = &st->users[i];
+    int j = 0;
+
+    if (air.base.role_parse(u->role) < 0)
+        return err(PARSE, state_msg_keep(f"users[{i}].role: user/admin/superadmin"));
+    if (!is_email(u->email))
+        return err(PARSE, state_msg_keep(f"users[{i}].email: 形状不对"));
+    if (!is_hex(u->pwd_md5, 32))
+        return err(PARSE, state_msg_keep(f"users[{i}].pwd_md5: 需要 32 hex"));
+    if (u->pwd_alt.len > 0 && !is_hex(u->pwd_alt, 32))
+        return err(PARSE, state_msg_keep(f"users[{i}].pwd_alt: 空或 32 hex"));
+    if (u->name.len > 64 || u->note.len > 256 || u->quota_micro < 0)
+        return err(PARSE, state_msg_keep(f"users[{i}]: name<=64 note<=256 quota>=0"));
+    for (j = 0; j < i; j++) {
+        if (st->users[j].uid == u->uid)
+            return err(PARSE, state_msg_keep(f"users[{i}].uid: 与 users[{j}] 重复"));
+        if (air.util.str_eq(st->users[j].email, u->email))
+            return err(PARSE, state_msg_keep(f"users[{i}].email 与 users[{j}] 重复"));
+    }
+    return 0;
+}
+
+/* keys[i]：前缀形状、sha256 hex、id/prefix 唯一、归属用户必须存在 */
+static int!error val_key(State *st, int i)
+{
+    ApiKey *k = &st->keys[i];
+    int j = 0;
+    int owner = 0;
+
+    if (!is_prefix(k->prefix))
+        return err(PARSE, state_msg_keep(f"keys[{i}].prefix: 需要 sk-air- + 8 hex"));
+    if (!is_hex(k->sha256, 64))
+        return err(PARSE, state_msg_keep(f"keys[{i}].sha256: 需要 64 hex"));
+    if (k->name.len > 64 || !is_email(k->email) || k->expires_ms < 0)
+        return err(PARSE, state_msg_keep(f"keys[{i}]: name<=64 email 形状 expires>=0"));
+    for (j = 0; j < i; j++) {
+        if (st->keys[j].id == k->id)
+            return err(PARSE, state_msg_keep(f"keys[{i}].id: 与 keys[{j}] 重复"));
+        if (air.util.str_eq(st->keys[j].prefix, k->prefix))
+            return err(PARSE, state_msg_keep(f"keys[{i}].prefix 与 keys[{j}] 重复"));
+    }
+    for (j = 0; j < st->nusers; j++)
+        if (air.util.str_eq(st->users[j].email, k->email))
+            owner = 1;
+    if (!owner) return err(PARSE, state_msg_keep(f"keys[{i}].email: 用户不存在"));
+    return 0;
+}
+
+static int!error val_prov(State *st, int i)
+{
+    Provider *p = &st->provs[i];
+
+    if (!is_pid(p->id))
+        return err(PARSE, state_msg_keep(f"providers[{i}].id: [a-z0-9._-]{{1,64}}"));
+    if (!air.util.str_eq(p->kind, S("openai")))
+        return err(PARSE, state_msg_keep(f"providers[{i}].kind: 只支持 openai"));
+    if (!is_url(p->base_url))
+        return err(PARSE, state_msg_keep(f"providers[{i}].base_url: 必须 http(s)://"));
+    if (p->pin_sha256.len > 0 && !is_hex(p->pin_sha256, 64))
+        return err(PARSE, state_msg_keep(f"providers[{i}].pin_sha256: 空或 64 hex"));
+    if (p->tls_verify != 0 && p->tls_verify != 1)
+        return err(PARSE, state_msg_keep(f"providers[{i}].tls_verify: 0 或 1"));
+    if (p->timeout_ms < 1000 || p->timeout_ms > 1800000)
+        return err(PARSE, state_msg_keep(f"providers[{i}].timeout_ms: 1000..1800000"));
+    if (p->first_byte_ms < 500 || p->first_byte_ms > 600000)
+        return err(PARSE, state_msg_keep(f"providers[{i}].first_byte_ms: 500..600000"));
+    if (p->max_conns < 1 || p->max_conns > 2048)
+        return err(PARSE, state_msg_keep(f"providers[{i}].max_conns: 1..2048"));
+    if (p->weight < 1 || p->weight > 1000 || p->priority < 0 || p->priority > 100)
+        return err(PARSE, state_msg_keep(f"providers[{i}]: weight 1..1000 prio<=100"));
+    if (p->cost_cap_micro < 0 || p->nhdr < 0 || p->nhdr > STATE_HDR_MAX)
+        return err(PARSE, state_msg_keep(f"providers[{i}]: cost_cap>=0 headers<=64"));
+    return 0;
+}
+
+/* models[i].bindings[j]：引用必须存在、权重/优先级在范围内 */
+static int!error val_bind(State *st, int mi, int bi)
+{
+    Bind *b = &st->models[mi].binds[bi];
+
+    if (!has_prov(st, b->provider)) return err(PARSE, state_msg_keep(
+                   f"models[{mi}].bindings[{bi}].provider: 供应商不存在"));
+    if (b->weight < 1 || b->weight > 1000) return err(PARSE,
+                   state_msg_keep(f"models[{mi}].bindings[{bi}].weight: 1..1000"));
+    if (b->priority < 0 || b->priority > 100) return err(PARSE,
+                   state_msg_keep(f"models[{mi}].bindings[{bi}].priority: 0..100"));
+    return 0;
+}
+
+static int!error val_model(State *st, int i)
+{
+    Model *m = &st->models[i];
+    int j = 0;
+
+    if (m->name.len < 1 || m->name.len > 128)
+        return err(PARSE, state_msg_keep(f"models[{i}].name: 1..128 字节"));
+    if (!(air.util.str_eq(m->kind, S("chat"))
+          || air.util.str_eq(m->kind, S("responses"))))
+        return err(PARSE, state_msg_keep(f"models[{i}].kind: chat 或 responses"));
+    if (m->nbinds > STATE_BIND_MAX)
+        return err(PARSE, state_msg_keep(f"models[{i}].bindings: 最多 16 条"));
+    for (j = 0; j < i; j++)
+        if (air.util.str_eq(st->models[j].name, m->name))
+            return err(PARSE, state_msg_keep(f"models[{i}].name 与 models[{j}] 重复"));
+    for (j = 0; j < m->nbinds; j++)
+        try val_bind(st, i, j);
+    return 0;
+}
+
+/* 至少一个 enabled 的超管：没有它就再也没人能通过 MCP 改配置（运维被锁在门外） */
+static int!error val_superadmin(State *st)
+{
+    int i = 0;
+
+    for (i = 0; i < st->nusers; i++)
+        if (st->users[i].enabled
+            && air.base.role_parse(st->users[i].role) == air.base.ROLE_SUPERADMIN)
+            return 0;
+    return err(PARSE, "users: 至少要有一个 enabled 的 superadmin");
+}
+
+/* 整份文档的语义校验；不合法返回 PARSE/LIMIT（消息带字段路径） */
+int!error state_validate(State *st)
+{
+    int i = 0;
+
+    if (!st) return err(INVAL, "state_validate: null");
+    if (st->version < 0) return err(PARSE, "version: 不能为负");
+    if (st->nusers < 0 || st->nusers > 100000 || st->nkeys < 0 || st->nkeys > 100000)
+        return err(LIMIT, "users/keys: 条数越界");
+    if (st->nprovs < 0 || st->nprovs > 4096 || st->nmodels < 0 || st->nmodels > 4096)
+        return err(LIMIT, "providers/models: 条数越界");
+    try val_auth(st);
+    try val_limits(&st->lim);
+    for (i = 0; i < st->nusers; i++)
+        try val_user(st, i);
+    for (i = 0; i < st->nkeys; i++)
+        try val_key(st, i);
+    for (i = 0; i < st->nprovs; i++)
+        try val_prov(st, i);
+    for (i = 0; i < st->nmodels; i++)
+        try val_model(st, i);
+    try val_superadmin(st);
+    return 0;
+}
+
+/* ---- 索引（DESIGN §3.2）：只建一次、只读查询、零分配 ---- */
+
+/* keys 数组本身也在 arena 里；strmap 只分配槽数组（malloc）。重复键由
+ * strmap_build 拒（validate 已先拦一遍，这里是第二道）。 */
+int!error state_reindex(State *st)
+{
+    Arena *a = 0;
+    StrS *keys = 0;
+    int i = 0;
+
+    if (!st) return err(INVAL, "state_reindex: null");
+    a = &st->arena;
+    /* 重建前先放掉旧槽：克隆体可能复用结构体，第二次建不能漏内存 */
+    air.util.strmap_free(&st->user_idx);
+    air.util.strmap_free(&st->prov_idx);
+    air.util.strmap_free(&st->model_idx);
+    air.util.strmap_free(&st->key_idx);
+    keys = (StrS *)state_arr(a, st->nusers, (int)sizeof(StrS));
+    if (st->nusers > 0 && !keys) return err(NOMEM, "state_reindex: users keys");
+    for (i = 0; i < st->nusers; i++)
+        keys[i] = st->users[i].email;
+    try air.util.strmap_build(&st->user_idx, keys, st->nusers);
+    keys = (StrS *)state_arr(a, st->nprovs, (int)sizeof(StrS));
+    if (st->nprovs > 0 && !keys) return err(NOMEM, "state_reindex: providers keys");
+    for (i = 0; i < st->nprovs; i++)
+        keys[i] = st->provs[i].id;
+    try air.util.strmap_build(&st->prov_idx, keys, st->nprovs);
+    keys = (StrS *)state_arr(a, st->nmodels, (int)sizeof(StrS));
+    if (st->nmodels > 0 && !keys) return err(NOMEM, "state_reindex: models keys");
+    for (i = 0; i < st->nmodels; i++)
+        keys[i] = st->models[i].name;
+    try air.util.strmap_build(&st->model_idx, keys, st->nmodels);
+    keys = (StrS *)state_arr(a, st->nkeys, (int)sizeof(StrS));
+    if (st->nkeys > 0 && !keys) return err(NOMEM, "state_reindex: keys keys");
+    for (i = 0; i < st->nkeys; i++)
+        keys[i] = st->keys[i].prefix;
+    try air.util.strmap_build(&st->key_idx, keys, st->nkeys);
+    return 0;
+}
+
+/* ---- 解码 ---- */
+
+/* 一次解析尝试：0 成功；*retry=1 表示 DOM arena 不够（可以放大重试），其它
+ * 错误原样上抛。std.data.json 的 NOMEM 声明值是 3（错误码低 12 位）。 */
+static int!error dec_parse_try(StrS doc, u8 *mem, int cap, Json *out, int *retry)
+{
+    Arena a = arena_make(mem, cap);
+    Arena *pa = &a;
+
+    *retry = 0;
+    *out = pa->json_parse(state_ss(doc)) catch e {
+        if ((e.id & 0xfff) != 3) return err(e.id, e.msg);
+        *retry = 1;
+        return 0;
+    };
+    return 0;
+}
+
+/* 用一块临时 malloc arena 解析 DOM（起步 4 倍文档 + 8 KiB，NOMEM 翻倍）。
+ * 成功时 *mem 是调用方要 free 的那块（DOM 只借住到 decode 结束）。 */
+static int!error dec_parse(StrS doc, Json *root, u8 **mem, int *cap)
+{
+    int want = doc.len * 4 + STATE_DOM_MIN;
+    int tries = 0;
+
+    *mem = 0;
+    *cap = 0;
+    if (want > STATE_DOM_MAX)
+        want = STATE_DOM_MAX;
+    for (tries = 0; tries < 6 && want <= STATE_DOM_MAX; tries++) {
+        u8 *m = (u8 *)malloc((usize)want);
+        Json v = { 0 };
+        int retry = 0;
+
+        if (!m) return err(NOMEM, "state_decode: DOM malloc 失败");
+        *root = v;
+        try dec_parse_try(doc, m, want, &v, &retry);
+        if (!retry) {
+            *mem = m;
+            *cap = want;
+            *root = v;
+            return 0;
+        }
+        free(m);
+        want = want * 2;
+    }
+    return err(NOMEM, "state_decode: DOM arena 不够（文档太大）");
+}
+
+static int!error dec_auth(Json *root, State *st)
+{
+    Json *a = 0;
+
+    st->auth.jwt_secret = S("");
+    st->auth.jwt_issuer = S("airouter");
+    st->auth.pwd_alt = S("");
+    st->auth.jwt_ttl_s = 86400;
+    try d_obj(root, "auth", "auth", &a);
+    if (!a) return 0;
+    try d_str(&st->arena, a, "jwt_secret_b64", "auth", S(""), &st->auth.jwt_secret);
+    try d_str(&st->arena, a, "jwt_issuer", "auth", S("airouter"),
+              &st->auth.jwt_issuer);
+    try d_i64(a, "jwt_ttl_s", "auth", 86400, &st->auth.jwt_ttl_s);
+    try d_str(&st->arena, a, "pwd_alt", "auth", S(""), &st->auth.pwd_alt);
+    return 0;
+}
+
+static int!error dec_limits(Json *root, State *st)
+{
+    Json *l = 0;
+
+    st->lim.per_user_rps = 20;
+    st->lim.global_rps = 0;
+    st->lim.per_user_inflight = 64;
+    st->lim.user_quota_micro = 0;
+    st->lim.max_request_bytes = 16777216;
+    st->lim.max_attempts = 3;
+    try d_obj(root, "limits", "limits", &l);
+    if (!l) return 0;
+    try d_int(l, "per_user_rps", "limits", 20, &st->lim.per_user_rps);
+    try d_int(l, "global_rps", "limits", 0, &st->lim.global_rps);
+    try d_int(l, "per_user_inflight", "limits", 64, &st->lim.per_user_inflight);
+    try d_i64(l, "user_quota_micro", "limits", 0, &st->lim.user_quota_micro);
+    try d_i64(l, "max_request_bytes", "limits", 16777216,
+              &st->lim.max_request_bytes);
+    try d_int(l, "max_attempts", "limits", 3, &st->lim.max_attempts);
+    return 0;
+}
+
+static int!error dec_users(Arena *a, Json *root, State *st)
+{
+    Json *arr = 0;
+    User *u = 0;
+    int n = 0;
+    int i = 0;
+
+    try d_arr(root, "users", "users", &arr, &n);
+    if (n <= 0) return 0;
+    u = (User *)state_arr(a, n, (int)sizeof(User));
+    if (!u) return err(NOMEM, "users: arena 放不下");
+    for (i = 0; i < n; i++) {
+        Json *el = arr->at(i);
+        const char *path = f"users[{i}]";
+
+        if (!el || el->kind != JOBJ) return err(PARSE, state_msg_keep(f"{path}: 需要对象"));
+        u[i].role = S("user");
+        u[i].enabled = 1;
+        try d_i64(el, "uid", path, 0, &u[i].uid);
+        try d_str(a, el, "email", path, S(""), &u[i].email);
+        try d_str(a, el, "name", path, S(""), &u[i].name);
+        try d_str(a, el, "role", path, S("user"), &u[i].role);
+        try d_bool(el, "enabled", path, 1, &u[i].enabled);
+        try d_str(a, el, "pwd_alt", path, S(""), &u[i].pwd_alt);
+        try d_str(a, el, "pwd_md5", path, S(""), &u[i].pwd_md5);
+        try d_str(a, el, "note", path, S(""), &u[i].note);
+        try d_i64(el, "created_ms", path, 0, &u[i].created_ms);
+        try d_i64(el, "quota_micro", path, 0, &u[i].quota_micro);
+    }
+    st->users = u;
+    st->nusers = n;
+    return 0;
+}
+
+static int!error dec_keys(Arena *a, Json *root, State *st)
+{
+    Json *arr = 0;
+    ApiKey *k = 0;
+    int n = 0;
+    int i = 0;
+
+    try d_arr(root, "keys", "keys", &arr, &n);
+    if (n <= 0) return 0;
+    k = (ApiKey *)state_arr(a, n, (int)sizeof(ApiKey));
+    if (!k) return err(NOMEM, "keys: arena 放不下");
+    for (i = 0; i < n; i++) {
+        Json *el = arr->at(i);
+        const char *path = f"keys[{i}]";
+
+        if (!el || el->kind != JOBJ) return err(PARSE, state_msg_keep(f"{path}: 需要对象"));
+        k[i].enabled = 1;
+        k[i].scopes = S("infer");
+        try d_i64(el, "id", path, 0, &k[i].id);
+        try d_str(a, el, "email", path, S(""), &k[i].email);
+        try d_str(a, el, "name", path, S(""), &k[i].name);
+        try d_str(a, el, "prefix", path, S(""), &k[i].prefix);
+        try d_str(a, el, "sha256", path, S(""), &k[i].sha256);
+        try d_str(a, el, "scopes", path, S("infer"), &k[i].scopes);
+        try d_bool(el, "enabled", path, 1, &k[i].enabled);
+        try d_i64(el, "created_ms", path, 0, &k[i].created_ms);
+        try d_i64(el, "expires_ms", path, 0, &k[i].expires_ms);
+    }
+    st->keys = k;
+    st->nkeys = n;
+    return 0;
+}
+
+/* headers 是对象：键是头名、值是头值（都必须是字符串） */
+static int!error dec_headers(Arena *a, Json *el, const char *path, Provider *p)
+{
+    Json *h = el->get("headers");
+    int n = 0;
+    int i = 0;
+
+    if (!h) return 0;
+    if (h->kind != JOBJ) return err(PARSE, state_msg_keep(f"{path}.headers: 需要对象"));
+    n = h->count();
+    if (n <= 0) return 0;
+    if (n > STATE_HDR_MAX)
+        return err(LIMIT, state_msg_keep(f"{path}.headers: 最多 64 条"));
+    p->hdr_name = (StrS *)state_arr(a, n, (int)sizeof(StrS));
+    p->hdr_val = (StrS *)state_arr(a, n, (int)sizeof(StrS));
+    if (!p->hdr_name || !p->hdr_val) return err(NOMEM, "providers: headers arena 放不下");
+    for (i = 0; i < n; i++) {
+        Json *v = &h->kids[i];
+
+        if (v->kind != JSTR)
+            return err(PARSE, state_msg_keep(f"{path}.headers: 值需要字符串"));
+        p->hdr_name[i] = state_dup(a, state_sl(h->key(i)));
+        p->hdr_val[i] = state_dup(a, state_sl(v->s));
+    }
+    p->nhdr = n;
+    return 0;
+}
+
+static int!error dec_provs(Arena *a, Json *root, State *st)
+{
+    Json *arr = 0;
+    Provider *p = 0;
+    int n = 0;
+    int i = 0;
+
+    try d_arr(root, "providers", "providers", &arr, &n);
+    if (n <= 0) return 0;
+    p = (Provider *)state_arr(a, n, (int)sizeof(Provider));
+    if (!p) return err(NOMEM, "providers: arena 放不下");
+    for (i = 0; i < n; i++) {
+        Json *el = arr->at(i);
+        const char *path = f"providers[{i}]";
+
+        if (!el || el->kind != JOBJ) return err(PARSE, state_msg_keep(f"{path}: 需要对象"));
+        p[i].kind = S("openai");
+        p[i].enabled = 1;
+        p[i].max_conns = 128;
+        p[i].weight = 100;
+        try d_str(a, el, "id", path, S(""), &p[i].id);
+        try d_str(a, el, "kind", path, S("openai"), &p[i].kind);
+        try d_str(a, el, "base_url", path, S(""), &p[i].base_url);
+        try d_str(a, el, "api_key", path, S(""), &p[i].api_key);
+        try d_str(a, el, "sni", path, S(""), &p[i].sni);
+        try d_str(a, el, "pin_sha256", path, S(""), &p[i].pin_sha256);
+        try d_bool(el, "tls_verify", path, 0, &p[i].tls_verify);
+        try d_bool(el, "enabled", path, 1, &p[i].enabled);
+        try d_i64(el, "timeout_ms", path, 300000, &p[i].timeout_ms);
+        try d_i64(el, "first_byte_ms", path, 120000, &p[i].first_byte_ms);
+        try d_int(el, "max_conns", path, 128, &p[i].max_conns);
+        try d_int(el, "weight", path, 100, &p[i].weight);
+        try d_int(el, "priority", path, 0, &p[i].priority);
+        try d_i64(el, "cost_cap_micro", path, 0, &p[i].cost_cap_micro);
+        try dec_headers(a, el, path, &p[i]);
+    }
+    st->provs = p;
+    st->nprovs = n;
+    return 0;
+}
+
+static int!error dec_binds(Arena *a, Json *el, const char *path, Model *m)
+{
+    Json *arr = el->get("bindings");
+    Bind *b = 0;
+    int n = 0;
+    int i = 0;
+
+    if (!arr) return 0;
+    if (arr->kind != JARR) return err(PARSE, state_msg_keep(f"{path}.bindings: 需要数组"));
+    n = arr->count();
+    if (n <= 0) return 0;
+    if (n > STATE_BIND_MAX)
+        return err(LIMIT, state_msg_keep(f"{path}.bindings: 最多 16 条"));
+    b = (Bind *)state_arr(a, n, (int)sizeof(Bind));
+    if (!b) return err(NOMEM, "models: bindings arena 放不下");
+    for (i = 0; i < n; i++) {
+        Json *jb = arr->at(i);
+        const char *bp = f"{path}.bindings[{i}]";
+
+        if (!jb || jb->kind != JOBJ) return err(PARSE, state_msg_keep(f"{bp}: 需要对象"));
+        b[i].weight = 100;
+        b[i].priority = 0;
+        try d_str(a, jb, "provider", bp, S(""), &b[i].provider);
+        try d_int(jb, "weight", bp, 100, &b[i].weight);
+        try d_int(jb, "priority", bp, 0, &b[i].priority);
+    }
+    m->binds = b;
+    m->nbinds = n;
+    return 0;
+}
+
+static int!error dec_models(Arena *a, Json *root, State *st)
+{
+    Json *arr = 0;
+    Model *m = 0;
+    int n = 0;
+    int i = 0;
+
+    try d_arr(root, "models", "models", &arr, &n);
+    if (n <= 0) return 0;
+    m = (Model *)state_arr(a, n, (int)sizeof(Model));
+    if (!m) return err(NOMEM, "models: arena 放不下");
+    for (i = 0; i < n; i++) {
+        Json *el = arr->at(i);
+        const char *path = f"models[{i}]";
+
+        if (!el || el->kind != JOBJ) return err(PARSE, state_msg_keep(f"{path}: 需要对象"));
+        m[i].kind = S("chat");
+        m[i].enabled = 1;
+        try d_str(a, el, "name", path, S(""), &m[i].name);
+        try d_str(a, el, "upstream", path, S(""), &m[i].upstream);
+        try d_str(a, el, "kind", path, S("chat"), &m[i].kind);
+        try d_bool(el, "enabled", path, 1, &m[i].enabled);
+        /* upstream 缺省 = name（CONFIG §2.6） */
+        if (m[i].upstream.len <= 0)
+            m[i].upstream = m[i].name;
+        try dec_binds(a, el, path, &m[i]);
+    }
+    st->models = m;
+    st->nmodels = n;
+    return 0;
+}
+
+/* 解码：调用方要给一个**清零的** State（本函数只填不清）和 State 的 arena
+ * 内存。成功返回 0，out 已通过 validate + 建好索引，可以直接安装。 */
+int!error state_decode(StrS doc, State *out, u8 *arena_buf, int cap)
+{
+    Json root = { 0 };
+    u8 *dom = 0;
+    int dom_cap = 0;
+
+    if (!out || !arena_buf || cap <= 0) return err(INVAL, "state_decode: 参数不合法");
+    if (!doc.data || doc.len <= 0) return err(PARSE, "state_decode: 空文档");
+    out->arena = arena_make(arena_buf, cap);
+    out->amem = arena_buf;
+    out->acap = cap;
+    out->refs = 1;
+    try dec_parse(doc, &root, &dom, &dom_cap);
+    defer free(dom);
+    if (root.kind != JOBJ) return err(PARSE, "state_decode: 顶层需要对象");
+    try d_i64(&root, "version", "state", 0, &out->version);
+    try d_i64(&root, "updated_ms", "state", air.base.air_now_ms(),
+              &out->updated_ms);
+    try dec_auth(&root, out);
+    try dec_limits(&root, out);
+    try dec_users(&out->arena, &root, out);
+    try dec_keys(&out->arena, &root, out);
+    try dec_provs(&out->arena, &root, out);
+    try dec_models(&out->arena, &root, out);
+    try state_validate(out);
+    try state_reindex(out);
+    return 0;
+}
+
+/* ---- 编码：键序固定（version/updated_ms/auth/limits/users/keys/providers/
+ * models），同内容永远得到同一份字节，便于 diff 与自测。转义缓冲默认用
+ * 256 字节栈缓冲，只有超长串才临时 malloc（冷路径）。 ---- */
+
+/* f".." / 字面量 -> Buf：长度用 strlen，调用点不必自己算 */
+#define state_put(out, z) try air.util.buf_put(out, z, (int)strlen(z))
+
+static int!error enc_str(Buf *out, StrS s)
+{
+    char stack[256] = { 0 };
+    char *tmp = stack;
+    char *heap = 0;
+    int tcap = (int)sizeof stack;
+    int n = 0;
+
+    if (s.len < 0) return err(INVAL, "state_encode: 字符串长度非法");
+    try air.util.buf_put(out, "\"", 1);
+    if (s.len > 0) {
+        if (s.len * 6 + 2 > tcap) {
+            tcap = s.len * 6 + 2;
+            heap = (char *)malloc((usize)tcap);
+            if (!heap) return err(NOMEM, "state_encode: 转义缓冲分配失败");
+            tmp = heap;
+        }
+        defer free(heap);
+        n = air.util.json_escape_into(s, tmp, tcap);
+        if (n < 0) return err(LIMIT, "state_encode: 转义放不下");
+        try air.util.buf_put(out, tmp, n);
+    }
+    try air.util.buf_put(out, "\"", 1);
+    return 0;
+}
+
+/* 键前面的逗号：容器刚写下的 `{` / `[` 之后不用分隔符，其余位置都要。这样
+ * 每个 kv 都能无条件当「后续字段」写，容器里第一个字段不必特殊处理。 */
+static int!error enc_sep(Buf *out)
+{
+    StrS s = air.util.buf_str(out);
+
+    if (s.len == 0 || s.data[s.len - 1] == '{' || s.data[s.len - 1] == '[') return 0;
+    try air.util.buf_put(out, ",", 1);
+    return 0;
+}
+
+static int!error enc_kv_str(Buf *out, const char *key, StrS v)
+{
+    try enc_sep(out);
+    state_put(out, f"\"{key}\":");
+    try enc_str(out, v);
+    return 0;
+}
+
+static int!error enc_kv_i64(Buf *out, const char *key, i64 v)
+{
+    try enc_sep(out);
+    state_put(out, f"\"{key}\":{v}");
+    return 0;
+}
+
+/* 布尔统一写成 true/false（AGENTS §0.2.10） */
+static int!error enc_kv_bool(Buf *out, const char *key, int v)
+{
+    try enc_sep(out);
+    if (v)
+        state_put(out, f"\"{key}\":true");
+    else
+        state_put(out, f"\"{key}\":false");
+    return 0;
+}
+
+static int!error enc_auth(State *st, Buf *out)
+{
+    state_put(out, ",\"auth\":{");
+    try enc_kv_str(out, "jwt_secret_b64", st->auth.jwt_secret);
+    try enc_kv_str(out, "jwt_issuer", st->auth.jwt_issuer);
+    try enc_kv_i64(out, "jwt_ttl_s", st->auth.jwt_ttl_s);
+    try enc_kv_str(out, "pwd_alt", st->auth.pwd_alt);
+    state_put(out, "}");
+    return 0;
+}
+
+static int!error enc_limits(State *st, Buf *out)
+{
+    state_put(out, ",\"limits\":{");
+    try enc_kv_i64(out, "per_user_rps", st->lim.per_user_rps);
+    try enc_kv_i64(out, "global_rps", st->lim.global_rps);
+    try enc_kv_i64(out, "per_user_inflight", st->lim.per_user_inflight);
+    try enc_kv_i64(out, "user_quota_micro", st->lim.user_quota_micro);
+    try enc_kv_i64(out, "max_request_bytes", st->lim.max_request_bytes);
+    try enc_kv_i64(out, "max_attempts", st->lim.max_attempts);
+    state_put(out, "}");
+    return 0;
+}
+
+static int!error enc_users(State *st, Buf *out)
+{
+    int i = 0;
+
+    state_put(out, ",\"users\":[");
+    for (i = 0; i < st->nusers; i++) {
+        User *u = &st->users[i];
+
+        if (i > 0)
+            state_put(out, ",");
+        state_put(out, "{");
+        try enc_kv_i64(out, "uid", u->uid);
+        try enc_kv_str(out, "email", u->email);
+        try enc_kv_str(out, "name", u->name);
+        try enc_kv_str(out, "role", u->role);
+        try enc_kv_bool(out, "enabled", u->enabled);
+        try enc_kv_str(out, "pwd_alt", u->pwd_alt);
+        try enc_kv_str(out, "pwd_md5", u->pwd_md5);
+        try enc_kv_i64(out, "created_ms", u->created_ms);
+        try enc_kv_i64(out, "quota_micro", u->quota_micro);
+        try enc_kv_str(out, "note", u->note);
+        state_put(out, "}");
+    }
+    state_put(out, "]");
+    return 0;
+}
+
+static int!error enc_keys(State *st, Buf *out)
+{
+    int i = 0;
+
+    state_put(out, ",\"keys\":[");
+    for (i = 0; i < st->nkeys; i++) {
+        ApiKey *k = &st->keys[i];
+
+        if (i > 0)
+            state_put(out, ",");
+        state_put(out, "{");
+        try enc_kv_i64(out, "id", k->id);
+        try enc_kv_str(out, "email", k->email);
+        try enc_kv_str(out, "name", k->name);
+        try enc_kv_str(out, "prefix", k->prefix);
+        try enc_kv_str(out, "sha256", k->sha256);
+        try enc_kv_str(out, "scopes", k->scopes);
+        try enc_kv_bool(out, "enabled", k->enabled);
+        try enc_kv_i64(out, "created_ms", k->created_ms);
+        try enc_kv_i64(out, "expires_ms", k->expires_ms);
+        state_put(out, "}");
+    }
+    state_put(out, "]");
+    return 0;
+}
+
+static int!error enc_headers(Buf *out, Provider *p)
+{
+    int i = 0;
+
+    state_put(out, ",\"headers\":{");
+    for (i = 0; i < p->nhdr; i++) {
+        if (i > 0)
+            state_put(out, ",");
+        try enc_str(out, p->hdr_name[i]);
+        try air.util.buf_put(out, ":", 1);
+        try enc_str(out, p->hdr_val[i]);
+    }
+    state_put(out, "}");
+    return 0;
+}
+
+static int!error enc_provs(State *st, Buf *out)
+{
+    int i = 0;
+
+    state_put(out, ",\"providers\":[");
+    for (i = 0; i < st->nprovs; i++) {
+        Provider *p = &st->provs[i];
+
+        if (i > 0)
+            state_put(out, ",");
+        state_put(out, "{");
+        try enc_kv_str(out, "id", p->id);
+        try enc_kv_str(out, "kind", p->kind);
+        try enc_kv_str(out, "base_url", p->base_url);
+        try enc_kv_str(out, "api_key", p->api_key);
+        try enc_kv_str(out, "sni", p->sni);
+        try enc_kv_str(out, "pin_sha256", p->pin_sha256);
+        try enc_kv_bool(out, "tls_verify", p->tls_verify);
+        try enc_kv_bool(out, "enabled", p->enabled);
+        try enc_kv_i64(out, "timeout_ms", p->timeout_ms);
+        try enc_kv_i64(out, "first_byte_ms", p->first_byte_ms);
+        try enc_kv_i64(out, "max_conns", p->max_conns);
+        try enc_kv_i64(out, "weight", p->weight);
+        try enc_kv_i64(out, "priority", p->priority);
+        try enc_kv_i64(out, "cost_cap_micro", p->cost_cap_micro);
+        try enc_headers(out, p);
+        state_put(out, "}");
+    }
+    state_put(out, "]");
+    return 0;
+}
+
+static int!error enc_models(State *st, Buf *out)
+{
+    int i = 0;
+    int k = 0;
+
+    state_put(out, ",\"models\":[");
+    for (i = 0; i < st->nmodels; i++) {
+        Model *m = &st->models[i];
+
+        if (i > 0)
+            state_put(out, ",");
+        state_put(out, "{");
+        try enc_kv_str(out, "name", m->name);
+        try enc_kv_str(out, "upstream", m->upstream);
+        try enc_kv_str(out, "kind", m->kind);
+        try enc_kv_bool(out, "enabled", m->enabled);
+        state_put(out, ",\"bindings\":[");
+        for (k = 0; k < m->nbinds; k++) {
+            if (k > 0)
+                state_put(out, ",");
+            state_put(out, "{");
+            try enc_kv_str(out, "provider", m->binds[k].provider);
+            try enc_kv_i64(out, "weight", m->binds[k].weight);
+            try enc_kv_i64(out, "priority", m->binds[k].priority);
+            state_put(out, "}");
+        }
+        state_put(out, "]}");  /* bindings 数组 + model 对象 */
+    }
+    state_put(out, "]");
+    return 0;
+}
+
+int!error state_encode(State *st, Buf *out)
+{
+    if (!st || !out) return err(INVAL, "state_encode: 空参数");
+    state_put(out, "{");
+    state_put(out, f"\"version\":{st->version}");
+    state_put(out, f",\"updated_ms\":{st->updated_ms}");
+    try enc_auth(st, out);
+    try enc_limits(st, out);
+    try enc_users(st, out);
+    try enc_keys(st, out);
+    try enc_provs(st, out);
+    try enc_models(st, out);
+    try air.util.buf_put(out, "}", 1);
+    return 0;
 }
