@@ -56,11 +56,12 @@ import air.util;
 
 typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
-/* 槽号由 errbase.def 钉在 0x6113 */
+/* 槽号由 errbase.def 钉在 0x6113。成员加 TLSA_ERR_ 前缀：C6 的 enum 成员
+ * 是全局名，import（文本包含）了 air.base 后裸 OK/INVAL 会撞重名。 */
 enum Error {
-    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
-    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
-    EXPIRED = 10, STATE = 11
+    TLSA_ERR_OK = 0, TLSA_ERR_INVAL = 1, TLSA_ERR_NOMEM = 2, TLSA_ERR_NOTFOUND = 3,
+    TLSA_ERR_DENIED = 4, TLSA_ERR_CONFLICT = 5, TLSA_ERR_UNSUP = 6, TLSA_ERR_IO = 7,
+    TLSA_ERR_PARSE = 8, TLSA_ERR_LIMIT = 9, TLSA_ERR_EXPIRED = 10, TLSA_ERR_STATE = 11
 };
 
 /* tlsa_error 的取值（冻结接口：0 无 / 1 IO / 2 协议 / 3 pin / 4 套件）。

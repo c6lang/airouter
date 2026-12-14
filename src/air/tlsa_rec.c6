@@ -39,10 +39,10 @@ import std.encoding.poly1305;
  * 会让 chacha20 的 64 字节向量测试写爆栈，所以 poly1305 必须排在 chacha20 前。 */
 import std.encoding.chacha20;
 
-/* 槽号由 errbase.def 钉在 0x6114 */
+/* 槽号由 errbase.def 钉在 0x6114；成员加 E_ 前缀避开 enum 全局重名。 */
 enum Error {
-    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
-    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9, EXPIRED = 10, STATE = 11
+    E_OK = 0, E_INVAL = 1, E_NOMEM = 2, E_NOTFOUND = 3, E_DENIED = 4, E_CONFLICT = 5,
+    E_UNSUP = 6, E_IO = 7, E_PARSE = 8, E_LIMIT = 9, E_EXPIRED = 10, E_STATE = 11
 };
 
 /* 记录层。TLSA_REC_MAX 是 RFC 8446 §5.2 的记录体上限（2^14 + 256，多的 256
