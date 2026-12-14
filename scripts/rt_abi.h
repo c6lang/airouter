@@ -11,6 +11,22 @@
  */
 int c6_io(int fd, int ev);
 long __c6_co_run(void);
+long __c6_co_wait(void *task);
+void __c6_co_destroy(void *task);
+
+/* v2 任务/协程原语：0.7.x 的 C99 后端把 async 帧展开成对它们的调用，
+ * 模块级 TU 不带入口 TU 的运行时声明，也在这里给全。 */
+void *__c6_co_new2(void *body, long tsize, long fsz, void *env, long run, long val_off);
+void *__c6_co_launch2(void *h);
+long __c6_co_gate2(void *task, long site);
+void __c6_co_suspend(void *task, long kind, long site);
+long __c6_co_restore(void *task);
+long __c6_co_io_wait(void *task, long fd, long ev, long site);
+long __c6_co_rev(void *task);
+long __c6_co_await2(void *child, void *parent);
+void __c6_co_finish(void *task, long kind);
+void *__c6_co_arg2(void *task);
+extern long __c6_co_unwind_flag;
 
 #define C6_CO_EV_READ 1
 #define C6_CO_EV_WRITE 2
