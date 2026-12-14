@@ -32,8 +32,9 @@
  *
  * 边界（明确不做）：不解析 body（只按 Content-Length 跳过）、不做 TLS、
  * 不做分块请求体、不做 HTTP/2、不实现 /healthz、不打印逐请求日志。
- * `--latency-ms` 会 **阻塞** 该 worker 的事件循环（c6 0.6.7 没有异步 sleep
- * 原语），只适合看时序，别和吞吐门禁一起用。
+ * `--latency-ms` 默认仍是阻塞 sleep（每个 worker 串行，模拟延迟主导的上游，
+ * 这是稳的门禁口径）；加 `--latency-async` 改用每连接 timerfd + await 的
+ * 异步延迟做高并发 CPU 压力对照（会暴露 worker 自身的处理能力，不做默认门禁）。
  *
  * 构建：c6c -o build/fake_upstream bench/fake_upstream.c6
  * 运行：./build/fake_upstream --listen 127.0.0.1:8899 --workers 2
@@ -54,6 +55,7 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/timerfd.h>
 #include <arpa/inet.h>
 
 /* c6 的 errno.h 没列 ECONNABORTED（Linux 固定是 103）：accept 撞上它要重试，
@@ -89,6 +91,7 @@ struct FuOpt {
     int workers;
     int reuseport;
     int latency_ms;
+    int latency_async;
     int fail_every;
     int stream;
     int chunks;
@@ -172,7 +175,8 @@ static void fu_usage(void)
            "  --listen 127.0.0.1:PORT  监听地址（默认 127.0.0.1:8899）\n"
            "  --workers N              并行 worker 数（每 worker 一个进程）\n"
            "  --reuseport              SO_REUSEPORT，每 worker 各自 bind\n"
-           "  --latency-ms N           回包前等待 N 毫秒（默认 0；会阻塞 worker）\n"
+           "  --latency-ms N           回包前等待 N 毫秒（默认 0）\n"
+           "  --latency-async          延迟用异步 timerfd（默认阻塞 worker）\n"
            "  --fail-every N           每 N 个请求回 503（默认 0 = 关）\n"
            "  --stream                 用 SSE（chunked）响应\n"
            "  --chunks N               SSE 每响应发 N 个 chunk（默认 4）\n"
@@ -225,6 +229,8 @@ static int fu_parse_args(int argc, char **argv)
             fu_opt.workers = fu_num(argv[++i], 1, FU_MAXWORKER);
         } else if (!strcmp(a, "--latency-ms") && i + 1 < argc) {
             fu_opt.latency_ms = fu_num(argv[++i], 0, 60000);
+        } else if (!strcmp(a, "--latency-async")) {
+            fu_opt.latency_async = 1;
         } else if (!strcmp(a, "--fail-every") && i + 1 < argc) {
             fu_opt.fail_every = fu_num(argv[++i], 0, 1000000);
         } else if (!strcmp(a, "--chunks") && i + 1 < argc) {
@@ -356,6 +362,42 @@ static int fu_listen(const char *host, int port, int reuse)
         }                                                               \
     } while (0)
 
+/* 默认延迟：阻塞 sleep，占住整条 worker。用来模拟「上游慢到成为瓶颈」的
+ * 门禁口径；高并发 CPU 对照加 --latency-async 走下面的 timerfd 分支。 */
+static void fu_wait_ms(int ms)
+{
+    struct timespec ts = { 0, 0 };
+
+    if (ms <= 0) return;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, 0);
+}
+
+/* 异步延迟：独立 timerfd + 直接在当前连接协程里 await c6_io（不再多包一层
+ * async 子任务）。延迟期间只挂起本连接，其他连接照常推进，可模拟真实 RTT。 */
+#define FU_DELAY_AT(ms, out_rc)                                         \
+    do {                                                                \
+        struct itimerspec its_ = { { 0, 0 }, { 0, 0 } };                \
+        unsigned long long ticks_ = 0;                                  \
+        int tfd_ = -1, rev_ = 0;                                        \
+        (out_rc) = 0;                                                   \
+        if ((ms) > 0) {                                                 \
+            tfd_ = (int)__builtin_syscall(283, 1, 0x80800);             \
+            if (tfd_ < 0) { (out_rc) = -1; break; }                     \
+            its_.it_value.tv_sec = (ms) / 1000;                         \
+            its_.it_value.tv_nsec = (long)((ms) % 1000) * 1000000L;     \
+            if (__builtin_syscall(286, tfd_, 0, &its_, 0) != 0) {       \
+                close(tfd_); (out_rc) = -1; break;                      \
+            }                                                           \
+            rev_ = await c6_io(tfd_, C6_CO_EV_READ);                    \
+            if (rev_ > 0)                                               \
+                (void)read(tfd_, &ticks_, sizeof ticks_);               \
+            close(tfd_);                                                \
+            if (rev_ <= 0) (out_rc) = -1;                               \
+        }                                                               \
+    } while (0)
+
 /* 等可读再 read 一次：>0 字节 / 0 = 对端关闭 / -1 = 错（非热路径用） */
 static async int fu_read_some(int fd, char *dst, int cap)
 {
@@ -399,19 +441,6 @@ static async int fu_write_all(int fd, const char *p, int n)
         }
     }
     return 0;
-}
-
-/* 人为延迟。c6 0.6.7 没有异步 sleep 原语，所以这里是 **阻塞** 当前 worker 的
- * 事件循环：只在「看首字节/时序」时用，吞吐门禁必须让它是 0。 */
-static void fu_wait_ms(int ms)
-{
-    struct timespec ts = { 0, 0 };
-
-    if (ms <= 0)
-        return;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    nanosleep(&ts, 0);
 }
 
 /* ---- 请求头扫描（零分配：全是缓冲内的指针扫描） ---- */
@@ -732,9 +761,18 @@ static async int fu_serve_conn(void *arg)
             if (keep <= 0)
                 break;
         }
-        /* 3. 发响应 */
+        /* 3. 发响应：延迟挂起本连接协程，其他连接照常推进 */
         nseg = fu_segs(&rq, seg, seglen);
-        fu_wait_ms(fu_opt.latency_ms);
+        if (fu_opt.latency_ms > 0) {
+            if (fu_opt.latency_async) {
+                int drc = 0;
+                FU_DELAY_AT(fu_opt.latency_ms, drc);
+                if (drc != 0)
+                    keep = 0;
+            } else {
+                fu_wait_ms(fu_opt.latency_ms);
+            }
+        }
         FU_SEND_SEGS(fd, seg, seglen, nseg, keep);
         if (keep <= 0)
             break;

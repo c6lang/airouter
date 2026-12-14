@@ -113,7 +113,6 @@ static int hc_buf_init(Buf *b, int cap)
     int rc = air.util.buf_init(b, cap) catch e { return -1; };
     return rc != 0 ? -1 : 0;
 }
-
 HttpConn *hc_new(int fd, i64 max_body)
 {
     HttpConn *c = (HttpConn *)malloc(sizeof(HttpConn));
@@ -130,7 +129,6 @@ HttpConn *hc_new(int fd, i64 max_body)
     }
     return c;
 }
-
 void hc_destroy(HttpConn *c)
 {
     if (!c) return;
@@ -138,7 +136,6 @@ void hc_destroy(HttpConn *c)
     air.util.buf_free(&c->body);
     free(c);
 }
-
 /* keep-alive 复用：只清解析状态，缓冲留着（涨过不缩）。**不清空 in**：
  * pipelining 时后面的字节已属于下一个请求，只 memmove 掉已消费的前缀。 */
 void hc_reset(HttpConn *c)
@@ -159,13 +156,11 @@ void hc_reset(HttpConn *c)
     if (keep > 0)  /* 下一个请求的首字节早就到了：时间戳从这里算起 */
         c->req.rx_ms = air.base.air_mono_ms();
 }
-
 /* 首字节时间只打一次 */
 static void hc_stamp(HttpConn *c)
 {
     if (c && c->req.rx_ms == 0) c->req.rx_ms = air.base.air_mono_ms();
 }
-
 /* 测试与「字节已在内存里」的场景：直接往 in 里追加，不碰 fd */
 int hc_feed(HttpConn *c, const void *p, int n)
 {
@@ -177,7 +172,6 @@ int hc_feed(HttpConn *c, const void *p, int n)
     hc_stamp(c);
     return 0;
 }
-
 /* 解析失败：记下 HERR_* 原因（调用方按它回状态码），统一返回 -1 */
 static int hc_fail(HttpConn *c, int kind)
 {
@@ -185,7 +179,6 @@ static int hc_fail(HttpConn *c, int kind)
         c->err = kind;
     return -1;
 }
-
 /* 保证 in 至少有 HTTP_READ_MIN 空闲，必要时翻倍。为什么翻倍而不是按需精确算：
  * 头的大小分布集中（几百字节到几 KB），翻倍到 16 KiB 最多 3 次，之后整条连接
  * 不再动堆，热路径零 malloc（AGENTS §0.2.1）。头阶段顶到 HTTP_MAX_HEAD 还装不
@@ -206,7 +199,6 @@ static int hc_in_room(HttpConn *c)
     c->in.cap = want;
     return 0;
 }
-
 int hc_fill(HttpConn *c)
 {
     long n = 0;
@@ -225,7 +217,6 @@ int hc_fill(HttpConn *c)
     hc_stamp(c);
     return (int)n;
 }
-
 /* ---- 解析：起始行 / 头 / body ---- */
 
 /* 头结束位置（"\r\n\r\n" 之后）。0 = 还要读；-1 = 超 16 KiB（431） */
@@ -241,7 +232,6 @@ static int hc_scan_head(HttpConn *c)
     /* 还没见到空行就已经超限：不必再等（否则对端可以一直灌头） */
     return n > HTTP_MAX_HEAD ? hc_fail(c, HERR_HEAD) : 0;
 }
-
 /* target 里 '?' 之后是 query，两者都是 in 上的视图（零拷贝） */
 static void hc_split_target(HttpConn *c)
 {
@@ -257,7 +247,6 @@ static void hc_split_target(HttpConn *c)
     c->req.path = t;
     c->req.query = S("");
 }
-
 /* 逗号分隔的 token 列表里找 tok：大小写不敏感，忽略 SP/HTAB */
 static int hc_token_has(StrS v, StrS tok)
 {
@@ -273,7 +262,6 @@ static int hc_token_has(StrS v, StrS tok)
     }
     return 0;
 }
-
 /* Content-Length：只认纯数字；累加上限 1<<62，避免回绕成负数骗过体限检查 */
 static int hc_cl_value(StrS v, i64 *out)
 {
@@ -291,7 +279,6 @@ static int hc_cl_value(StrS v, i64 *out)
     if (out) *out = acc;
     return 1;
 }
-
 /* 头名/方法名：RFC 7230 的 tchar */
 static int hc_token_ok(StrS s)
 {
@@ -311,7 +298,6 @@ static int hc_token_ok(StrS s)
     }
     return 1;
 }
-
 /* 头值 / target：除 HTAB 外不许有控制字符 */
 static int hc_text_ok(StrS s)
 {
@@ -323,7 +309,6 @@ static int hc_text_ok(StrS s)
     }
     return 1;
 }
-
 /* "HTTP/d.d" 形状；主版本交给调用方判（!= 1 就是 501） */
 static int hc_version_ok(StrS v, int *maj, int *min)
 {
@@ -336,7 +321,6 @@ static int hc_version_ok(StrS v, int *maj, int *min)
     if (min) *min = v.data[7] - '0';
     return 1;
 }
-
 /* 取一行（到 '\n'、去行尾 '\r'），*pos 移到下一行开头；0 = 还没凑齐一行 */
 static int hc_line(StrS hd, int *pos, StrS *line)
 {
@@ -351,7 +335,6 @@ static int hc_line(StrS hd, int *pos, StrS *line)
     *pos = i + (hd.data[i] == '\r' ? 2 : 1);
     return 1;
 }
-
 /* 头名大小写不敏感；重复的头按 HTTP 语义取第一个 */
 StrS hc_header(HttpConn *c, StrS name)
 {
@@ -362,7 +345,6 @@ StrS hc_header(HttpConn *c, StrS name)
     }
     return S("");
 }
-
 /* 逐个头定语义。集中在一处：走私防护要求「CL 与 TE 一起看」，拆开就漏 */
 static int hc_framing(HttpConn *c)
 {
@@ -677,69 +659,88 @@ static int hc_keep(HttpConn *c)
     return c->req.keep_alive ? 1 : 0;
 }
 
-/* 拼状态行 + 头（栈上，零分配）。返回字节数，放不下 -1 */
+/* 手动拼响应头：每响应一次，snprintf（vfmt）在 profile 里占 4~10%；这里只做
+ * 定长拷贝与小整数转十进制。返回字节数，放不下 -1。 */
+static int hc_put_s(char *dst, int cap, int n, StrS s)
+{
+    if (n < 0 || !s.data || s.len < 0 || n + s.len >= cap) return -1;
+    memcpy(dst + n, s.data, (usize)s.len); return n + s.len;
+}
+static int hc_put_i64(char *dst, int cap, int n, i64 v)
+{
+    char tmp[24] = { 0 }; int k = 0;
+    u64 u = v < 0 ? (u64)(-(v + 1)) + 1 : (u64)v;
+    if (n < 0) return -1;
+    if (v < 0) { if (n + 1 >= cap) return -1; dst[n++] = '-'; }
+    do { tmp[k++] = (char)('0' + (int)(u % 10)); u /= 10; } while (u > 0);
+    if (n + k >= cap) return -1;
+    while (k > 0) dst[n++] = tmp[--k];
+    return n;
+}
 static int hc_head(char *dst, int cap, int status, StrS ctype, i64 nbody,
                    int keep, int chunked)
 {
-    StrS t = http_status_text(status);
-    char *ct = (char *)"application/octet-stream";
-    int ctlen = 24, n = 0, m = 0;
+    StrS t = http_status_text(status), ct = S("application/octet-stream");
+    int n = 0;
     if (!dst || cap <= 0) return -1;
-    if (ctype.data && ctype.len > 0) ct = ctype.data, ctlen = ctype.len;
-    n = snprintf(dst, (usize)cap, "HTTP/1.1 %d %.*s\r\nContent-Type: %.*s\r\n",
-                 status, t.len, t.data, ctlen, ct);
-    if (n < 0 || n >= cap) return -1;
+    if (ctype.data && ctype.len > 0) ct = ctype;
+    n = hc_put_s(dst, cap, n, S("HTTP/1.1 "));
+    n = hc_put_i64(dst, cap, n, (i64)status);
+    n = hc_put_s(dst, cap, n, S(" ")); n = hc_put_s(dst, cap, n, t);
+    n = hc_put_s(dst, cap, n, S("\r\nContent-Type: "));
+    n = hc_put_s(dst, cap, n, ct); n = hc_put_s(dst, cap, n, S("\r\n"));
     if (chunked)
-        m = snprintf(dst + n, (usize)(cap - n),
-                     "Transfer-Encoding: chunked\r\nConnection: %s\r\n\r\n",
-                     keep ? "keep-alive" : "close");
-    else
-        m = snprintf(dst + n, (usize)(cap - n), "Content-Length: %lld\r\n"
-                     "Connection: %s\r\n\r\n", (long long)nbody,
-                     keep ? "keep-alive" : "close");
-    if (m < 0 || n + m >= cap) return -1;
-    return n + m;
+        n = hc_put_s(dst, cap, n, S("Transfer-Encoding: chunked\r\n"));
+    else {
+        n = hc_put_s(dst, cap, n, S("Content-Length: "));
+        n = hc_put_i64(dst, cap, n, nbody);
+        n = hc_put_s(dst, cap, n, S("\r\n"));
+    }
+    n = hc_put_s(dst, cap, n, S("Connection: "));
+    n = hc_put_s(dst, cap, n, keep ? S("keep-alive") : S("close"));
+    return hc_put_s(dst, cap, n, S("\r\n\r\n"));
 }
 
 /* 写满 n 字节，只有 EAGAIN 才 await 可写。MSG_NOSIGNAL 必须有：对端已关时
- * 默认的 SIGPIPE 会直接杀进程 */
-static async int hc_write_all(int fd, const char *p, int n)
-{
-    int off = 0;
-    while (off < n) {
-        long w = (long)send(fd, p + off, (usize)(n - off), MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
-            w = 0;
-        }
-        off += (int)w;
-        if (off < n) {
-            int rev = await c6_io(fd, C6_CO_EV_WRITE);
-            if (rev <= 0) return -1;
-        }
-    }
-    return 0;
-}
+ * 默认的 SIGPIPE 会直接杀进程。为什么是宏：`await f()` 每调用一次都建一个
+ * 子任务，稳态却是一次 send 就写完；内联后挂起仍走当前 async 帧里的
+ * `await c6_io`，只有真的部分写才挂起，语义不变。 */
+#define HC_WRITE_ALL(fd, p, n) do { \
+    int off_ = 0, n_ = (n); const char *p_ = (p); \
+    while (off_ < n_) { \
+        long w_ = (long)send((fd), p_ + off_, (usize)(n_ - off_), MSG_NOSIGNAL); \
+        if (w_ < 0) { \
+            if (errno == EINTR) continue; \
+            if (errno != EAGAIN && errno != EWOULDBLOCK) return -1; \
+            w_ = 0; \
+        } \
+        off_ += (int)w_; \
+        if (off_ < n_ && await c6_io((fd), C6_CO_EV_WRITE) <= 0) return -1; \
+    } \
+} while (0)
+
+/* 写整个响应（头 + 体）在当前 async 帧里；http_reply 与 http_reply_json 共用，
+ * 不再为两者之间多建一层子任务。 */
+#define HTTP_REPLY_AT(p, status, ctype, body) do { \
+    HttpConn *c_ = (HttpConn *)(p); StrS b_ = (body); \
+    char head_[HTTP_HEAD_BUF] = { 0 }; int hn_ = 0; \
+    if (!c_ || (status) <= 0 || b_.len < 0) return -1; \
+    if (b_.len > 0 && !b_.data) return -1; \
+    hn_ = hc_head(head_, (int)sizeof head_, (status), (ctype), \
+                  (i64)b_.len, hc_keep(c_), 0); \
+    if (hn_ < 0) return -1; \
+    HC_WRITE_ALL(c_->fd, head_, hn_); \
+    HC_WRITE_ALL(c_->fd, b_.data, b_.len); \
+} while (0)
 
 async int http_reply(void *p, int status, StrS ctype, StrS body)
 {
-    HttpConn *c = (HttpConn *)p;
-    char head[HTTP_HEAD_BUF] = { 0 };
-    int hn = 0, rc = 0;
-    if (!c || status <= 0 || body.len < 0) return -1;
-    if (body.len > 0 && !body.data) return -1;
-    hn = hc_head(head, (int)sizeof head, status, ctype, (i64)body.len,
-                 hc_keep(c), 0);
-    if (hn < 0) return -1;
-    rc = await hc_write_all(c->fd, head, hn);
-    if (rc < 0 || body.len == 0) return rc;
-    return await hc_write_all(c->fd, body.data, body.len);
+    HTTP_REPLY_AT(p, status, ctype, body); return 0;
 }
 
 async int http_reply_json(void *c, int status, StrS json)
 {
-    return await http_reply(c, status, S("application/json"), json);
+    HTTP_REPLY_AT(c, status, S("application/json"), json); return 0;
 }
 
 /* 状态码 → OpenAI 错误类型（docs/API.md §1 的表） */
@@ -773,7 +774,9 @@ async int http_reply_error(void *c, int status, StrS code, StrS msg)
                     "\"code\":\"%.*s\"}}",
                     mn, emsg, type.len, type.data, cn, ecode);
     if (blen < 0 || blen >= (int)sizeof body) return -1;
-    return await http_reply_json(c, status, (StrS){ body, blen });
+    { StrS jb = { body, blen };
+      HTTP_REPLY_AT(c, status, S("application/json"), jb); }
+    return 0;
 }
 
 /* 流式响应头：chunked framing。写完这块之后调用方只管逐块 write/end */
@@ -786,7 +789,8 @@ async int http_stream_begin(void *p, int status, StrS ctype)
     hn = hc_head(head, (int)sizeof head, status, ctype, 0, hc_keep(c), 1);
     if (hn < 0) return -1;
     c->streaming = 1;
-    return await hc_write_all(c->fd, head, hn);
+    HC_WRITE_ALL(c->fd, head, hn);
+    return 0;
 }
 
 /* 每块一次 framing，不攒：SSE 要的是首字节尽快到客户端 */
@@ -795,26 +799,22 @@ async int http_stream_write(void *p, const void *q, int n)
     HttpConn *c = (HttpConn *)p;
     char pre[24] = { 0 };
     int pn = 0;
-    int rc = 0;
     if (!c || n < 0 || (!q && n > 0)) return -1;
     if (!c->streaming) return -1;           /* 必须先 begin，否则没有 framing */
     if (n == 0) return 0;
     pn = snprintf(pre, sizeof pre, "%x\r\n", n);
     if (pn <= 0 || pn >= (int)sizeof pre) return -1;
-    rc = await hc_write_all(c->fd, pre, pn);
-    if (rc < 0) return rc;
-    rc = await hc_write_all(c->fd, (const char *)q, n);
-    if (rc < 0) return rc;
-    return await hc_write_all(c->fd, "\r\n", 2);
+    HC_WRITE_ALL(c->fd, pre, pn);
+    HC_WRITE_ALL(c->fd, (const char *)q, n);
+    HC_WRITE_ALL(c->fd, "\r\n", 2);
+    return 0;
 }
 
 async int http_stream_end(void *p)
 {
     HttpConn *c = (HttpConn *)p;
-    int rc = 0;
     if (!c || !c->streaming) return -1;
-    rc = await hc_write_all(c->fd, "0\r\n\r\n", 5);
-    if (rc < 0) return rc;
+    HC_WRITE_ALL(c->fd, "0\r\n\r\n", 5);
     c->streaming = 0;
     return 0;
 }

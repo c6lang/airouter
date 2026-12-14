@@ -446,53 +446,49 @@ static int!error up_out_reserve(UpConn *c, int need)
 }
 
 /* 等一个事件：1 就绪 / -1 出错或超时。c6_io 没有超时参数，超时只能靠
- * 「醒来看表已过 deadline」判定（到点由 air.timer 去 shutdown(fd) 是别人的事）。 */
-static async int up_wait(void *u, int ev)
-{
-    UpConn *c = (UpConn *)u;
-    i64 now = air.base.air_mono_ms();
+ * 「醒来看表已过 deadline」判定（到点由 air.timer 去 shutdown(fd) 是别人的事）。
+ * 为什么是宏：稳态一次 send/read 就够，不该为「等」再建一个子任务；
+ * 内联后挂起仍在当前 async 帧里（`await c6_io`），超时/conn_err 语义不变。 */
+#define UP_WAIT_AT(c, ev, rc) do { \
+    i64 now_ = air.base.air_mono_ms(); \
+    (rc) = 1; \
+    if (((c)->first_deadline > 0 && now_ > (c)->first_deadline) \
+        || ((c)->deadline > 0 && now_ > (c)->deadline)) { \
+        (c)->first_deadline = 0; (c)->deadline = 0; \
+        (c)->timeout = 1; (rc) = -1; \
+    } else if (await c6_io((c)->fd, (ev)) <= 0) { \
+        (c)->conn_err = 1; \
+        now_ = air.base.air_mono_ms(); \
+        if (((c)->first_deadline > 0 && now_ > (c)->first_deadline) \
+            || ((c)->deadline > 0 && now_ > (c)->deadline)) { \
+            (c)->timeout = 1; (c)->conn_err = 0; \
+        } \
+        (rc) = -1; \
+    } \
+} while (0)
 
-    if ((c->first_deadline > 0 && now > c->first_deadline)
-        || (c->deadline > 0 && now > c->deadline)) {
-        c->first_deadline = 0;
-        c->deadline = 0;
-        c->timeout = 1;
-        return -1;
-    }
-    if (await c6_io(c->fd, ev) > 0) return 1;
-    c->conn_err = 1;
-    now = air.base.air_mono_ms();
-    if ((c->first_deadline > 0 && now > c->first_deadline)
-        || (c->deadline > 0 && now > c->deadline)) {
-        c->timeout = 1;
-        c->conn_err = 0;
-    }
-    return -1;
-}
-
-static async int up_write_all(void *u)
-{
-    UpConn *c = (UpConn *)u;
-    int off = 0;
-
-    while (off < c->out.len) {
-        long w = (long)send(c->fd, c->out.p + off,
-                            (usize)(c->out.len - off), MSG_NOSIGNAL);
-
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                c->conn_err = 1;
-                return -1;
-            }
-            w = 0;
-        }
-        off += (int)w;
-        if (off < c->out.len && await up_wait(c, C6_CO_EV_WRITE) < 0)
-            return -1;
-    }
-    return 0;
-}
+/* 把 out 缓冲整个发出去；只有部分写才在当前 async 帧里等可写（同 UP_WAIT_AT）。
+ * 宏参数 rc 出结果：0 成功 / -1 失败（conn_err 已置）。 */
+#define UP_WRITE_OUT(c, rc) do { \
+    int off_ = 0; (rc) = 0; \
+    while (off_ < (c)->out.len) { \
+        long w_ = (long)send((c)->fd, (c)->out.p + off_, \
+                             (usize)((c)->out.len - off_), MSG_NOSIGNAL); \
+        if (w_ < 0) { \
+            if (errno == EINTR) continue; \
+            if (errno != EAGAIN && errno != EWOULDBLOCK) { \
+                (c)->conn_err = 1; (rc) = -1; break; \
+            } \
+            w_ = 0; \
+        } \
+        off_ += (int)w_; \
+        if (off_ < (c)->out.len) { \
+            int wrc_ = 0; \
+            UP_WAIT_AT((c), C6_CO_EV_WRITE, wrc_); \
+            if (wrc_ < 0) { (rc) = -1; break; } \
+        } \
+    } \
+} while (0)
 
 async int up_send(void *u, StrS method, StrS path, StrS headers, StrS body)
 {
@@ -509,10 +505,11 @@ async int up_send(void *u, StrS method, StrS path, StrS headers, StrS body)
     c->deadline = c->timeout_ms > 0 ? now + c->timeout_ms : 0;
     c->first_deadline = c->first_byte_ms > 0 ? now + c->first_byte_ms : 0;
     if (c->state == UP_CONNECT) {
-        int soerr = 0;
+        int soerr = 0, wrc = 0;
         socklen_t el = (socklen_t)sizeof soerr;
 
-        if (await up_wait(c, C6_CO_EV_WRITE) < 0) return -1;
+        UP_WAIT_AT(c, C6_CO_EV_WRITE, wrc);
+        if (wrc < 0) return -1;
         if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &soerr, &el) != 0
             || soerr != 0) { c->conn_err = 1; return -1; }
         c->state = UP_READY;
@@ -530,7 +527,8 @@ async int up_send(void *u, StrS method, StrS path, StrS headers, StrS body)
                       c->host, c->port);
     if (rc <= 0) { c->conn_err = 1; return -1; }
     c->out.len = rc;
-    if (await up_write_all(c) < 0) return -1;
+    UP_WRITE_OUT(c, rc);
+    if (rc < 0) return -1;
     /* 上一轮状态清零；out 里的头文本到这里才失效（视图活到下一次 send） */
     c->status = c->mode = c->chunk_state = 0;
     c->body_left = 0;
@@ -571,28 +569,33 @@ static int up_in_grow(UpConn *c)
     return 0;
 }
 
-/* 追加读进 in：>0 新字节 / 0 EOF / -1 错。只用于头与 chunk 行。 */
-static async int up_fill_in(void *u)
-{
-    UpConn *c = (UpConn *)u;
-
-    for (;;) {
-        int room = 0;
-
-        up_in_compact(c);
-        if (c->in.cap <= c->in.len && up_in_grow(c) != 0) return -1;
-        room = c->in.cap - c->in.len;
-        if (await up_wait(c, C6_CO_EV_READ) < 0) return -1;
-        long n = (long)read(c->fd, c->in.p + c->in.len, (usize)room);
-
-        if (n > 0) { c->in.len += (int)n; return (int)n; }
-        if (n == 0) { c->keep_alive = 0; return 0; }
-        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-            c->conn_err = 1;
-            return -1;
-        }
-    }
-}
+/* 追加读进 in：>0 新字节 / 0 EOF / -1 错。只用于头与 chunk 行。
+ * 同样内联在调用方的 async 帧里（结果放 out_n），避免每个头部/分块行
+ * 都多建一层子任务。 */
+#define UP_FILL_IN(c, out_n) do { \
+    int got_ = -1; \
+    for (;;) { \
+        int room_ = 0, wrc_ = 0; \
+        up_in_compact((c)); \
+        if ((c)->in.cap <= (c)->in.len && up_in_grow((c)) != 0) { \
+            got_ = -1; break; \
+        } \
+        room_ = (c)->in.cap - (c)->in.len; \
+        UP_WAIT_AT((c), C6_CO_EV_READ, wrc_); \
+        if (wrc_ < 0) { got_ = -1; break; } \
+        { \
+            long n_ = (long)read((c)->fd, (c)->in.p + (c)->in.len, \
+                                 (usize)room_); \
+            if (n_ > 0) { (c)->in.len += (int)n_; got_ = (int)n_; break; } \
+            if (n_ == 0) { (c)->keep_alive = 0; got_ = 0; break; } \
+            if (errno != EINTR && errno != EAGAIN \
+                && errno != EWOULDBLOCK) { \
+                (c)->conn_err = 1; got_ = -1; break; \
+            } \
+        } \
+    } \
+    (out_n) = got_; \
+} while (0)
 
 /* 1xx 是中间响应（100 Continue 没有 body）：跳过继续等最终响应，不是错误。
  * 调用方发了 Expect: 100-continue 时上游必然先回 1xx。 */
@@ -608,9 +611,11 @@ async int up_read_head(void *u, UpHead *h)
         int idx = up_find_head(c->in.p + c->in_off, avail);
 
         if (idx < 0) {
+            int fn = 0;
             /* 顶到 16 KiB 还没见到空行：上游头超限，这条连接不能再用 */
             if (avail >= UP_HEAD_MAX) { c->keep_alive = 0; return 0; }
-            if (await up_fill_in(c) <= 0) return 0;
+            UP_FILL_IN(c, fn);
+            if (fn <= 0) return 0;
             continue;
         }
         /* 头文本拷进 out：之后 in 会被压实/复用，视图必须落在稳定内存里 */
@@ -643,23 +648,25 @@ async int up_read_head(void *u, UpHead *h)
 
 /* ---- 读响应 body ---- */
 
-/* 从 fd 直读进 dst（CL / 读到 EOF 模式，body 不占连接缓冲） */
-static async int up_read_fd(void *u, char *dst, int cap)
-{
-    UpConn *c = (UpConn *)u;
-
-    for (;;) {
-        if (await up_wait(c, C6_CO_EV_READ) < 0) return -1;
-        long n = (long)read(c->fd, dst, (usize)cap);
-
-        if (n > 0) return (int)n;
-        if (n == 0) { c->keep_alive = 0; return 0; }
-        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-            c->conn_err = 1;
-            return -1;
-        }
-    }
-}
+/* 从 fd 直读进 dst（CL / 读到 EOF 模式，body 不占连接缓冲）；宏化同 UP_FILL_IN。 */
+#define UP_READ_FD(c, dst, cap, out_n) do { \
+    int got_ = -1; \
+    for (;;) { \
+        int wrc_ = 0; \
+        UP_WAIT_AT((c), C6_CO_EV_READ, wrc_); \
+        if (wrc_ < 0) { got_ = -1; break; } \
+        { \
+            long r_ = (long)read((c)->fd, (dst), (usize)(cap)); \
+            if (r_ > 0) { got_ = (int)r_; break; } \
+            if (r_ == 0) { (c)->keep_alive = 0; got_ = 0; break; } \
+            if (errno != EINTR && errno != EAGAIN \
+                && errno != EWOULDBLOCK) { \
+                (c)->conn_err = 1; got_ = -1; break; \
+            } \
+        } \
+    } \
+    (out_n) = got_; \
+} while (0)
 
 static void up_body_end(UpConn *c)
 {
@@ -670,32 +677,36 @@ static void up_body_end(UpConn *c)
     if (c->in.len - c->in_off > 0) c->keep_alive = 0;
 }
 
-static async int up_read_cl(void *u, char *dst, int cap)
-{
-    UpConn *c = (UpConn *)u;
-    int avail = c->in.len - c->in_off;
-    int n = 0, want = cap;
-
-    if (c->body_left < 0) {
-        n = await up_read_fd(c, dst, cap);
-        if (n <= 0) c->body_done = 1;
-        return n;
-    }
-    if (c->body_left <= 0) { up_body_end(c); return 0; }
-    if (avail > 0) {
-        n = avail < cap ? avail : cap;
-        if ((i64)n > c->body_left) n = (int)c->body_left;
-        memcpy(dst, c->in.p + c->in_off, (usize)n);
-        c->in_off += n;
-    } else {
-        if ((i64)want > c->body_left) want = (int)c->body_left;
-        n = await up_read_fd(c, dst, want);
-        if (n <= 0) { c->conn_err = 1; c->keep_alive = 0; return -1; }
-    }
-    c->body_left -= n;
-    if (c->body_left <= 0) up_body_end(c);
-    return n;
-}
+#define UP_READ_CL(c, dst, cap, out_n) do { \
+    int avail_ = (c)->in.len - (c)->in_off; \
+    int n_ = 0, want_ = (cap); \
+    if ((c)->body_left < 0) { \
+        UP_READ_FD((c), (dst), (cap), n_); \
+        if (n_ <= 0) (c)->body_done = 1; \
+        (out_n) = n_; \
+    } else if ((c)->body_left <= 0) { \
+        up_body_end((c)); \
+        (out_n) = 0; \
+    } else { \
+        if (avail_ > 0) { \
+            n_ = avail_ < (cap) ? avail_ : (cap); \
+            if ((i64)n_ > (c)->body_left) n_ = (int)(c)->body_left; \
+            memcpy((dst), (c)->in.p + (c)->in_off, (usize)n_); \
+            (c)->in_off += n_; \
+        } else { \
+            if ((i64)want_ > (c)->body_left) want_ = (int)(c)->body_left; \
+            UP_READ_FD((c), (dst), want_, n_); \
+            if (n_ <= 0) { \
+                (c)->conn_err = 1; (c)->keep_alive = 0; n_ = -1; \
+            } \
+        } \
+        if (n_ > 0) { \
+            (c)->body_left -= n_; \
+            if ((c)->body_left <= 0) up_body_end((c)); \
+        } \
+        (out_n) = n_; \
+    } \
+} while (0)
 
 /* 吃一个分块框架行（SIZE / 数据后的 CRLF / trailer）：1 = 前进了一步。 */
 static async int up_chunk_frame(void *u)
@@ -707,8 +718,10 @@ static async int up_chunk_frame(void *u)
         int eol = up_find_crlf(c->in.p + c->in_off, avail);
 
         if (eol < 0) {
+            int fn = 0;
             if (avail > UP_LINE_MAX) return -1;
-            if (await up_fill_in(c) <= 0) return -1;
+            UP_FILL_IN(c, fn);
+            if (fn <= 0) return -1;
             continue;
         }
         if (c->chunk_state == UP_CH_CRLF) {
@@ -742,7 +755,9 @@ static async int up_read_chunk(void *u, char *dst, int cap)
         int avail = c->in.len - c->in_off;
 
         if (avail <= 0) {
-            if (await up_fill_in(c) > 0) continue;
+            int fn = 0;
+            UP_FILL_IN(c, fn);
+            if (fn > 0) continue;
             break;      /* chunked 中途 EOF = 截断 */
         }
         int n = avail < cap ? avail : cap;
@@ -762,11 +777,12 @@ static async int up_read_chunk(void *u, char *dst, int cap)
 async int up_read_some(void *u, char *dst, int cap)
 {
     UpConn *c = (UpConn *)u;
+    int n = 0;
 
     if (!c || !dst || cap <= 0 || c->fd < 0 || c->state == UP_FREE) return -1;
     if (c->body_done) return 0;
     if (c->mode == UP_CHUNK) return await up_read_chunk(c, dst, cap);
-    if (c->mode == UP_CL) return await up_read_cl(c, dst, cap);
+    if (c->mode == UP_CL) { UP_READ_CL(c, dst, cap, n); return n; }
     up_body_end(c);
     return 0;
 }

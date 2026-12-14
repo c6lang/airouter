@@ -2,6 +2,9 @@
 # 网关基准（M10）：同一份负载分别打到「直连靶子」和「过网关」，比 rps。
 #
 #   门禁：ratio = proxy / direct，< 0.95 → GATE FAIL（exit 2），否则 GATE PASS。
+#   真实 RTT 口径：用 --spawn-fake --spawn-latency-ms N --spawn-workers W 起
+#   带有固定等待的假上游（默认阻塞延迟，延迟主导），直连与过网关打同一个靶子、
+#   同并发同 worker 数。
 #   靶子没起（gateway /healthz 不通）→ SKIP（exit 0）；没装 hey → SKIP（exit 0）。
 #
 # 用法：
@@ -9,6 +12,8 @@
 #                      --target http://127.0.0.1:8080/v1/chat/completions \
 #                      [--key sk-xxx] [--c 64] [--duration 10s] [--rounds 3]
 #   bench/run_bench.sh --spawn-fake --direct-only        # 只量靶子自身
+#   bench/run_bench.sh --spawn-fake --spawn-latency-ms 5 --spawn-workers 4 \
+#       --spawn-port 8899 --direct-only                  # 真实 RTT 靶子自测
 #
 # 退出码：0 = PASS / SKIP，2 = FAIL（只有真的测出低于门禁才算失败）。
 set -eu
@@ -28,6 +33,7 @@ NO_HEALTHZ=0
 SPAWN=""
 SPAWN_PORT=8899
 SPAWN_WORKERS=1
+SPAWN_LATENCY_MS=0
 PID_DIRECT=""
 PID_TARGET=""
 
@@ -43,7 +49,8 @@ usage() {
   --rounds N         轮数，取中位数（默认 3）
   --spawn-fake[=BIN] 顺手把 bench 靶子拉起来（默认 build/fake_upstream）
   --spawn-port PORT  靶子端口（默认 8899）
-  --spawn-workers N  靶子 worker 数（默认 1）
+  --spawn-workers N  靶子 worker 数（默认 1；>1 时自动加 --reuseport）
+  --spawn-latency-ms N  靶子回包延迟（毫秒，默认 0；默认阻塞，门禁用 5/10）
   --pid-direct PID   直连靶子的 pid（打印 CPU/RSS 用，可省）
   --pid-target PID   网关的 pid（同上）
   --direct-only      只量直连一侧（自测靶子用，不做门禁）
@@ -84,7 +91,9 @@ median() {
     sort -n | awk '{ a[NR] = $1 } END { if (NR) print a[int((NR + 1) / 2)] }'
 }
 
-# 跑一轮 hey，只回 rps；跑挂/没数字就回空
+# 跑一轮 hey，回 "rps 200数 非200数"；跑挂/没数字就回空。
+# 为什么统计状态码：网关默认 per_user_rps=20，未调高时 429 回得比真实转发还快，
+# 只看 rps 会把限流误判成 PASS；门禁必须要求全是 200。
 run_hey() {
     local url=$1
     local auth=()
@@ -95,7 +104,15 @@ run_hey() {
     fi
     out=$(hey -m POST -D "$BODY" -T application/json -c "$CONC" -z "$DUR" \
               "${auth[@]}" "$url" 2>/dev/null \
-          | awk '/Requests\/sec:/ { print $2 }') || true
+          | awk '
+              /Requests\/sec:/ { rps = $2 }
+              /^  \[[0-9][0-9][0-9]\]/ {
+                  gsub(/[\[\]]/, "", $1)
+                  if ($1 == "200") ok += $2; else bad += $2
+              }
+              END {
+                  if (rps != "") printf "%s %d %d", rps, ok, bad
+              }') || true
     printf '%s' "$out"
 }
 
@@ -111,6 +128,7 @@ while [ "$#" -gt 0 ]; do
     --spawn-fake) SPAWN="$ROOT/build/fake_upstream"; shift ;;
     --spawn-port) need "$@"; SPAWN_PORT=$2; shift 2 ;;
     --spawn-workers) need "$@"; SPAWN_WORKERS=$2; shift 2 ;;
+    --spawn-latency-ms) need "$@"; SPAWN_LATENCY_MS=$2; shift 2 ;;
     --pid-direct) need "$@"; PID_DIRECT=$2; shift 2 ;;
     --pid-target) need "$@"; PID_TARGET=$2; shift 2 ;;
     --direct-only) DIRECT_ONLY=1; shift ;;
@@ -145,8 +163,15 @@ if [ -n "$SPAWN" ]; then
         say "      先构建：c6c -o build/fake_upstream bench/fake_upstream.c6"
         exit 0
     fi
-    "$SPAWN" --listen "127.0.0.1:$SPAWN_PORT" --workers "$SPAWN_WORKERS" \
-        >"$tmp/fake.log" 2>&1 &
+    spawn_args=(--listen "127.0.0.1:$SPAWN_PORT"
+        --workers "$SPAWN_WORKERS")
+    if [ "$SPAWN_LATENCY_MS" -gt 0 ]; then
+        spawn_args+=(--latency-ms "$SPAWN_LATENCY_MS")
+    fi
+    if [ "$SPAWN_WORKERS" -gt 1 ]; then
+        spawn_args+=(--reuseport)
+    fi
+    "$SPAWN" "${spawn_args[@]}" >"$tmp/fake.log" 2>&1 &
     FAKE_PID=$!
     sleep 0.5
     if ! kill -0 "$FAKE_PID" 2>/dev/null; then
@@ -188,14 +213,14 @@ fi
 
 say "== bench（M10：网关开销）=="
 say "host   : $(uname -sr)  nproc=$(nproc)"
-say "git    : $(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+say "rev    : ${BENCH_REV:-worktree}"
 say "hey    : $(command -v hey)"
 say "direct : $DIRECT"
 if [ "$DIRECT_ONLY" -eq 0 ]; then
     say "target : $TARGET"
 fi
 say "load   : $(cat "$BODY")"
-say "params : c=$CONC duration=$DUR rounds=$ROUNDS gate=ratio>=$GATE"
+say "params : c=$CONC duration=$DUR rounds=$ROUNDS gate=ratio>=$GATE spawn_workers=$SPAWN_WORKERS spawn_latency_ms=$SPAWN_LATENCY_MS"
 say "进程（跑之前，%cpu 是均值、rss 是 KB）"
 proc_stat direct "$PID_DIRECT"
 if [ "$DIRECT_ONLY" -eq 0 ]; then
@@ -209,21 +234,30 @@ prs=""
 i=1
 while [ "$i" -le "$ROUNDS" ]; do
     if [ $((i % 2)) -eq 1 ]; then
-        d=$(run_hey "$DIRECT")
-        p=""
-        [ "$DIRECT_ONLY" -eq 1 ] || p=$(run_hey "$TARGET")
+        d_out=$(run_hey "$DIRECT")
+        p_out=""
+        [ "$DIRECT_ONLY" -eq 1 ] || p_out=$(run_hey "$TARGET")
     else
-        p=""
-        [ "$DIRECT_ONLY" -eq 1 ] || p=$(run_hey "$TARGET")
-        d=$(run_hey "$DIRECT")
+        p_out=""
+        [ "$DIRECT_ONLY" -eq 1 ] || p_out=$(run_hey "$TARGET")
+        d_out=$(run_hey "$DIRECT")
     fi
-    if [ -z "$d" ]; then
+    if [ -z "$d_out" ]; then
         say "$i 轮直连没测出 rps（$DIRECT 不通？）"
         exit 0
     fi
-    if [ "$DIRECT_ONLY" -eq 0 ] && [ -z "$p" ]; then
+    if [ "$DIRECT_ONLY" -eq 0 ] && [ -z "$p_out" ]; then
         say "$i 轮网关没测出 rps（$TARGET 不通？）"
         exit 0
+    fi
+    d=$(printf '%s' "$d_out" | awk '{ print $1 }')
+    d_bad=$(printf '%s' "$d_out" | awk '{ print $3 }')
+    p=$(printf '%s' "$p_out" | awk '{ print $1 }')
+    p_bad=$(printf '%s' "$p_out" | awk '{ print $3 }')
+    if [ "${d_bad:-0}" -gt 0 ] || [ "${p_bad:-0}" -gt 0 ]; then
+        say "$i 轮出现非 200 响应（direct bad=${d_bad:-0}, target bad=${p_bad:-0}）"
+        say "  直连应为假上游 200；网关请先调高限流（admin.limits.set）并确认 key/provider 可用"
+        exit 2
     fi
     r=""
     if [ "$DIRECT_ONLY" -eq 0 ]; then
