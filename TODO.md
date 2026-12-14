@@ -285,17 +285,19 @@ monitor 验收后才合并（worker 从不跑 git）。
 | `[sub-039]` | M8b MCP HTTP 接线（h_mcp / h_admin_mcp、401/-32001、403/-32003） | src/air/mcp.c6 | ✅ 已合并（17 块 / 248 test；`Mcp-Session-Id` 回显与 429 仍缺） |
 | `[sub-040]` | air.tlsa/tlsa_rec `enum Error` 成员加前缀（消除文本内联重名） | src/air/tlsa.c6、tlsa_rec.c6 | ✅ 已合并（86/44 test；`make check` 仍红=编译器合并 TU 问题，见 sub-042） |
 | `[sub-041]` | 修 auth JWT 篡改测试的 base64url 尾位 flake | src/air/auth.c6 | ✅ 已合并（改签名段中间字符 d2+4；3/3 干净；auth 仍 1199 行） |
-| `[sub-038]` | rt.c6 调度器 `__thread` 化 + app 多 worker（SO_REUSEPORT） | c6c/lib/rt.c6、src/air/app.c6、cluster.c6 | 🚧 在飞（worktree 内 `rt_local.c6` 验证，完成后由 monitor 装回 c6 仓） |
+| `[sub-038]` | 多 worker：rt.c6 每线程调度器 + app SO_REUSEPORT | rt_local.c6、src/air/app.c6、cluster.c6 | 🚧 验证中（native 全绿：`--workers 4` 6 线程/4 个 LISTEN/healthz 200/hey c=100 0 错；C99 release 启动 SIGSEGV → sub-048） |
 | `[sub-042]` | c6c `check` 多源合并 TU 的 `enum Error` 误报 | /home/winger/c6/c6c/src/{src,mod,parse_data}.c6 | ✅ 已修并提交 c6 仓 `d20c026`（根因：`.c6` 每展开一次就新建 SrcFile，多 TU 进程文件 id 冲过 8192 → `mod_of_file` 返回 0 → 错误码枚举号段算成 0 → 假重定义；改为所有模式按路径缓存文件身份 + `module` 声明按（名,偏移）容忍重复展开。`make check` rc=0；c6 套件 run-tests 139/0+78/2/0、diag 327/0、std 397/0、pm 88/0、lint 通过） |
-| `[sub-043]` | M7 openai：chat/responses 转发泵 + `/v1/models` + 计量 | src/air/openai.c6 | 🚧 在飞（e2e `chat-nonstream` 等它） |
+| `[sub-043]` | M7 openai：chat/responses 转发泵 + `/v1/models` + 限流/用量 | src/air/openai.c6 | ✅ 已合并（1200 行、11 测试块、openai 307 test 0 failure；e2e 仍 10/1/8 因 admin 未合；真进程冒烟（临时去掉 up_http static）非流式/流式 SSE+[DONE]/failover/401/404/413/responses 均通过） |
 | `[sub-044]` | 修 `opreg.jsk_find`：逗号后空白导致后续顶层 key 全丢（`login-ok` -32600） | src/air/opreg.c6 | ✅ 已合并（逗号后 `jsk_ws`；回归 10 行；opreg 1200 行顶格；opreg 239 test 0 failure） |
 | `[sub-045]` | M8a admin：State 唯一写路径（用户/key/供应商/模型/绑定/限额）+ 审计 + 读侧 ops | src/air/admin.c6、opreg.c6 | 🚧 在飞（e2e `admin-create-user` / `admin-create-key` 等它） |
 | `[sub-046]` | 修 `mcp_emit_content` 信封缺根 `}`（所有 `tools/call` 响应非法 JSON） | src/air/mcp.c6 | ✅ 已合并（补根 `}` + 回归 1 块；mcp 257 test 0 failure；e2e `login-ok`/`mcp-tools-list`/`mcp-call-list`/`mcp-unknown-op` 转 PASS → PASS 10 / FAIL 1 / SKIP 8） |
+| `[sub-047]` | 修 `air.up_http` 三个 static 助手被 `air.up` 跨模块调用（CTU 下链接到 0 → chat SIGSEGV） | up_http.c6、up.c6（+全仓同类扫描） | 🚧 在飞（sub-043 冒烟发现；临时去掉 static 后转发 200） |
+| `[sub-048]` | 修 `rt_local.c6` 下 C99 release 启动崩溃 + `store.c6:561` `e.msg`（`const char*`）误传 `StrS` | rt_local.c6、src/air/store.c6 | 🚧 在飞（gdb：`s_util_log_add` 读 `s.data="store: e"`；疑点：C99 下 `file_store_init` 失败 + `%fs`/errno 与 glibc 冲突） |
 
 依赖链：**已通** base/cfg/util → store/state → http → auth → reg → up → app →
-cluster → mcp/opreg（e2e 除 admin/chat 链外全 PASS）；**在飞** openai(M7) /
-admin(M8a) / 多 worker(sub-038)；**待派** M9b-3（usage flusher / 信号排空 /
-心跳）→ M10c（性能门禁 ≥95% + 并发曲线 + README）。
+cluster → mcp/opreg → openai(M7)（e2e 除 admin/chat 链外全 PASS，chat 等
+sub-047+sub-045）；**在飞** admin(M8a) / 多 worker(sub-038+048) / up_http(sub-047)；
+**待派** M9b-3（usage flusher / 信号排空 / 心跳）→ M10c（性能门禁 ≥95% + 并发曲线 + README）。
 
 本轮已知阻塞：
 
@@ -375,3 +377,31 @@ admin(M8a) / 多 worker(sub-038)；**待派** M9b-3（usage flusher / 信号排�
    解码后签名字节不变；改成改签名段中间字符 `d2+4`。
 5. **tlsa/tlsa_rec enum 成员加前缀**（sub-040）虽不再必要（check 根因在 c6c），但
    消除了文本内联时 `enum Error` 成员撞名的隐患，保留。
+
+## 16. 2026-12-15 第二轮
+
+1. **M7 openai 已合并**（sub-043）：`src/air/openai.c6` 1200 行、11 个测试块（307 test）。
+   `h_models`（enabled+有健康绑定、按名升序）、`openai_proxy` 转发泵（鉴权 → model 解析/重写 →
+   hop-by-hop 过滤 + 上游 Bearer/自定义头 → `reg_pick` 重试（连接失败/超时/429/5xx 换家，
+   4xx 透传）→ 非流式缓冲 / 流式 SSE chunked 边读边写）、每用户/全局 RPS 与 inflight 限流、
+   用量记账；`openai_flush_usage` 空 Store 返回 -1（待 M9b-3）。
+   冒烟（临时去掉 up_http static）：非流式 200、流式 `text/event-stream` + 3 chunk + `[DONE]`、
+   `/v1/models` 200、failover 503→429→good 200、401/404/413、`/v1/responses` 200。
+2. **`air.up_http` 三个 static 助手被 `air.up` 跨模块调用**（sub-043 冒烟发现，sub-047 修）：
+   `up_find_crlf`/`up_find_head`/`up_parse_hex` 在 up_http.c6 是 `static`，单 TU 测试（文本包含）
+   能看见，但 `c6c build` CTU 按 TU 编时 static 不外链，up.c6 的调用被链到地址 0 →
+   真实二进制一读到上游响应头就 SIGSEGV。教训：**跨模块被调用的函数绝不能 static**，
+   单文件 `-test` 过不等于 CTU 构建过（需 `nm`/真进程冒烟兜底）。
+3. **多 worker（sub-038）native 已通、C99 回归**：
+   - `rt_local.c6` 把 v2 调度器状态/errno/错误槽/临时缓冲改成每线程一份（自建 mmap 块 +
+     `arch_prctl(ARCH_SET_FS)` 换 `%fs`，子线程入口 `__c6_th_entry` 里 `c6c_tls_setup`；
+     不用 `__thread` 因 c6c 0.7 的 PA_TLS 是文件级粘性状态）；
+   - `app.c6`：主线程 worker 0，其余 `spawn app_worker`，每 worker `setsockopt(SO_REUSEPORT)`
+     后 bind/listen 各自 `__c6_co_run()`；`--workers 4` 实测 6 线程 + 4 个 LISTEN socket，
+     `/healthz` 200，hey c=100 0 错；native `test_parallel` 21/21、e2e 10/1/8 不回退；
+   - **C99 release 启动 SIGSEGV**（sub-048 修）：gdb 在 `s_util_log_add` 读 `s.data="store: e"`。
+     一是 `store.c6:561` `log_emit(0, S("store"), e.msg)` 把 `const char*`（catch 载荷
+     `{int id; const char *msg}`）传给 `StrS` 形参，C99 发射当 16 字节切片从错误地址拷 16 字节；
+     二是 `file_store_init` 在 C99 + 新运行时下返回错误（疑似 `%fs` 换块与 glibc TCB /
+     errno 宏冲突）。修复方向：C99 下不碰 `%fs`（用 glibc 线程安全 errno / 平台 TLS），
+     `e.msg` 正确转 `StrS`。
