@@ -174,9 +174,18 @@ int jsk_skip(StrS b, int i)
         for (; i < b.len; i++) {
             char c = b.data[i];
             if (c == '"') {
-                /* -1 是为了配合 for 的 i++：闭引号之后那个字符也要扫 */
-                if ((i = jsk_send(b, i) - 1) < 0) return -1;
+                int m = jsk_send(b, i);
+                if (m < 0) return -1;
+                i = jsk_ws(b, m);
+                if (i >= b.len || (b.data[i] != ':' && b.data[i] != ','
+                    && b.data[i] != '}' && b.data[i] != ']')) return -1;
+                i--;
                 continue;
+            }
+            if (c == ',') {
+                int m = jsk_ws(b, i + 1);
+                if (m >= b.len || b.data[m] == '}' || b.data[m] == ']')
+                    return -1;
             }
             if (c == '{' || c == '[') depth++;
             else if ((c == '}' || c == ']') && --depth == 0) return i + 1;
@@ -226,7 +235,8 @@ static int jsk_find(StrS b, StrS key, int *vs, int *ve)
             return 1;
         }
         i = jsk_ws(b, e);
-        if (i < b.len && b.data[i] == ',') i++;
+        /* 逗号后要再跳空白：json.dumps 默认输出 ", "，否则下一轮把空格当开引号 */
+        if (i < b.len && b.data[i] == ',') i = jsk_ws(b, i + 1);
     }
     return 0;
 }
@@ -1177,4 +1187,14 @@ test "每个操作的 input_schema 都是合法 JSON" {
         CHK(jsk_span(air.util.buf_str(&O.out), S("input_schema"), &in)
             && jsk_valid(in), 3, "input_schema 必须是合法 JSON");
     }
+    /* 回归：json.dumps 默认在 ":"/"," 后带空格（e2e login-ok 曾回 -32600） */
+    StrS sp = S("{ \"a\": 1,\t\"method\": \"tools/call\", \"id\": 2,"
+                "\n\"p\": { } }");
+    CHK(jsk_valid(sp) && jsk_str(sp, S("method"), O.tb, 160) == 10, 5, "空白");
+    CHK(jsk_span(sp, S("a"), &in) && jsk_span(sp, S("id"), &in)
+        && in.data[0] == '2' && jsk_span(sp, S("p"), &in) && jsk_valid(in), 6,
+        "首/中/末键");
+    CHK(!jsk_span(S("{}"), S("a"), &in), 7, "空对象");
+    CHK(!jsk_valid(S("{\"a\" 1}")) && !jsk_valid(S("{\"a\": 1,}"))
+        && !jsk_valid(S("{\"a\": 1, ")) && !jsk_valid(S("{\"a: 1}")), 8, "坏");
 }
