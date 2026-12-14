@@ -275,11 +275,26 @@ monitor 验收后才合并（worker 从不跑 git）。
 | `[sub-022]` | 钉死工具链 0.7.0 + v2 运行时 + `make toolchain` + release 改 native -O2 | Makefile、scripts/、docs/BENCH.md | ✅ 已合并（正反向守门验证） |
 | `[sub-023]` | timer 测试隔离 + 0.7.0 注册表上限 | src/air/timer.c6 | ✅ 已合并（项目级 193 test 0 failure；倒序重跑仍绿） |
 | `[sub-024]` | 调研：c6c 0.7.0 C99 后端 async 缺口 | 只读 /home/winger/c6 | ✅ 完成（≤1 天档；/tmp 原型 async_state 5/5、async_frame 9/9） |
-| `[sub-025]` → `[sub-029]` | M2a state/state_json 适配（StrS + 原版 std.data.json） | src/air/state.c6、state_json.c6 | 🚧 移植到新 master 验证中 |
-| `[sub-031]` | **修 c6c 0.7.0 C99 后端 async 帧**（用户直接要求） | /home/winger/c6/c6c/src/{parse_toplevel,c99,parse_data}.c6、scripts/rt_abi.h | 🚧 进行中 |
+| `[sub-025]` → `[sub-029]` | M2a state/state_json 适配（StrS + 原版 std.data.json） | src/air/state.c6、state_json.c6 | ✅ 已合并（state 1200 / state_json 1198 顶格） |
+| `[sub-031]` | **修 c6c 0.7.0 C99 后端 async 帧**（用户直接要求） | /home/winger/c6/c6c/src/{parse_toplevel,c99,parse_data}.c6、scripts/rt_abi.h | ✅ 已完成（c6c 提交 `7099dcb`；C99 release 249.7s / 3,659,328 B 静态 ELF 实测可跑） |
+| `[sub-033]` | M3 鉴权（JWT HS256 / API Key / RBAC / 令牌缓存 / 登录限速） | src/air/auth.c6 | ✅ 已合并（12 块 / 229 test；auth 1199 行顶格） |
+| `[sub-034]` | M4 路由（选路 / 熔断 / 健康 / 成本上限） | src/air/reg.c6 | ✅ 已合并（17 块 / 191 test） |
+| `[sub-035]` | M5b 数据面接线（HttpConn 读循环 / keep-alive / 方法门 / 连接上限） | src/air/app.c6、main.c6 | ✅ 已合并（app 303 test） |
+| `[sub-036]` | M9b 集群接线（/readyz /metrics /version、state poller、原子计数、排空） | src/air/cluster.c6 | ✅ 已合并（11 块 / 232 test；`cluster_workers_effective()` 恒 1） |
+| `[sub-037]` | Makefile `release-c99` 切 0.7.0+v2 + README 更新 | Makefile、scripts/build_c99.sh、README.md | ✅ 已合并（C99 构建 ~250s） |
+| `[sub-039]` | M8b MCP HTTP 接线（h_mcp / h_admin_mcp、401/-32001、403/-32003） | src/air/mcp.c6 | ✅ 已合并（17 块 / 248 test；`Mcp-Session-Id` 回显与 429 仍缺） |
+| `[sub-040]` | air.tlsa/tlsa_rec `enum Error` 成员加前缀（消除文本内联重名） | src/air/tlsa.c6、tlsa_rec.c6 | ✅ 已合并（86/44 test；`make check` 仍红=编译器合并 TU 问题，见 sub-042） |
+| `[sub-041]` | 修 auth JWT 篡改测试的 base64url 尾位 flake | src/air/auth.c6 | ✅ 已合并（改签名段中间字符 d2+4；3/3 干净；auth 仍 1199 行） |
+| `[sub-038]` | rt.c6 调度器 `__thread` 化 + app 多 worker（SO_REUSEPORT） | c6c/lib/rt.c6、src/air/app.c6、cluster.c6 | 🚧 在飞（worktree 内 `rt_local.c6` 验证，完成后由 monitor 装回 c6 仓） |
+| `[sub-042]` | c6c `check`（pm_check）多源 `-fsyntax-only` 的 `enum Error` 误报 | /home/winger/c6/c6c/src/*.c6 | 🚧 在飞（根因已定：22 源合并成一个 TU 时 `jsk_find` 类似的多源扫描把 std.core.err 号段算成 0） |
+| `[sub-043]` | M7 openai：chat/responses 转发泵 + `/v1/models` + 计量 | src/air/openai.c6 | 🚧 在飞（唯一出来的失败用例 `chat-nonstream` 等它） |
+| `[sub-044]` | 修 `opreg.jsk_find`：逗号后空白导致后续顶层 key 全丢（`login-ok` -32600） | src/air/opreg.c6 | 🚧 在飞（已手工复现：紧凑 JSON 200，Python `json.dumps` 带空格 → method required） |
+| `[sub-045]` | M8a admin：State 唯一写路径（用户/key/供应商/模型/绑定/限额）+ 审计 + 读侧 ops | src/air/admin.c6、opreg.c6 | 🚧 在飞（e2e `admin-create-user` / `admin-create-key` 等它） |
 
-依赖链（下一批派工顺序）：`sub-006` → M3(auth)/M4(reg)/M6(up) 并行 →
-M8a(admin，需 M3) → M7(openai，需 M5+M6+M4) → M9b(cluster/app 接线) → M10c(门禁)。
+依赖链：**已通** base/cfg/util → store/state → http → auth → reg → up → app →
+cluster → mcp/opreg；**在飞** openai(M7) / admin(M8a) / 多 worker(sub-038) /
+c6c check(sub-042)；**待派** M9b-3（usage flusher / 信号排空 / 心跳）→
+M10c（性能门禁 ≥95% + 并发曲线 + README）。
 
 本轮已知阻塞：
 
@@ -316,12 +331,18 @@ M8a(admin，需 M3) → M7(openai，需 M5+M6+M4) → M9b(cluster/app 接线) �
    `512 test(s), 0 failure(s)` = 截断；0.7.0 会跑到 `air.timer` 里 6 条**顺序耦合**的
    失败（前序用例在全局 deadline 表留了残留 fd）。逐模块跑 111/0 全过。
    → 测试块必须自己 `tmr_test_reset()`（sub-023）。
-3. **C99 后端与 async 的关系（release 的硬约束）**：
-   - **0.7.0 的 C99 后端不支持 async**：最小文件即报
+3. **C99 后端与 async 的关系（历史 → 已修）**：
+   - 修前 **0.7.0 的 C99 后端不支持 async**：最小文件即报
      `async 帧在任务里，该后端未实现；请用 native x64`（`c6c/src/parse_toplevel.c6:290`）。
-   - 0.6.7 的 C99 后端能发射 async 代码，但运行时是 v1（高并发塌方），且不能换 v2。
-   - 结论：`make release` 改为 **native 0.7.0 -O2**（仍是静态 ELF）；原 C99 流程
-     保留为 `release-c99` 仅供对照；是否补上 0.7.0 C99 的 async 帧见 sub-024 调研。
+   - **2026-12-15 已修**（c6c 提交 `7099dcb`，改 `c6c/src/c99.c6` +
+     `parse_toplevel.c6`）：任务帧 ABI `uint64_t f(p0,p1,p2,...)`、
+     `rbp=(unsigned char*)p1`、写槽 `rbp-16/-32/-48`、`if(p2) goto L<async_dispatch>`；
+     `c99_prologue` 补 v2 符号前向声明 + weak 符号覆盖。实测
+     `make release-c99` 249.7 s、3,659,328 B 静态 ELF，`/healthz` 200、
+     keep-alive 同连接两次 200。LLVM/汇编后端的 async 仍被拒绝。
+   - 结论：`make release`（native 0.7.0 -O2，约 2.7 MB）仍是默认交付与门禁；
+     `make release-c99` 现在是**同一对工具链**下的可用备用/对照路径（约 3.7 MB），
+     不再是 0.6.7+v1。
 4. **`Str` 与 `std.text.str` 的 `struct Str` 撞名**（已写进 AGENTS §0.2.11）：
    import 是文本包含、声明向后泄漏；工程切片别名改成 `StrS`。踩坑三次：
    `std/net/tlsrec`、`std/net/quictls`、`std/data/json`。后者有 worker 直接把
