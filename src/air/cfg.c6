@@ -1,0 +1,368 @@
+/* air.cfg：启动配置（env 缺省 + argv 覆盖）。
+ *
+ * 依赖：air.base（Str）、air.util.str_to_i64、<stdlib.h> 的 getenv。
+ * 不做：不读 State、不碰 Store/网络、不做业务校验。
+ *
+ * M0：默认值 + 本项目验收用到的开关已经能用（--listen/--workers/--store/
+ * --dir/--state-file/--redis/--node-id/--log-level/--admin-email/
+ * --admin-password/--version/--help/--check）。完整 env 矩阵与 i64 范围
+ * 校验是 M1 的活（TODO(M1)）。Str 字段指向 argv 或静态字面量，
+ * 生命周期 = 进程，不需要释放。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.cfg;
+import air.base;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x6102 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+struct Cfg {
+    Str listen;            /* 0.0.0.0:8787 */
+    int workers;           /* 0 = auto */
+    int backlog;
+    int reuseport;
+    Str store_kind;        /* file | redis */
+    Str dir;
+    Str state_file;
+    Str redis_addr;
+    Str redis_pass;
+    int redis_db;
+    Str node_id;
+    Str log_level;
+    i64 max_request_bytes;
+    i64 state_poll_ms;
+    i64 usage_flush_ms;
+    Str boot_email;
+    Str boot_password;
+    int show_help;
+    int show_version;
+    int check_only;
+};
+
+/* argv / env 的 C 串 -> Str（长度只算一次，之后零分配） */
+static Str cfg_s(const char *z)
+{
+    if (!z)
+        return S("");
+    return (Str){ (char *)z, (int)strlen(z) };
+}
+
+static void cfg_env_str(const char *name, Str *dst)
+{
+    const char *v = getenv(name);
+
+    if (v && v[0])
+        *dst = cfg_s(v);
+}
+
+static void cfg_env_int(const char *name, int *dst)
+{
+    const char *v = getenv(name);
+    int ok = 0;
+    int n = 0;
+
+    if (!v || !v[0])
+        return;
+    n = air.util.str_to_i64(cfg_s(v), &ok);
+    if (ok)
+        *dst = n;
+}
+
+static void cfg_defaults(Cfg *c)
+{
+    c->listen = S("0.0.0.0:8787");
+    c->workers = 0;
+    c->backlog = 512;
+    c->reuseport = 1;
+    c->store_kind = S("file");
+    c->dir = S(".");
+    c->state_file = S("");
+    c->redis_addr = S("127.0.0.1:6379");
+    c->redis_pass = S("");
+    c->redis_db = 0;
+    c->node_id = S("");
+    c->log_level = S("info");
+    c->max_request_bytes = 16777216ll;
+    c->state_poll_ms = 2000ll;
+    c->usage_flush_ms = 10000ll;
+    c->boot_email = S("");
+    c->boot_password = S("");
+    c->show_help = 0;
+    c->show_version = 0;
+    c->check_only = 0;
+    cfg_env_str("AIR_LISTEN", &c->listen);
+    cfg_env_str("AIR_STORE", &c->store_kind);
+    cfg_env_str("AIR_DIR", &c->dir);
+    cfg_env_str("AIR_REDIS", &c->redis_addr);
+    cfg_env_str("AIR_NODE_ID", &c->node_id);
+    cfg_env_str("AIR_LOG_LEVEL", &c->log_level);
+    cfg_env_int("AIR_WORKERS", &c->workers);
+    cfg_env_int("AIR_BACKLOG", &c->backlog);
+}
+
+/* "--name value" 或 "--name=value"：吃掉返回 1，不认识 0，缺值 -1 */
+static int cfg_take_str(int argc, char **argv, int *i, const char *name,
+                        Str *out)
+{
+    const char *a = argv[*i];
+    size_t n = strlen(name);
+
+    if (a[0] != '-' || a[1] != '-')
+        return 0;
+    if (strncmp(a + 2, name, n) != 0)
+        return 0;
+    if (a[2 + n] == '=') {
+        *out = cfg_s(a + 3 + n);
+        return 1;
+    }
+    if (a[2 + n] != 0)
+        return 0;
+    if (*i + 1 >= argc)
+        return -1;
+    *i += 1;
+    *out = cfg_s(argv[*i]);
+    return 1;
+}
+
+static int cfg_take_int(int argc, char **argv, int *i, const char *name,
+                        int *out)
+{
+    Str v = S("");
+    int ok = 0;
+    int n = 0;
+    int r = cfg_take_str(argc, argv, i, name, &v);
+
+    if (r <= 0)
+        return r;
+    n = air.util.str_to_i64(v, &ok);
+    if (!ok)
+        return -1;
+    *out = n;
+    return 1;
+}
+
+/* 字符串型开关（一次覆盖全部，省掉在 cfg_parse 里堆 50 行） */
+static int cfg_take_strs(int argc, char **argv, int *i, Cfg *c)
+{
+    int r = 0;
+
+    r = cfg_take_str(argc, argv, i, "listen", &c->listen);
+    if (r != 0)
+        return r;
+    r = cfg_take_str(argc, argv, i, "store", &c->store_kind);
+    if (r != 0)
+        return r;
+    r = cfg_take_str(argc, argv, i, "dir", &c->dir);
+    if (r != 0)
+        return r;
+    r = cfg_take_str(argc, argv, i, "state-file", &c->state_file);
+    if (r != 0)
+        return r;
+    r = cfg_take_str(argc, argv, i, "redis", &c->redis_addr);
+    if (r != 0)
+        return r;
+    r = cfg_take_str(argc, argv, i, "redis-pass", &c->redis_pass);
+    if (r != 0)
+        return r;
+    r = cfg_take_str(argc, argv, i, "node-id", &c->node_id);
+    if (r != 0)
+        return r;
+    r = cfg_take_str(argc, argv, i, "log-level", &c->log_level);
+    if (r != 0)
+        return r;
+    r = cfg_take_str(argc, argv, i, "admin-email", &c->boot_email);
+    if (r != 0)
+        return r;
+    return cfg_take_str(argc, argv, i, "admin-password", &c->boot_password);
+}
+
+static int cfg_take_ints(int argc, char **argv, int *i, Cfg *c)
+{
+    int r = 0;
+    int n = 0;
+
+    r = cfg_take_int(argc, argv, i, "workers", &c->workers);
+    if (r != 0)
+        return r;
+    r = cfg_take_int(argc, argv, i, "backlog", &c->backlog);
+    if (r != 0)
+        return r;
+    r = cfg_take_int(argc, argv, i, "redis-db", &c->redis_db);
+    if (r != 0)
+        return r;
+    r = cfg_take_int(argc, argv, i, "max-request-bytes", &n);
+    if (r != 0) {
+        c->max_request_bytes = (i64)n;
+        return r;
+    }
+    r = cfg_take_int(argc, argv, i, "state-poll-ms", &n);
+    if (r != 0) {
+        c->state_poll_ms = (i64)n;
+        return r;
+    }
+    r = cfg_take_int(argc, argv, i, "usage-flush-ms", &n);
+    if (r != 0) {
+        c->usage_flush_ms = (i64)n;
+        return r;
+    }
+    return 0;
+}
+
+/* 无值开关：认识返回 1 */
+static int cfg_take_flags(const char *a, Cfg *c)
+{
+    if (strcmp(a, "--version") == 0 || strcmp(a, "-v") == 0) {
+        c->show_version = 1;
+        return 1;
+    }
+    if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+        c->show_help = 1;
+        return 1;
+    }
+    if (strcmp(a, "--check") == 0) {
+        c->check_only = 1;
+        return 1;
+    }
+    if (strcmp(a, "--no-reuseport") == 0) {
+        c->reuseport = 0;
+        return 1;
+    }
+    if (strcmp(a, "--reuseport") == 0) {
+        c->reuseport = 1;
+        return 1;
+    }
+    return 0;
+}
+
+int!error cfg_parse(int argc, char **argv, Cfg *out)
+{
+    int i = 1;
+
+    if (!out || argc < 1 || !argv)
+        return err(INVAL, "cfg: bad args");
+    cfg_defaults(out);
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        int r = 0;
+
+        if (!a || !a[0])
+            continue;
+        if (cfg_take_flags(a, out))
+            continue;
+        r = cfg_take_strs(argc, argv, &i, out);
+        if (r < 0)
+            return err(INVAL, "cfg: option needs a value");
+        if (r > 0)
+            continue;
+        r = cfg_take_ints(argc, argv, &i, out);
+        if (r < 0)
+            return err(INVAL, "cfg: option needs a number");
+        if (r > 0)
+            continue;
+        return err(INVAL, "cfg: unknown option");
+    }
+    if (out->backlog <= 0)
+        out->backlog = 512;
+    if (out->max_request_bytes <= 0)
+        out->max_request_bytes = 16777216ll;
+    return 0;
+}
+
+void cfg_help(void)
+{
+    printf("airouter %s —— OpenAI 兼容推理网关\n", AIR_VERSION);
+    printf("用法：airouter [选项]\n\n");
+    printf("  --listen ADDR:PORT     监听地址（默认 0.0.0.0:8787）\n");
+    printf("  --workers N            每节点 worker 线程数（0 = auto）\n");
+    printf("  --backlog N            listen backlog（默认 512）\n");
+    printf("  --store file|redis     共享 Store（默认 file）\n");
+    printf("  --dir DIR              file Store 的数据目录\n");
+    printf("  --state-file FILE      State 文档路径（默认 <dir>/state.json）\n");
+    printf("  --redis ADDR:PORT      redis Store 地址\n");
+    printf("  --redis-pass PASS      redis 口令\n");
+    printf("  --redis-db N           redis db\n");
+    printf("  --node-id ID           集群节点标识\n");
+    printf("  --log-level LVL        err|warn|info|debug（默认 info）\n");
+    printf("  --admin-email EMAIL    首次引导的超管邮箱\n");
+    printf("  --admin-password PWD   首次引导的超管口令\n");
+    printf("  --max-request-bytes N  请求体上限（默认 16 MiB）\n");
+    printf("  --check                只加载配置与 State 并打印摘要\n");
+    printf("  --version              打印版本\n");
+    printf("  --help                 本帮助\n");
+}
+
+test "默认值：监听/存储/上限都对" {
+    Cfg c = { 0 };
+    char *argv[1] = { (char *)"airouter" };
+    int rc = cfg_parse(1, argv, &c) catch e {
+        return err(e.id, e.msg);
+    };
+
+    (void)rc;
+    if (!air.util.str_eq(c.listen, S("0.0.0.0:8787")))
+        return err(1, "listen 默认值");
+    if (c.workers != 0 || c.backlog != 512)
+        return err(2, "worker/backlog 默认值");
+    if (c.max_request_bytes != 16777216ll)
+        return err(3, "请求体上限");
+}
+
+test "命令行覆盖：--listen / --workers / --version" {
+    Cfg c = { 0 };
+    char *argv[6] = { (char *)"airouter", (char *)"--listen",
+                      (char *)"127.0.0.1:18999", (char *)"--workers",
+                      (char *)"4", (char *)"--version" };
+    int rc = cfg_parse(6, argv, &c) catch e {
+        return err(e.id, e.msg);
+    };
+
+    (void)rc;
+    if (!air.util.str_eq(c.listen, S("127.0.0.1:18999")))
+        return err(1, "listen 覆盖");
+    if (c.workers != 4)
+        return err(2, "workers 覆盖");
+    if (!c.show_version)
+        return err(3, "version 标志");
+}
+
+test "错误路径：未知选项 / 缺值都要失败" {
+    Cfg c = { 0 };
+    char *bad[2] = { (char *)"airouter", (char *)"--nope" };
+    char *noarg[2] = { (char *)"airouter", (char *)"--listen" };
+    int rc = cfg_parse(2, bad, &c) catch e {
+        return e.id == INVAL ? 0 : 1;
+    };
+
+    if (rc != 0)
+        return err(1, "未知选项应报 INVAL");
+    rc = cfg_parse(2, noarg, &c) catch e {
+        return e.id == INVAL ? 0 : 1;
+    };
+    if (rc != 0)
+        return err(2, "缺值应报 INVAL");
+}
+
+test "--name=value 形式也认" {
+    Cfg c = { 0 };
+    char *argv[2] = { (char *)"airouter", (char *)"--listen=1.2.3.4:9" };
+    int rc = cfg_parse(2, argv, &c) catch e {
+        return err(e.id, e.msg);
+    };
+
+    (void)rc;
+    if (!air.util.str_eq(c.listen, S("1.2.3.4:9")))
+        return err(1, "等号形式");
+}

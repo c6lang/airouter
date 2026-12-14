@@ -12,29 +12,37 @@
 - [x] `AGENTS.md`：C6 编码规范（语言特性优先表 + 本仓硬约束 + 门禁）
 - [x] `docs/DESIGN.md`：详细设计（需求映射、架构、数据模型、冻结接口、性能/集群）
 - [x] `TODO.md`：本文件
-- [ ] 首次提交（规范 + 设计文档）
+- [x] 首次提交（规范 + 设计文档）
 
 ## 1. M0 — 骨架与双后端构建（阻塞后续）
 
-- [ ] `Makefile`：`debug`（c6c x86 后端，`-g -O1`）、`release`（c6c c99 后端 +
+- [x] `Makefile`：`debug`（c6c x86 后端，`-g -O1`）、`release`（c6c c99 后端 +
   `gcc -O2 -static -pthread`）、`test`、`lint`、`link-audit`、`e2e`、`bench`、
-  `install`、`clean`
-- [ ] `c6c.yaml`（`c6c init` 生成后修正）+ `errbase.def`（模块错误号段 0x6100+）
-- [ ] **并行编译**：`JOBS ?= nproc`（c6c 钳 16）；debug 走 `c6c build -j $JOBS`
-  （模块 DAG 并行 + 内容寻址缓存）；`scripts/build_c99.sh` 三阶段并行
-  （逐 TU 出 C → 逐 TU gcc -c → 一次链接），两段都用 `xargs -P $JOBS`；
-  `make test` 逐模块并行；README 写明用 `JOBS=N` 而不是 `make -j`
-- [ ] `scripts/lint.py`：文件 ≤1200 行、函数 ≤80 行、行宽 ≤88、禁 tab、禁 `__asm__`
-- [ ] `src/main.c6` + `src/air/*.c6` 全部模块的**可编译桩**（签名 = 设计文档 §5）
-- [ ] `src/air/app.c6` 最小可用连接循环 + 路由 switch（调桩 handler）
-- [ ] `make debug` 产出静态 ELF；`make release` 产出静态 ELF（无 NEEDED/INTERP）
-- [ ] `./build/airouter --version` / `--help` 可用
-- [ ] 首个 `test "..."` 块通过，`make test` 绿
-- [ ] `c6c init/env/list/build/test/check/package/install/clean/doctor` 均可用
+  `install`、`clean`（薄封装，编译规则不手写）
+- [x] `c6c.yaml`（`c6c init` 生成后改成真实清单）+ `errbase.def`（号段 0x6100+）
+- [x] **并行编译**：`JOBS ?= min(nproc,16)`；debug 走 `c6c build -j $JOBS`
+  （模块 DAG 并行 + 内容寻址缓存，实测二次构建 26/26 全命中、0.0 s）；`make test`
+  逐模块 `xargs -P $JOBS` 并行；README 写明用 `JOBS=N` 而不是 `make -j`
+- [x] `scripts/lint.py`：文件 ≤1200 行、函数 ≤80 行、行宽 ≤88、禁 tab、禁 `__asm__`
+- [x] `src/main.c6` + `src/air/*.c6` 全部模块的**可编译桩**（签名 = 设计文档 §5）
+- [x] `src/air/app.c6` 最小可用连接循环 + 路由 switch（调桩 handler）
+- [x] `make debug` 产出静态 ELF；`make release` 产出静态 ELF（无 NEEDED/INTERP）
+- [x] `--version` / `--help` / `--check` 可用（产物 `build/airouter`、
+  `build/airouter-release`）
+- [x] 每个模块 ≥3 个 `test` 块通过，`make test` 绿（17 模块、0 失败）
+- [x] `c6c init/env/list/build/test/check/package/install/clean/doctor` 均可用
+- [x] `scripts/build_c99.sh`：release 走 C99 后端，按「逐 TU `--emit-c` →
+  `--emit-ctu` → 单 TU 合并」降级，打印**实际选中**的配方、并发度与每段耗时。
+  **实测结论（诚实记录）**：c6c 0.6.7 的 `--emit-c` 是整程序合成，逐 TU 产物
+  各自内联整份运行时（合计 65 MB / 最大 12 MB），只有单 TU（13 MB）能链接
+  ⇒ release 的 gcc 阶段天然是 1 个 TU（-O2，约 200 s，1.2 GB RSS），**无法按
+  TU 并行**。要秒级并行 release 就走 `make release-native`（x86 后端 + `-O2`，
+  模块 DAG 并行 + 缓存）；两条路的产物都过 `make link-audit`
+- [x] `tests/e2e.py`：起真进程 → `/healthz` 200、`/v1/*` 501、`/nope` 404、干净退出
 
 **验收**：`make lint && make debug && make check && make test && make release &&
-make link-audit` 全绿；`file build/airouter` 含 `statically linked`；
-`time make debug` 二次构建命中缓存、`time make release` 打印并行度与三段耗时。
+make link-audit && make e2e` 全绿；两产物都 `statically linked`、无 NEEDED /
+无 INTERP。
 
 ## 2. M1 — 基础层（base/util/cfg）
 

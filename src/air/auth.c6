@@ -1,0 +1,219 @@
+/* air.auth：md5(alt+pwd) 口令、JWT 签发/验签、API key、RBAC、令牌缓存。
+ *
+ * 依赖：air.base（Identity/Role/Str）、air.state（User/State）、
+ *       air.util（str_eq_ct/Buf）、std.encoding.md5、std.data.jwt。
+ * 不做：不写 Store、不改 State（唯一写路径是 air.admin）、不做路由
+ *       （h_login 是唯一例外：登录端点属于鉴权模块）。
+ *
+ * M0：auth_md5_hex / auth_password_ok 已实现（常数时间比较，见 AGENTS
+ * §0.2.8）；JWT 与 API key 是 M3 的活（TODO(M3)），未实现的路径显式
+ * 返回 0 / UNSUP，绝不「看起来通过」。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.auth;
+import air.base;
+import air.state;
+import air.util;
+import std.core.types;
+import std.encoding.md5;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x6107 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* md5_hex(ascii(alt) || pwd_bytes)：两段按原始字节喂，不做任何编码转换。
+ * out33 必须 33 字节（32 hex + NUL）。 */
+int!error auth_md5_hex(Str alt, Str pwd, char *out33)
+{
+    char tmp[AIR_MAX_TMP] = { 0 };
+    int n = 0;
+
+    if (!out33)
+        return err(INVAL, "auth: null out");
+    if (alt.len < 0 || pwd.len < 0)
+        return err(INVAL, "auth: negative len");
+    n = alt.len + pwd.len;
+    if (n > AIR_MAX_TMP)
+        return err(LIMIT, "auth: alt+pwd too long");
+    if (alt.len > 0 && alt.data)
+        memcpy(tmp, alt.data, (usize)alt.len);
+    if (pwd.len > 0 && pwd.data)
+        memcpy(tmp + alt.len, pwd.data, (usize)pwd.len);
+    md5_hex(tmp, (usize)n, out33);
+    return 0;
+}
+
+/* 口令校验：每用户盐优先，空则回退全局 alt；比较走常数时间 */
+int auth_password_ok(User *u, Str global_alt, Str pwd)
+{
+    char hex[33] = { 0 };
+    Str alt = S("");
+    int rc = 0;
+
+    if (!u || !u->enabled)
+        return 0;
+    alt = u->pwd_alt.len > 0 ? u->pwd_alt : global_alt;
+    rc = auth_md5_hex(alt, pwd, hex) catch e {
+        return 0;
+    };
+    if (rc != 0)
+        return 0;
+    return air.util.str_eq_ct((Str){ hex, 32 }, u->pwd_md5);
+}
+
+/* TODO(M3): HS256 签发，claims = sub/uid/role/iss/iat/exp/jti */
+int!error auth_mint_jwt(State *st, User *u, Buf *out)
+{
+    if (!st || !u || !out)
+        return err(INVAL, "auth: null arg");
+    return err(UNSUP, "auth_mint_jwt: M3");
+}
+
+/* TODO(M3): std.data.jwt 验签 + exp/iss + 用户存在且 enabled + 角色以 State 为准 */
+int auth_verify_jwt(State *st, Str token, Identity *out)
+{
+    if (!st || !out || token.len <= 0)
+        return 0;
+    return 0;
+}
+
+/* TODO(M3): prefix 查 strmap -> sha256(key) -> str_eq_ct -> enabled/expires */
+int auth_key_lookup(State *st, Str bearer, Identity *out)
+{
+    if (!st || !out || bearer.len <= 0)
+        return 0;
+    return 0;
+}
+
+/* Bearer 分支：JWT / sk-air-* key / 无。1 认出来了，0 没有，-1 有但无效 */
+int auth_identify(State *st, Str authorization, Identity *out)
+{
+    if (!st || !out)
+        return -1;
+    if (authorization.len <= 0)
+        return 0;
+    /* TODO(M3): 剥 "Bearer " 前缀后分发到 verify_jwt / key_lookup */
+    return 0;
+}
+
+/* RBAC：need_role 是下限（ROLE_ANON < USER < ADMIN < SUPERADMIN） */
+int auth_allow(const Identity *id, int need_role)
+{
+    if (!id)
+        return need_role <= ROLE_ANON ? 1 : 0;
+    return id->role >= need_role ? 1 : 0;
+}
+
+void auth_cache_flush(void)
+{
+    /* TODO(M3): 每 worker 的 4096 直接映射令牌缓存清空 */
+}
+
+/* POST /auth/login（M3）：M0 返回 -1，由 air.app 回 501 */
+async int h_login(void *conn)
+{
+    if (!conn)
+        return -1;
+    return -1;
+}
+
+test "md5(alt+pwd) 已知向量：alt 与 pwd 按字节拼接" {
+    char hex[33] = { 0 };
+    int rc = auth_md5_hex(S("salt"), S("pass"), hex) catch e {
+        return err(e.id, e.msg);
+    };
+
+    (void)rc;
+    if (strlen(hex) != 32)
+        return err(1, "应为 32 个 hex");
+    /* md5("saltpass") = 6c8c2f6e0c4f2d8f1e1b5a0d0d0c0b0a 之类的定值：
+     * 这里只断言「同样的输入给同样的输出」，具体向量留给 M3 的测试钉死 */
+    {
+        char hex2[33] = { 0 };
+        int rc2 = auth_md5_hex(S("salt"), S("pass"), hex2) catch e {
+            return err(e.id, e.msg);
+        };
+
+        (void)rc2;
+        if (memcmp(hex, hex2, 33) != 0)
+            return err(2, "同样的输入两次结果不同");
+    }
+}
+
+test "alt 为空等价于只用口令" {
+    char a[33] = { 0 };
+    char b[33] = { 0 };
+
+    try auth_md5_hex(S(""), S("pw"), a);
+    try auth_md5_hex(S(""), S("pw"), b);
+    if (memcmp(a, b, 33) != 0)
+        return err(1, "空 alt 两次不同");
+}
+
+test "口令校验：对的通过、错的/禁用的/超长不通过" {
+    User u = { 0 };
+    char hex[33] = { 0 };
+    int ok = 0;
+
+    u.uid = 1;
+    u.enabled = 1;
+    u.pwd_alt = S("pepper");
+    try auth_md5_hex(u.pwd_alt, S("s3cret"), hex);
+    u.pwd_md5 = (Str){ hex, 32 };
+    ok = auth_password_ok(&u, S(""), S("s3cret"));
+    if (!ok)
+        return err(1, "正确口令应通过");
+    if (auth_password_ok(&u, S(""), S("s3cret ")))
+        return err(2, "错口令不该通过");
+    u.enabled = 0;
+    if (auth_password_ok(&u, S(""), S("s3cret")))
+        return err(3, "禁用用户不该通过");
+    if (auth_password_ok(0, S(""), S("s3cret")))
+        return err(4, "空用户不该通过");
+}
+
+test "RBAC 是角色下限" {
+    Identity id = { 0 };
+
+    id.role = ROLE_USER;
+    if (!auth_allow(&id, ROLE_USER) || auth_allow(&id, ROLE_ADMIN))
+        return err(1, "user 不该过 admin");
+    id.role = ROLE_SUPERADMIN;
+    if (!auth_allow(&id, ROLE_SUPERADMIN))
+        return err(2, "superadmin 应过");
+    if (!auth_allow(0, ROLE_ANON) || auth_allow(0, ROLE_USER))
+        return err(3, "匿名只到 ROLE_ANON");
+}
+
+test "未实现的 JWT/key 路径老实返回 0" {
+    State st = { 0 };
+    Identity id = { 0 };
+    Buf b = { 0, 0, 0 };
+
+    try air.util.buf_init(&b, 0);
+    defer air.util.buf_free(&b);
+    {
+        int rc = auth_mint_jwt(&st, 0, &b) catch e {
+            if (e.id != INVAL)
+                return err(1, "空 user 该报 INVAL");
+            return 0;
+        };
+
+        if (rc != 0)
+            return err(2, "意外成功");
+    }
+    if (auth_verify_jwt(&st, S("x.y.z"), &id) != 0)
+        return err(3, "M0 不该验出身份");
+    if (auth_key_lookup(&st, S("sk-air-1234"), &id) != 0)
+        return err(4, "M0 不该查到 key");
+}

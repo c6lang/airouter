@@ -1,0 +1,161 @@
+/* air.cluster：监听、worker 线程、state 轮询、心跳、指标、排空。
+ *
+ * 依赖：air.base、air.cfg（Cfg）、air.state（state_reload/state_version）、
+ *       air.timer（reaper）、air.app（连接处理入口 —— M9 才会 import）。
+ * 不做：不做业务分支、不解析报文、不做路由（air.app 的活）。
+ *
+ * 所有权与依赖方向（M0 现状，M9 会重排）：
+ *   目标形态是 cluster_run 建监听 + spawn N 个 worker，每个 worker 跑自己的
+ *   __c6_co_run() 并调 air.app 的 app_serve_conn。那要求 cluster 反向
+ *   import air.app，而 air.app 又要调用 cluster 的 h_ready/h_metrics 等
+ *   handler —— 双向 import 在 C6 里是编译错误（circular import）。
+ *   所以 M0 的分工是：
+ *     - **air.app 拥有监听与连接循环**（app_run 直接 listen + accept），
+ *     - **cluster_run 只做「解析/打印监听地址」**，等 M9 把连接循环整体
+ *       搬进 cluster、main 改成直接调 cluster_run、app_run 退化为薄封装。
+ *   M0 只有一条能跑通的路径，不存在两个监听者互相踩的情况。
+ */
+#include <stdio.h>
+#include <string.h>
+
+module air.cluster;
+import air.base;
+import air.cfg;
+import air.state;
+import air.timer;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x610f */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* 在飞请求数 / 排空标志。M9 起换成 std.core.atomic（跨 worker 共享）。 */
+static int cluster_inflight_n = 0;
+static int cluster_draining_f = 0;
+
+/* TODO(M9): 起 worker、state poller、usage flusher、心跳、SIGTERM 排空 */
+int!error cluster_run(Cfg *cfg)
+{
+    char addr[128] = { 0 };
+    int i = 0;
+
+    if (!cfg)
+        return err(INVAL, "cluster: null cfg");
+    for (i = 0; i < cfg->listen.len && i < 127; i++)
+        addr[i] = cfg->listen.data[i];
+    addr[i] = 0;
+    /* M9 之后这里换成 spawn worker + 各自的 __c6_co_run() */
+    printf("airouter %s: cluster_run 桩（监听地址 %s，连接循环在 air.app）\n",
+           AIR_VERSION, addr);
+    fflush(stdout);
+    return 0;
+}
+
+int cluster_draining(void)
+{
+    return cluster_draining_f;
+}
+
+int cluster_inflight(void)
+{
+    return cluster_inflight_n;
+}
+
+/* TODO(M9): 原子加 */
+void cluster_inflight_inc(void)
+{
+    cluster_inflight_n = cluster_inflight_n + 1;
+}
+
+void cluster_inflight_dec(void)
+{
+    if (cluster_inflight_n > 0)
+        cluster_inflight_n = cluster_inflight_n - 1;
+}
+
+/* 计量：请求数/字节/usage token/耗时按 provider 下标累加（M9 起原子加） */
+void cluster_observe(int prov_idx, int status, i64 ms, i64 in_tok,
+                     i64 out_tok)
+{
+    if (prov_idx < 0 || status <= 0)
+        return;
+}
+
+/* GET /healthz：进程活着就 200（排空时也 200，存活探针语义） */
+async int h_health(void *conn)
+{
+    if (!conn)
+        return -1;
+    return -1;
+}
+
+/* GET /readyz：排空立刻 503（M9） */
+async int h_ready(void *conn)
+{
+    if (!conn)
+        return -1;
+    return -1;
+}
+
+/* GET /metrics：Prometheus 文本（M9） */
+async int h_metrics(void *conn)
+{
+    if (!conn)
+        return -1;
+    return -1;
+}
+
+/* GET /version：版本与 State 版本号（M9） */
+async int h_version(void *conn)
+{
+    if (!conn)
+        return -1;
+    return -1;
+}
+
+test "cluster_run：空 cfg 报 INVAL，正常 cfg 打印后返回 0" {
+    Cfg c = { 0 };
+    int rc = cluster_run(0) catch e {
+        if (e.id != INVAL)
+            return err(1, "空 cfg 该报 INVAL");
+        return 0;
+    };
+
+    if (rc != 0)
+        return err(2, "意外成功");
+    c.listen = S("127.0.0.1:1");
+    rc = cluster_run(&c) catch e {
+        return err(e.id, "正常 cfg 不该失败");
+    };
+    if (rc != 0)
+        return err(3, "桩应返回 0");
+}
+
+test "在飞计数：加减配对，不会减到负数" {
+    int base = cluster_inflight();
+
+    cluster_inflight_inc();
+    cluster_inflight_inc();
+    if (cluster_inflight() != base + 2)
+        return err(1, "加两次");
+    cluster_inflight_dec();
+    cluster_inflight_dec();
+    cluster_inflight_dec();
+    if (cluster_inflight() != base)
+        return err(2, "递减到底后不能变负");
+}
+
+test "排空标志缺省是 0" {
+    if (cluster_draining() != 0)
+        return err(1, "缺省不该在排空");
+    cluster_observe(-1, 200, 1, 1, 1);
+    cluster_observe(0, 0, 1, 1, 1);
+}

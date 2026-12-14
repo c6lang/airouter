@@ -1,0 +1,294 @@
+/* air.http：连接状态机、报文解析、响应写出、SSE 透传原语。
+ *
+ * 依赖：air.base（Str/AIR_MAX_HEAD）、air.util（Buf/str_eq）、std.core.types。
+ * 不做：不做路由、不做鉴权、不做业务映射（air.app / air.openai 负责）。
+ *
+ * 约定（DESIGN §5.8）：
+ *   - 一个连接一个 HttpConn，in/body 缓冲挂在连接上、跟连接同生共死
+ *     （不 free 单个字段，keep-alive 直接 hc_reset 复用缓冲）；
+ *   - hc_fill 返回 >0 字节 / 0 EOF / -1 错 / -2 EAGAIN；
+ *   - hc_parse 返回 1 完整 / 0 还要读 / -1 坏；
+ *   - 热路径零分配：只有 hc_new 会 malloc（每连接一次）。
+ *
+ * M0：连接对象的生命周期（new/reset/destroy/fd/mark_close）是真的；
+ * 解析与写出是 M5 的活（TODO(M5)），http_* 系列现在返回 -1 让 air.app
+ * 走自己的最小实现（M5 会替换掉那段）。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.http;
+import air.base;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+#define HTTP_MAX_HDRS 64
+
+/* 槽号由 errbase.def 钉在 0x6109 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+struct Hdr {
+    Str name;
+    Str value;
+};
+
+struct Request {
+    Str method;
+    Str target;
+    Str path;
+    Str query;
+    Str version;
+    Str host;
+    int nhdrs;
+    Hdr hdrs[HTTP_MAX_HDRS];
+    i64 content_length;
+    int chunked;
+    int keep_alive;
+    int expect_continue;
+    Str body;
+    u64 id;
+    i64 rx_ms;
+};
+
+/* 连接对象：缓冲在这里，别处一律传指针。字段是 M5 的实现细节。 */
+struct HttpConn {
+    int fd;
+    i64 max_body;
+    int parsed;
+    int want_close;
+    int eof;
+    Request req;
+    Buf in;
+    Buf body;
+};
+
+HttpConn *hc_new(int fd, i64 max_body)
+{
+    HttpConn *c = (HttpConn *)malloc(sizeof(HttpConn));
+
+    if (!c)
+        return 0;
+    memset(c, 0, sizeof *c);
+    c->fd = fd;
+    c->max_body = max_body > 0 ? max_body : 16777216ll;
+    {
+        int rc = air.util.buf_init(&c->in, 0) catch e {
+            free(c);
+            return 0;
+        };
+
+        if (rc != 0) {
+            free(c);
+            return 0;
+        }
+    }
+    {
+        int rc = air.util.buf_init(&c->body, 0) catch e {
+            air.util.buf_free(&c->in);
+            free(c);
+            return 0;
+        };
+
+        if (rc != 0) {
+            air.util.buf_free(&c->in);
+            free(c);
+            return 0;
+        }
+    }
+    return c;
+}
+
+void hc_destroy(HttpConn *c)
+{
+    if (!c)
+        return;
+    air.util.buf_free(&c->in);
+    air.util.buf_free(&c->body);
+    free(c);
+}
+
+/* keep-alive 复用：只清解析状态，缓冲留着（AGENTS §9.3：缓冲不缩容） */
+void hc_reset(HttpConn *c)
+{
+    if (!c)
+        return;
+    memset(&c->req, 0, sizeof c->req);
+    air.util.buf_reset(&c->in);
+    air.util.buf_reset(&c->body);
+    c->parsed = 0;
+    c->eof = 0;
+}
+
+/* TODO(M5): await c6_io(fd, READ) 后 read 进 in 缓冲；现在报 EAGAIN */
+int hc_fill(HttpConn *c)
+{
+    if (!c || c->fd < 0)
+        return -1;
+    return -2;
+}
+
+/* TODO(M5): 零分配请求行 + 头解析（大小写不敏感、Content-Length、
+ * Transfer-Encoding: chunked、Expect: 100-continue、keep-alive） */
+int hc_parse(HttpConn *c)
+{
+    if (!c || c->fd < 0)
+        return -1;
+    return 0;
+}
+
+Request *hc_req(HttpConn *c)
+{
+    if (!c)
+        return 0;
+    return &c->req;
+}
+
+/* TODO(M5): 头名大小写不敏感查找 */
+Str hc_header(HttpConn *c, Str name)
+{
+    if (!c || name.len <= 0)
+        return S("");
+    return S("");
+}
+
+int hc_body_len(HttpConn *c)
+{
+    return c ? c->body.len : 0;
+}
+
+/* TODO(M5): 顶层 "stream":true 快扫（不做全量 JSON） */
+int hc_want_stream(HttpConn *c)
+{
+    if (!c)
+        return 0;
+    return 0;
+}
+
+/* TODO(M5): 顶层 "model" 值快扫 */
+Str hc_model(HttpConn *c)
+{
+    if (!c)
+        return S("");
+    return S("");
+}
+
+int hc_fd(HttpConn *c)
+{
+    return c ? c->fd : -1;
+}
+
+void hc_mark_close(HttpConn *c)
+{
+    if (c)
+        c->want_close = 1;
+}
+
+/* 以下写出原语是 M5 的活；M0 统一返回 -1，air.app 用自己的最小实现 */
+async int http_reply(void *c, int status, Str ctype, Str body)
+{
+    if (!c || status <= 0)
+        return -1;
+    return -1;
+}
+
+async int http_reply_json(void *c, int status, Str json)
+{
+    if (!c || status <= 0)
+        return -1;
+    return -1;
+}
+
+async int http_reply_error(void *c, int status, Str code, Str msg)
+{
+    if (!c || status <= 0)
+        return -1;
+    return -1;
+}
+
+async int http_stream_begin(void *c, int status, Str ctype)
+{
+    if (!c || status <= 0)
+        return -1;
+    return -1;
+}
+
+async int http_stream_write(void *c, const void *p, int n)
+{
+    if (!c || !p || n < 0)
+        return -1;
+    return -1;
+}
+
+async int http_stream_end(void *c)
+{
+    if (!c)
+        return -1;
+    return -1;
+}
+
+/* TODO(M5): 表驱动状态码文本。M0 返回 status 本身，只为让签名对得上。 */
+int http_status_text(int status)
+{
+    if (status < 100 || status > 599)
+        return 0;
+    return status;
+}
+
+test "连接对象：new/fd/reset/destroy 生命周期正确" {
+    HttpConn *c = hc_new(-1, 1024);
+
+    if (!c)
+        return err(1, "hc_new 失败");
+    if (hc_fd(c) != -1)
+        return err(2, "fd 应回读 -1");
+    if (hc_body_len(c) != 0)
+        return err(3, "空 body");
+    if (!hc_req(c))
+        return err(4, "req 应可访问");
+    hc_reset(c);
+    hc_mark_close(c);
+    hc_destroy(c);
+    hc_destroy(0);
+}
+
+test "解析/写出桩：显式失败，不假装成功" {
+    HttpConn *c = hc_new(-1, 1024);
+    Request *r = hc_req(c);
+
+    if (!r)
+        return err(1, "req");
+    if (hc_fill(c) != -1)
+        return err(2, "负 fd 应报错");
+    if (hc_parse(c) != -1)
+        return err(3, "负 fd 应报错");
+    if (hc_want_stream(c) != 0)
+        return err(4, "M0 不该看出 stream");
+    if (hc_header(c, S("Host")).len != 0)
+        return err(5, "M0 没有头可查");
+    if (hc_model(c).len != 0)
+        return err(6, "M0 没有 model");
+    if (http_status_text(200) != 200 || http_status_text(999) != 0)
+        return err(7, "status_text");
+    hc_destroy(c);
+}
+
+test "请求结构体：头数组容量是 64，字段宽度对" {
+    Request r = { 0 };
+
+    r.nhdrs = HTTP_MAX_HDRS;
+    if (r.nhdrs != 64)
+        return err(1, "HTTP_MAX_HDRS 应为 64");
+    if (sizeof(r.hdrs) / sizeof(r.hdrs[0]) != 64)
+        return err(2, "头数组元素数");
+    if (sizeof(i64) != 8)
+        return err(3, "i64");
+}

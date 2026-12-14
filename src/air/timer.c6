@@ -1,0 +1,87 @@
+/* air.timer：deadline 表 + reaper 线程（到点 shutdown(fd) 唤醒挂起的协程）。
+ *
+ * 依赖：air.base（i64）、std.core.types。
+ * 不做：不做超时策略（首字节/总超时由 air.up 决定），不发定时信号
+ *       （AGENTS §3：只允许 shutdown 唤醒）。
+ *
+ * M0：只有计数与签名；小顶堆 + reaper 线程是 M9 的活（TODO(M9)）。
+ * 约定：tmr_arm(fd, 0) 表示解除该 fd 的 deadline。
+ */
+#include <stdio.h>
+
+module air.timer;
+import air.base;
+import std.core.types;
+
+/* 槽号由 errbase.def 钉在 0x610a */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* TODO(M9): 每 worker 一个小顶堆 + 一把短锁，reaper 每 100ms 扫一次 */
+static int tmr_armed = 0;
+
+void tmr_init(void)
+{
+    tmr_armed = 0;
+}
+
+/* TODO(M9): 入堆/更新/删除；现在只维护「有多少 fd 挂着 deadline」 */
+void tmr_arm(int fd, i64 deadline_ms)
+{
+    if (fd < 0)
+        return;
+    if (deadline_ms > 0)
+        tmr_armed = tmr_armed + 1;
+    else if (tmr_armed > 0)
+        tmr_armed = tmr_armed - 1;
+}
+
+void tmr_thread_start(void)
+{
+    /* TODO(M9): spawn reaper 线程（这里是唯一允许 spawn 的地方之一） */
+}
+
+void tmr_shutdown(void)
+{
+    tmr_armed = 0;
+}
+
+int tmr_count(void)
+{
+    return tmr_armed;
+}
+
+test "arm 与解除成对，计数不会为负" {
+    tmr_init();
+    if (tmr_count() != 0)
+        return err(1, "初始应为 0");
+    tmr_arm(3, 1234);
+    tmr_arm(4, 5678);
+    if (tmr_count() != 2)
+        return err(2, "两个 deadline");
+    tmr_arm(3, 0);
+    if (tmr_count() != 1)
+        return err(3, "解除一个");
+    tmr_arm(99, 0);
+    if (tmr_count() != 0)
+        return err(4, "解除到 0 后不能为负");
+}
+
+test "非法 fd 被忽略" {
+    tmr_init();
+    tmr_arm(-1, 1000);
+    if (tmr_count() != 0)
+        return err(1, "负 fd 不该入表");
+}
+
+test "shutdown 清空全部 deadline" {
+    tmr_init();
+    tmr_arm(1, 10);
+    tmr_arm(2, 20);
+    tmr_shutdown();
+    if (tmr_count() != 0)
+        return err(1, "shutdown 后应为 0");
+}

@@ -1,0 +1,145 @@
+/* air.store：interface Store + FileStore（默认后端）。
+ *
+ * 依赖：air.base（Str/Error）、air.cfg（Cfg）、air.util（Buf）、std.core.types。
+ * 不做：Redis 细节（air.store_redis）、State 编解码（air.state_json）、业务。
+ *
+ * M0：**接口与方法签名**已冻结（DESIGN §5.4），FileStore 的读写是 M2 的活，
+ * 现在显式返回 UNSUP —— 不静默成功，免得引导流程以为已经落盘。
+ *
+ * 所有权：FileStore 里的 Str 指向 cfg 的内存（生命周期 = 进程），自己不分配；
+ * store_destroy 只做「接口对象」的收尾（M2 起才会 free RedisStore 的连接）。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.store;
+import air.base;
+import air.cfg;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x6103 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* 唯一写 State 文档的地方：load/save 是整份文档的 CAS，
+ * read_file/write_file 是 files/ 下的附件（节点心跳、用量快照）。 */
+interface Store {
+    int!error load(Buf *out, i64 *version);
+    int!error save(Str doc, i64 base_version, i64 *new_version);
+    int!error read_file(Str name, Buf *out);
+    int!error write_file(Str name, Str data);
+    int kind();      /* 0 file, 1 redis */
+    void close();
+};
+
+struct FileStore {
+    Str dir;           /* <dir>/state.json + <dir>/files/ */
+    Str state_path;
+    int kind_tag;      /* 0 */
+};
+
+/* TODO(M2): <dir>/state.json 读取；版本从文档头或 sidecar 取 */
+int!error load(FileStore *self, Buf *out, i64 *version)
+{
+    if (!self || !out || !version)
+        return err(INVAL, "store: null arg");
+    *version = 0;
+    return err(UNSUP, "FileStore.load: M2");
+}
+
+/* TODO(M2): 临时文件 + fsync + rename，`<dir>/state.lock` flock 里比版本 */
+int!error save(FileStore *self, Str doc, i64 base_version, i64 *new_version)
+{
+    if (!self || !doc.data || !new_version)
+        return err(INVAL, "store: null arg");
+    *new_version = base_version;
+    return err(UNSUP, "FileStore.save: M2");
+}
+
+/* TODO(M2): <dir>/files/<name> */
+int!error read_file(FileStore *self, Str name, Buf *out)
+{
+    if (!self || !out)
+        return err(INVAL, "store: null arg");
+    return err(UNSUP, "FileStore.read_file: M2");
+}
+
+/* TODO(M2): 同 save 的原子写 */
+int!error write_file(FileStore *self, Str name, Str data)
+{
+    if (!self || !data.data)
+        return err(INVAL, "store: null arg");
+    return err(UNSUP, "FileStore.write_file: M2");
+}
+
+int kind(FileStore *self)
+{
+    return self ? self->kind_tag : -1;
+}
+
+void close(FileStore *self)
+{
+    (void)self;
+}
+
+/* 打开后端：1 成功 / 0 失败。M0 还没有可用后端，一律 0（诚实失败）。 */
+int store_open(Cfg *cfg, Store *out)
+{
+    if (!cfg || !out)
+        return 0;
+    /* TODO(M2): 按 cfg->store_kind 建 FileStore 或 RedisStore 并做 *out = fs; */
+    return 0;
+}
+
+void store_destroy(Store *s)
+{
+    if (!s)
+        return;
+    /* TODO(M2): 按 kind 释放后端对象（M0 没有堆对象） */
+}
+
+test "FileStore 实现 Store 接口（转换点即编译期校验）" {
+    FileStore fs = { S("."), S("./state.json"), 0 };
+    Store s = fs;
+
+    if (s.kind() != 0)
+        return err(1, "file kind 应为 0");
+}
+
+test "未实现的后端显式报 UNSUP" {
+    FileStore fs = { S("."), S("./state.json"), 0 };
+    Buf b = { 0, 0, 0 };
+    i64 ver = 7;
+
+    try air.util.buf_init(&b, 0);
+    defer air.util.buf_free(&b);
+    {
+        int rc = load(&fs, &b, &ver) catch e {
+            if (e.id != UNSUP)
+                return err(1, "应该是 UNSUP");
+            return 0;
+        };
+
+        if (rc != 0)
+            return err(2, "意外成功");
+    }
+    if (ver != 0)
+        return err(3, "失败时版本应归零");
+}
+
+test "store_open 在没有后端时老实返回 0" {
+    Cfg c = { 0 };
+    Store s = { 0 };
+
+    if (store_open(&c, &s) != 0)
+        return err(1, "M0 不该有可用后端");
+}

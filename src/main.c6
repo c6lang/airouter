@@ -1,0 +1,45 @@
+/* main：解析配置 → app_run。main 里不做逻辑（见 AGENTS §2 的边界表）。
+ *
+ * 依赖：air.cfg（配置）、air.app（组装根）、air.util（日志级别）、
+ *       air.base（版本号）。
+ * 不做：不路由、不鉴权、不碰 State、不建监听 —— 那些都在模块里。
+ */
+#include <stdio.h>
+#include <string.h>
+
+/* 宏不跨 import 稳定传递，给个同值兜底（值与 src/air/base.c6 一致） */
+#ifndef AIR_VERSION
+#define AIR_VERSION "0.1.0"
+#endif
+
+import air.app;
+import air.cfg;
+import air.util;
+import std.core.types;
+
+int main(int argc, char **argv)
+{
+    Cfg cfg = { 0 };
+    int rc = 0;
+
+    rc = air.cfg.cfg_parse(argc, argv, &cfg) catch e {
+        fprintf(stderr, "airouter: 启动配置无效（error %d）\n", e.id);
+        return 2;
+    };
+    if (rc != 0)
+        return 2;
+    if (cfg.show_help) {
+        air.cfg.cfg_help();
+        return 0;
+    }
+    if (cfg.show_version) {
+        printf("airouter %s\n", AIR_VERSION);
+        return 0;
+    }
+    air.util.log_init(cfg.log_level);
+    if (cfg.check_only) {
+        printf("airouter %s: 配置 OK（State/Store 校验是 M2）\n", AIR_VERSION);
+        return 0;
+    }
+    return air.app.app_run(&cfg);
+}

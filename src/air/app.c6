@@ -1,0 +1,460 @@
+/* air.app：组装根 —— 连接循环 + 路由 switch + 优雅退出。
+ *
+ * 依赖：air.{base,cfg,util,http,auth,openai,mcp,cluster}、std.net.tcp。
+ * 不做：不含业务分支（转发在 air.openai、JSON-RPC 在 air.mcp、鉴权在
+ *       air.auth）、不做 worker 编排（M9 归 air.cluster）。
+ *
+ * M0 的最小连接循环（M5/M9 会整体替换）：
+ *   - 单线程，一条连接只处理一个请求，响应带 `Connection: close` 后关闭；
+ *     keep-alive / pipelining 是 M5 的活；
+ *   - 读：await c6_io(fd, READ) 之后才 read（fd 是 O_NONBLOCK，read 不会阻塞）；
+ *     写：send(MSG_NOSIGNAL)，只有 EAGAIN 才 await 可写（同 bench_c6 的取舍，
+ *     但**不用**内联汇编与裸 syscall —— release 必须能过 C99 后端）；
+ *   - `/healthz` 由本文件直接回 200 {"ok":true}：运维探针不能依赖任何桩，
+ *     也不该在排空时被业务逻辑带偏（M9 会挪到 air.cluster.h_health）；
+ *   - 其余路径按 path switch 调各 handler 桩，handler 返回 <0 → 501 JSON。
+ *
+ * 为什么监听在这里而不是 cluster_run：cluster 要调 app_serve_conn，app 要调
+ * cluster 的 handler，双向 import 是编译错误。M9 的解法是把连接循环搬进
+ * cluster（cluster 反向 import air.app，main 直接调 cluster_run）。
+ */
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+
+module air.app;
+import air.auth;
+import air.base;
+import air.cfg;
+import air.cluster;
+import air.http;
+import air.mcp;
+import air.openai;
+import air.util;
+import std.core.types;
+import std.net.tcp;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+/* 静态 JSON（NUL 结尾但让 Str 不含它） */
+#define APP_JSON(arr) ((Str){ (char *)(arr), (int)(sizeof(arr) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x6110 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+static const char APP_OK[] = "{\"ok\":true}";
+static const char APP_404[] = "{\"error\":{\"message\":\"not found\","
+                             "\"type\":\"invalid_request_error\"}}";
+static const char APP_400[] = "{\"error\":{\"message\":\"bad request\","
+                             "\"type\":\"invalid_request_error\"}}";
+static const char APP_431[] = "{\"error\":{\"message\":\"headers too large\","
+                             "\"type\":\"invalid_request_error\"}}";
+static const char APP_501[] = "{\"error\":{\"message\":\"not implemented\","
+                             "\"type\":\"not_implemented\"}}";
+
+static const char *app_reason(int status)
+{
+    switch (status) {
+    case 200:
+        return "OK";
+    case 400:
+        return "Bad Request";
+    case 401:
+        return "Unauthorized";
+    case 404:
+        return "Not Found";
+    case 413:
+        return "Payload Too Large";
+    case 431:
+        return "Request Header Fields Too Large";
+    case 501:
+        return "Not Implemented";
+    case 503:
+        return "Service Unavailable";
+    default:
+        return "Error";
+    }
+}
+
+/* 写满 n 字节；只有 EAGAIN/部分写才 await 可写 */
+static async int app_write_all(int fd, const char *p, int n)
+{
+    int off = 0;
+
+    while (off < n) {
+        long w = (long)send(fd, p + off, (usize)(n - off), MSG_NOSIGNAL);
+
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                return -1;
+            w = 0;
+        }
+        off += (int)w;
+        if (off < n) {
+            int rev = await c6_io(fd, C6_CO_EV_WRITE);
+
+            if (rev <= 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+/* 定长 JSON 响应（Content-Length 明确 + Connection: close） */
+static async int app_reply_json(int fd, int status, Str body)
+{
+    char head[256] = { 0 };
+    int hn = snprintf(head, sizeof head,
+                      "HTTP/1.1 %d %s\r\n"
+                      "Content-Type: application/json\r\n"
+                      "Content-Length: %d\r\n"
+                      "Connection: close\r\n"
+                      "\r\n",
+                      status, app_reason(status), body.len);
+    int rc = 0;
+
+    if (hn <= 0 || hn >= (int)sizeof head)
+        return -1;
+    rc = await app_write_all(fd, head, hn);
+    if (rc != 0)
+        return -1;
+    if (body.len > 0)
+        return await app_write_all(fd, body.data, body.len);
+    return 0;
+}
+
+/* 请求头结束下标（\r\n\r\n 之后），没有 -1 */
+static int app_find_head(const char *b, int n)
+{
+    int i = 3;
+
+    for (i = 3; i < n; i++)
+        if (b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n'
+            && b[i - 3] == '\r')
+            return i + 1;
+    return -1;
+}
+
+/* 请求行：method SP target SP version */
+static int app_parse_line(char *b, int n, Str *method, Str *target)
+{
+    int i = 0;
+    int a = 0;
+    int t = 0;
+
+    while (i < n && (b[i] == '\r' || b[i] == '\n'))
+        i++;
+    a = i;
+    while (i < n && b[i] != ' ')
+        i++;
+    if (i >= n || i == a)
+        return -1;
+    *method = (Str){ b + a, i - a };
+    i++;
+    t = i;
+    while (i < n && b[i] != ' ' && b[i] != '\r' && b[i] != '\n')
+        i++;
+    if (i == t)
+        return -1;
+    *target = (Str){ b + t, i - t };
+    return 0;
+}
+
+/* 头里的 Content-Length；没有/非法 -1 */
+static int app_content_length(const char *b, int n)
+{
+    int i = 0;
+
+    while (i < n) {
+        int e = i;
+        Str name = S("content-length:");
+
+        while (e < n && b[e] != '\n')
+            e++;
+        if (e - i > name.len
+            && air.util.str_ieq((Str){ (char *)b + i, name.len }, name)) {
+            Str v = air.util.str_trim(
+                (Str){ (char *)b + i + name.len, e - i - name.len });
+            int ok = 0;
+            int cl = air.util.str_to_i64(v, &ok);
+
+            if (ok && cl >= 0)
+                return cl;
+            return -1;
+        }
+        i = e + 1;
+    }
+    return -1;
+}
+
+/* target 去掉 ?query */
+static Str app_path_of(Str target)
+{
+    int q = air.util.str_find_from(target, S("?"), 0);
+
+    if (q < 0)
+        return target;
+    return (Str){ target.data, q };
+}
+
+/* 路由 switch：M0 全是桩，handler 自己写响应是 M5/M7/M8 的事 */
+static async int app_route(int fd, Str path)
+{
+    int rc = -1;
+
+    if (air.util.str_eq(path, S("/healthz")))
+        return await app_reply_json(fd, 200, APP_JSON(APP_OK));
+    if (air.util.str_eq(path, S("/readyz")))
+        rc = await air.cluster.h_ready(0);
+    else if (air.util.str_eq(path, S("/metrics")))
+        rc = await air.cluster.h_metrics(0);
+    else if (air.util.str_eq(path, S("/version")))
+        rc = await air.cluster.h_version(0);
+    else if (air.util.str_eq(path, S("/auth/login")))
+        rc = await air.auth.h_login(0);
+    else if (air.util.str_eq(path, S("/mcp")))
+        rc = await air.mcp.h_mcp(0);
+    else if (air.util.str_eq(path, S("/admin/mcp")))
+        rc = await air.mcp.h_admin_mcp(0);
+    else if (air.util.str_eq(path, S("/v1/chat/completions")))
+        rc = await air.openai.h_chat(0);
+    else if (air.util.str_eq(path, S("/v1/responses")))
+        rc = await air.openai.h_responses(0);
+    else if (air.util.str_eq(path, S("/v1/models")))
+        rc = await air.openai.h_models(0);
+    else
+        return await app_reply_json(fd, 404, APP_JSON(APP_404));
+    if (rc < 0)
+        return await app_reply_json(fd, 501, APP_JSON(APP_501));
+    return 0;
+}
+
+/* 一个连接一个请求：读头 → （可选）吃掉请求体 → 路由 → 关闭 */
+async int app_serve_conn(void *arg)
+{
+    int fd = (int)(long)arg;
+    char buf[AIR_MAX_HEAD] = { 0 };
+    int len = 0;
+    int head = -1;
+    int cl = -1;
+    Str method = S("");
+    Str target = S("");
+    int rc = 0;
+
+    if (fd < 0)
+        return -1;
+    for (;;) {
+        int rev = 0;
+        long n = 0;
+
+        head = app_find_head(buf, len);
+        if (head >= 0)
+            break;
+        if (len >= AIR_MAX_HEAD) {
+            rc = await app_reply_json(fd, 431, APP_JSON(APP_431));
+            close(fd);
+            return rc;
+        }
+        rev = await c6_io(fd, C6_CO_EV_READ);
+        if (rev <= 0) {
+            close(fd);
+            return 0;
+        }
+        n = (long)read(fd, buf + len, (usize)(AIR_MAX_HEAD - len));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
+            close(fd);
+            return 0;
+        }
+        len += (int)n;
+    }
+    /* 请求体：只有确定长度且不超过 64 KiB 才等它到齐（M5 起支持 16 MiB） */
+    cl = app_content_length(buf, head);
+    if (cl > 0 && cl <= 65536) {
+        while (len - head < cl) {
+            int rev = 0;
+            long n = 0;
+
+            if (len >= AIR_MAX_HEAD)
+                break;
+            rev = await c6_io(fd, C6_CO_EV_READ);
+            if (rev <= 0)
+                break;
+            n = (long)read(fd, buf + len, (usize)(AIR_MAX_HEAD - len));
+            if (n <= 0)
+                break;
+            len += (int)n;
+        }
+    }
+    if (app_parse_line(buf, head, &method, &target) != 0) {
+        rc = await app_reply_json(fd, 400, APP_JSON(APP_400));
+        close(fd);
+        return rc;
+    }
+    rc = await app_route(fd, app_path_of(target));
+    close(fd);
+    return rc;
+}
+
+static int app_set_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+
+    if (fl < 0)
+        return -1;
+    if (fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0)
+        return -1;
+    return 0;
+}
+
+/* 一次就绪把 backlog 拿空，再回去等监听 fd（同 bench_c6） */
+static async int app_accept_loop(int lfd)
+{
+    for (;;) {
+        int rev = await c6_io(lfd, C6_CO_EV_READ);
+
+        if (rev <= 0)
+            return -1;
+        for (;;) {
+            int fd = accept(lfd, (struct sockaddr *)0, (socklen_t *)0);
+            int one = 1;
+
+            if (fd < 0)
+                break;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one,
+                       (socklen_t)sizeof one);
+            app_set_nonblock(fd);
+            co app_serve_conn((void *)(long)fd);
+        }
+    }
+}
+
+/* "host:port" -> 监听 fd（非阻塞）。启动期调用一次，允许阻塞解析。 */
+static int app_listen(Str addr, int backlog)
+{
+    char host[64] = { 0 };
+    int port = 0;
+    int colon = -1;
+    int i = 0;
+    int ok = 0;
+    Tcp t = { -1 };
+
+    colon = air.util.str_find_from(addr, S(":"), 0);
+    if (colon > 0 && colon < 63) {
+        for (i = 0; i < colon; i++)
+            host[i] = addr.data[i];
+        host[i] = 0;
+        port = air.util.str_to_i64(
+            (Str){ addr.data + colon + 1, addr.len - colon - 1 }, &ok);
+        if (!ok)
+            port = 0;
+    } else {
+        for (i = 0; i < addr.len && i < 63; i++)
+            host[i] = addr.data[i];
+        host[i] = 0;
+    }
+    if (port <= 0)
+        return -1;
+    t = tcp_listen(host[0] ? host : (const char *)0, port, backlog);
+    if (!t.ok())
+        return -1;
+    if (app_set_nonblock(t.fd) != 0) {
+        t.close_socket();
+        return -1;
+    }
+    return t.fd;
+}
+
+int app_run(Cfg *cfg)
+{
+    char addr[128] = { 0 };
+    int lfd = 0;
+    int i = 0;
+
+    if (!cfg)
+        return 1;
+    lfd = app_listen(cfg->listen, cfg->backlog);
+    if (lfd < 0) {
+        fprintf(stderr, "airouter: listen 失败（--listen 无效或端口被占用）\n");
+        return 1;
+    }
+    for (i = 0; i < cfg->listen.len && i < 127; i++)
+        addr[i] = cfg->listen.data[i];
+    addr[i] = 0;
+    printf("airouter %s listening on %s (M0: 单线程/一连接一请求)\n",
+           AIR_VERSION, addr);
+    fflush(stdout);
+    co app_accept_loop(lfd);
+    for (;;)
+        __c6_co_run();
+    return 0;
+}
+
+test "请求头边界：CRLFCRLF 之后的下标" {
+    char req[32] = "GET /x HTTP/1.1\r\n\r\n";
+    int n = (int)strlen(req);
+
+    if (app_find_head(req, n) != n)
+        return err(1, "头结束下标应为整段长度");
+    if (app_find_head(req, n - 1) != -1)
+        return err(2, "半截头不该算完整");
+    if (!air.util.str_eq(APP_JSON(APP_OK), S("{\"ok\":true}")))
+        return err(3, "常量形状");
+}
+
+test "请求行解析：method 与 target（含 query）" {
+    char req[64] = "POST /v1/chat/completions?x=1 HTTP/1.1\r\n";
+    int n = (int)strlen(req);
+    Str m = S("");
+    Str t = S("");
+
+    if (app_parse_line(req, n, &m, &t) != 0)
+        return err(1, "解析失败");
+    if (!air.util.str_eq(m, S("POST")))
+        return err(2, "method");
+    if (!air.util.str_eq(app_path_of(t), S("/v1/chat/completions")))
+        return err(3, "path 该去掉 query");
+    if (app_parse_line(req, 3, &m, &t) == 0)
+        return err(4, "半截请求行必须失败");
+}
+
+test "Content-Length：认出 12，缺失给 -1" {
+    char with[48] = "POST / HTTP/1.1\r\nContent-Length: 12\r\n\r\n";
+    char without[32] = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    int n1 = (int)strlen(with);
+    int n2 = (int)strlen(without);
+
+    if (app_content_length(with, n1) != 12)
+        return err(1, "应认出 12");
+    if (app_content_length(without, n2) != -1)
+        return err(2, "没有 CL 应给 -1");
+}
+
+test "状态原因短语覆盖本项目会发的码" {
+    if (strcmp(app_reason(200), "OK") != 0)
+        return err(1, "200");
+    if (strcmp(app_reason(501), "Not Implemented") != 0)
+        return err(2, "501");
+    if (strcmp(app_reason(599), "Error") != 0)
+        return err(3, "未知码");
+}
