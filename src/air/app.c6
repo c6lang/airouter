@@ -468,7 +468,21 @@ static async int app_read_req(void *hp)
     }
 }
 
-/* 请求体上限：优先 State 快照的 lim.max_request_bytes，取不到用启动配置。
+/* 取两者较小值：CLI 是进程级硬上限（读 State 前就生效），admin.limits.set
+ * 可把 State 上限调得更低但不能突破进程上限；这满足 CONFIG
+ * `--max-request-bytes` 覆盖同名的契约。State 取不到/≤0 退回 cfg；都 ≤0 用默认。 */
+static i64 app_body_limit_pick(i64 cfg, i64 st)
+{
+    i64 v = st;
+
+    if (v <= 0)
+        v = cfg;
+    if (cfg > 0 && cfg < v)
+        v = cfg;
+    return v > 0 ? v : APP_MAX_BODY_DEFAULT;
+}
+
+/* 请求体上限：启动配置与 State 快照 lim.max_request_bytes 取较小值。
  * state_acquire/release 是同步段，绝不跨 await 持有引用（否则旧快照泄漏）。 */
 static i64 app_max_body(void)
 {
@@ -478,9 +492,7 @@ static i64 app_max_body(void)
     if (r.st)
         v = r.st->lim.max_request_bytes;
     air.state.state_release(r);
-    if (v <= 0)
-        v = app_cfg_max_body;
-    return v > 0 ? v : APP_MAX_BODY_DEFAULT;
+    return app_body_limit_pick(app_cfg_max_body, v);
 }
 
 /* 超限：回 503（OpenAI 形状）再关，拒绝路径不占常驻连接状态与计数额度 */
@@ -614,8 +626,8 @@ int app_run(Cfg *cfg)
         fprintf(stderr, "airouter: listen 失败（--listen 无效或端口被占用）\n");
         return 1;
     }
-    /* 启动期写入连接/请求体上限，之后只读；State 可用时 app_max_body 优先取
-     * State.lim.max_request_bytes，取不到才用这里的 cfg 值。 */
+    /* 启动期写入连接/请求体上限，之后只读；app_max_body 取这里 cfg 与
+     * State.lim.max_request_bytes 的较小值（CLI 为进程级硬上限）。 */
     app_max_conns = cfg->max_conns;
     app_cfg_max_body = cfg->max_request_bytes;
     for (i = 0; i < cfg->listen.len && i < 127; i++)
@@ -697,6 +709,17 @@ test "解析错误映射：hc_err 1/2/3/4 → 400/431/413/501" {
         return err(6, "413 code");
     if (!air.util.str_eq(app_parse_err_code(400), S("malformed_request")))
         return err(7, "未映射 code 兜底");
+}
+
+test "请求体上限：cfg 与 State 取较小值，两边都无效则兜底默认" {
+    if (app_body_limit_pick(1048576, 16777216) != 1048576)
+        return err(1, "CLI 1 MiB 应压过 State 16 MiB");
+    if (app_body_limit_pick(16777216, 524288) != 524288)
+        return err(2, "State 更低时应取 State");
+    if (app_body_limit_pick(8192, 0) != 8192)
+        return err(3, "State 未设时退回 cfg");
+    if (app_body_limit_pick(0, -1) != APP_MAX_BODY_DEFAULT)
+        return err(4, "两边都 <=0 用默认兜底");
 }
 
 test "读循环状态机：hc_fill 返回 -2（EAGAIN）后继续等" {

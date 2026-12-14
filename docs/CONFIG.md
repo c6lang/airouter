@@ -24,7 +24,7 @@
 | `--redis-db N` | `AIR_REDIS_DB` | `0` | Redis SELECT |
 | `--node-id ID` | `AIR_NODE_ID` | `hostname-pid` | 集群心跳/用量快照标识 |
 | `--log-level L` | `AIR_LOG_LEVEL` | `info` | `error|warn|info|debug` |
-| `--max-request-bytes N` | `AIR_MAX_REQUEST_BYTES` | `16777216` | 覆盖 State 的同名上限（启动期生效，用于读 State 前的大请求保护） |
+| `--max-request-bytes N` | `AIR_MAX_REQUEST_BYTES` | `16777216` | 取与 State 的同名上限的较小值（CLI 为进程级硬上限，启动期在读 State 前生效） |
 | `--state-poll-ms N` | `AIR_STATE_POLL_MS` | `2000` | State 版本轮询间隔 |
 | `--usage-flush-ms N` | `AIR_USAGE_FLUSH_MS` | `10000` | 用量快照落盘间隔 |
 | `--admin-email E` | `AIR_BOOT_EMAIL` | `admin@local` | **仅首次引导**的超管 email |

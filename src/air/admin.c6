@@ -1,16 +1,6 @@
-/* air.admin：用户/密钥/供应商/模型/绑定的变更 —— State 的唯一写路径。
- *
- * 依赖：air.base、air.state（state_mutable/state_commit）、air.auth（口令摘要）、
- *       air.util（Buf/JSON 转义）、air.store（CAS 背后的后端）。
- * 不做：不做 JSON-RPC（air.mcp）、不做 HTTP handler（h_mcp 在 air.mcp，
- *       协议层拥有入口；admin 只导出下面这些变更函数，避免环形 import）。
- *
- * 统一流程（DESIGN §6.3）：state_mutable() 克隆 → 改 → state_commit()（CAS）
- * → 失败按 CONFLICT 上抛（上层重试一次）→ 每个写操作追加一条审计。
- *
- * M0：全部是桩，显式返回 UNSUP（TODO(M8)）。参数校验先做「空/越界」这一层，
- * 因为它不需要 State，M8 会保留。
- */
+/* air.admin：用户/密钥/供应商/模型/绑定/限额的变更 + 管理面读侧 —— State 的唯一
+ * 写路径：state_mutable 克隆 → 改 → state_commit(CAS)，撞 CONFLICT 重放一次，失败
+ * 不留半份快照。明文 secret 只进 State / 一次性 Buf，不进日志/审计/列表。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,228 +12,1188 @@ import air.cfg;
 import air.state;
 import air.store;
 import air.util;
+import std.core.atomic;
+import std.core.mem;
 import std.core.types;
+import std.data.json;
+import std.encoding.random;
+import std.encoding.sha256;
+import air.reg;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+#define ADM_DUP(st, s) air.state.state_dup(&(st)->arena, (s))
 
 typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x610d */
 enum Error {
-    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
-    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
-    EXPIRED = 10, STATE = 11
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4, CONFLICT = 5,
+    UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9, EXPIRED = 10, STATE = 11
 };
+
+/* 边界（CONFIG §2.3..§2.6 / docs/MCP.md §3.2） */
+#define ADM_KEY_MAX      32          /* 每用户 API key 上限 */
+#define ADM_KEY_LEN      39          /* sk-air- + 32 hex */
+#define ADM_KEY_PREFIX   15          /* sk-air- + 8 hex */
+#define ADM_AUDIT_SLOTS  4096
+#define ADM_AUDIT_DEF    100
+
+/* 读侧动作号：顺序与 air.opreg enum Act 尾部（A_KEY_LIST 起）逐项对齐（传偏移） */
+enum AdmRead {
+    AR_KEY_LIST = 0, AR_USER_KEY_LIST, AR_USER_LIST, AR_MODEL_LIST,
+    AR_PROVIDER_LIST, AR_LIMITS_GET, AR_LIMITS_SET
+};
+
+/* 审计环（4096 条定长环，四段截断：宁可丢尾部，也不让一条超长记录吃掉整个环） */
+typedef struct {
+    i64 ts; int used, alen, clen, tlen, dlen;
+    char actor[96], action[64], target[128], detail[192];
+} AdmAudit;
+static AdmAudit adm_ring[ADM_AUDIT_SLOTS];
+static int adm_ring_n = 0;           /* 累计写入条数（槽位 = n % SLOTS） */
+static SpinLock adm_ring_gate;
+
+/* ---- 小工具 --------------------------------------------------------- */
+
+/* 跨模块比较错误码：id = (area<<27)|(slot<<12)|code，低 12 位是模块内枚举值 */
+static int adm_ecode_is(int id, int code)
+{
+    return (id & 0xfff) == (code & 0xfff);
+}
+
+/* T!error 的 msg 是 const char *（可能指向别人的静态缓冲），跨重试要自己留一份 */
+static char adm_msg[192];
+
+static int adm_fail(int id, const char *msg)
+{
+    int n = 0;
+    if (msg) while (msg[n] && n < 191) { adm_msg[n] = msg[n]; n++; }
+    adm_msg[n] = 0;
+    return id;
+}
 
 /* 角色白名单：admin 能建 user/admin，superadmin 才能建 superadmin（调用方判定） */
 static int admin_role_ok(StrS role)
 {
     int r = air.base.role_parse(role);
-
     return r == ROLE_USER || r == ROLE_ADMIN || r == ROLE_SUPERADMIN;
 }
 
 /* 口令策略（DESIGN §7.1）：8..128 字节、非空、不许等于 email */
 static int admin_pwd_ok(StrS email, StrS pwd)
 {
-    if (pwd.len < 8 || pwd.len > 128)
-        return 0;
-    if (air.util.str_eq(pwd, email))
-        return 0;
+    return pwd.len >= 8 && pwd.len <= 128 && !air.util.str_eq(pwd, email);
+}
+
+/* email 形状（CONFIG §2.3）：3..254 字节、恰好一个 '@'、两段非空、无空白/控制 */
+static int adm_email_ok(StrS s)
+{
+    int at = -1, i = 0;
+    for (i = 0; i < s.len; i++) {
+        char c = s.data[i];
+        if (c <= 0x20 || c == 0x7f || (c == '@' && at >= 0)) return 0;
+        if (c == '@') at = i;
+    }
+    return s.len >= 3 && s.len <= 254 && at > 0 && at + 1 < s.len;
+}
+
+/* 上游地址必须 http(s):// 且主机非空；provider id 只许 [a-z0-9._-]{1,64}（§2.5） */
+static int adm_url_ok(StrS s)
+{
+    if (!s.data) return 0;
+    if (air.util.str_prefix(s, S("https://"))) return s.len > 8;
+    return air.util.str_prefix(s, S("http://")) && s.len > 7;
+}
+
+static int adm_pid_ok(StrS s)
+{
+    int i = 0;
+    if (s.len <= 0 || s.len > 64 || !s.data) return 0;
+    for (i = 0; i < s.len; i++) {
+        char c = s.data[i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) continue;
+        if (c != '.' && c != '_' && c != '-') return 0;
+    }
     return 1;
 }
 
+/* ---- JSON 写出器（另起一套而不是借 air.opreg 的 JBuf：反向 import 会成环） ---- */
+static int adm_raw(Buf *b, const char *p, int n)
+{
+    air.util.buf_put(b, p, n) catch e { return 1; };
+    return 0;
+}
+
+static int adm_w(Buf *b, StrS s) { return adm_raw(b, s.data, s.len); }
+static int adm_wb(Buf *b, int v) { return adm_w(b, v ? S("true") : S("false")); }
+
+static int adm_wi(Buf *b, i64 v)
+{
+    const char *z = f"{v}";
+    return adm_raw(b, z, (int)strlen(z));
+}
+
+static int adm_esc(Buf *b, StrS s)
+{
+    char esc[4096] = { 0 };
+    int n = air.util.json_escape_into(s, esc, (int)sizeof esc);
+    return n < 0 ? 1 : adm_raw(b, esc, n);
+}
+
+static int adm_wj(Buf *b, StrS s)
+{
+    return adm_w(b, S("\"")) | adm_esc(b, s) | adm_w(b, S("\""));
+}
+
+/* `,"key":"值"`：控制面的字符串值全走这个（转义 + 引号） */
+static int adm_wkv(Buf *b, char *key, StrS val)
+{
+    int bad = adm_w(b, S(",\"")) | adm_raw(b, key, (int)strlen(key));
+    bad |= adm_w(b, S("\":\""));
+    return bad | adm_esc(b, val) | adm_w(b, S("\""));
+}
+
+/* 扁平整数参数：找 `"key":` 后紧跟的十进制。控制面的 args 是扁平对象（唯一嵌套
+ * 是 headers，那里没这些键），所以第一处命中就是顶层；缺失/类型不符回 def。 */
+static i64 adm_js_num(StrS body, StrS key, i64 def)
+{
+    char pat[96] = { 0 };
+    int n = 0, i = 0, neg = 0; i64 v = 0;
+    if (!body.data || body.len <= 0 || key.len <= 0) return def;
+    n = snprintf(pat, (usize)sizeof pat, "\"%.*s\":", key.len, key.data);
+    if (n <= 0 || n >= (int)sizeof pat) return def;
+    i = air.util.str_find_from(body, (StrS){ pat, n }, 0);
+    if (i < 0) return def;
+    i += n;
+    while (i < body.len && (body.data[i] == ' ' || body.data[i] == '\t')) i++;
+    if (i < body.len && body.data[i] == '-') { neg = 1; i++; }
+    if (i >= body.len || body.data[i] < '0' || body.data[i] > '9') return def;
+    for (; i < body.len && body.data[i] >= '0' && body.data[i] <= '9'; i++) {
+        if (v > 922337203685477580ll) return def;   /* 不让 i64 溢出 */
+        v = v * 10 + (i64)(body.data[i] - '0');
+    }
+    return neg ? -v : v;
+}
+
+static StrS adm_fs(Json *o, char *key)
+{
+    Json *v = o->get(key);
+    return (v && v->kind == JSTR) ? v->s.s : S("");
+}
+
+static i64 adm_fi(Json *o, char *key, i64 def)
+{
+    Json *v = o->get(key);
+    int ok = 0; i64 x = 0;
+    if (!v || v->kind != JNUM) return def;
+    x = air.util.str_to_i64(v->raw.s, &ok);
+    return ok ? x : (i64)v->num;
+}
+
+static int adm_fb(Json *o, char *key, int def)
+{
+    Json *v = o->get(key);
+    if (!v || (v->kind != JBOOL && v->kind != JNUM)) return def;
+    return v->kind == JBOOL ? (v->b ? 1 : 0) : (((i64)v->num) != 0);
+}
+
+/* ---- arena 数组助手：快照 arena 不能回收单块，追加/删除都是新建一块 +
+ * memcpy + 换指针；放不下给 0，调用方丢弃整份克隆体（绝不留半份状态）。 */
+static void *adm_arr(Arena *a, int n, int elem)
+{
+    if (!a || n <= 0 || elem <= 0 || n > (1 << 22) / elem) return 0;
+    return a->alloc(n * elem, 8);
+}
+
+/* 尾部追加一行：新数组换进 *slot、*n 自增，返回新行（未初始化）；失败 0 */
+static void *adm_push(Arena *a, void **slot, int *n, int elem)
+{
+    int i = (slot && n) ? *n : 0; void *np = 0;
+    if (!a || !slot || !n || i < 0 || elem <= 0) return 0;
+    np = adm_arr(a, i + 1, elem); if (!np) return 0;
+    if (i > 0 && *slot) memcpy(np, *slot, (usize)i * (usize)elem);
+    *slot = np; *n = i + 1;
+    return (char *)np + (usize)i * (usize)elem;
+}
+
+/* 去掉第 idx 行：搬到新数组，旧数组只丢引用 */
+static int adm_drop(Arena *a, void **arr, int *n, int idx, int elem)
+{
+    char *old = 0, *np = 0; int i = 0, j = 0;
+    if (!a || !arr || !n || elem <= 0 || idx < 0 || idx >= *n) return 0;
+    old = (char *)*arr;
+    if (*n > 1) {
+        np = (char *)adm_arr(a, *n - 1, elem);
+        if (!np) return 0;
+        for (i = 0; i < *n; i++) if (i != idx)
+            memcpy(np + (usize)(j++) * (usize)elem,
+                   old + (usize)i * (usize)elem, (usize)elem);
+    }
+    *arr = np; *n -= 1;
+    return 1;
+}
+
+/* ---- 写事务：13 种写操作骨架一样（克隆 → 改 → CAS），用 kind + 槽位描述 ---- */
+enum AdmKind {
+    AK_NONE = 0, AK_USER_ADD, AK_USER_UPD, AK_USER_DEL, AK_USER_PWD,
+    AK_KEY_ADD, AK_KEY_DEL, AK_PROV_UP, AK_PROV_DEL, AK_MODEL_UP,
+    AK_MODEL_DEL, AK_BIND, AK_UNBIND, AK_LIMITS };
+
+typedef struct AdmOp AdmOp;
+
+struct AdmOp {
+    int kind;
+    StrS s1, s2, s3, s4;
+    i64 n1, n2; int i1;
+    Buf *buf;      /* key.create 的明文出口 */
+    i64 *out;      /* 新建的 uid / key id */
+};
+static StrS adm_dupn(State *st, const char *p, int n)
+{
+    return air.state.state_dup(&st->arena, (StrS){ (char *)p, n });
+}
+
+static int!error adm_apply(State *st, AdmOp *o);
+
+/* 一次尝试：克隆 → 改 → CAS。返回 0 或错误码，消息留在 adm_msg。 */
+static int adm_once(AdmOp *o)
+{
+    State *next = air.state.state_mutable(); int rc = 0;
+    if (!next) return adm_fail(NOMEM, "admin: 快照克隆失败");
+    rc = adm_apply(next, o) catch e {
+        air.state.state_free(next);
+        return adm_fail(e.id, e.msg);
+    };
+    if (rc != 0) { air.state.state_free(next); return rc; }
+    return air.state.state_commit(next) catch e { return adm_fail(e.id, e.msg); };
+}
+
+/* 写事务：撞 CONFLICT 重放一次（重新克隆、重放变更），两次都撞才上抛。没 boot 过
+ * 快照就克隆不出来，报 STATE 比报 NOMEM 有指向性。 */
+static int!error adm_txn(AdmOp *o)
+{
+    StateRef r = air.state.state_acquire(); int rc = 0;
+    if (!r.st) return err(STATE, "admin: 还没 state_boot");
+    air.state.state_release(r);
+    rc = adm_once(o); if (adm_ecode_is(rc, CONFLICT)) rc = adm_once(o);
+    if (rc != 0) return err(rc, adm_msg);
+    return 0;
+}
+
+/* 最后一个 enabled 超管：删/停它会让人再也改不了配置（validate 也会拒，但 DENIED
+ * 比 PARSE 更能指向原因） */
+static int adm_last_super(State *st, User *u)
+{
+    int i = 0, n = 0;
+    if (!u || !u->enabled) return 0;
+    if (air.base.role_parse(u->role) != ROLE_SUPERADMIN) return 0;
+    for (i = 0; i < st->nusers; i++) if (st->users[i].enabled
+        && air.base.role_parse(st->users[i].role) == ROLE_SUPERADMIN) n++;
+    return n <= 1;
+}
+
+/* ---- 用户 ----------------------------------------------------------- */
+
+static int!error adm_user_add(State *st, AdmOp *o)
+{
+    User *u = 0; int i = 0; i64 uid = 1;
+    char alt[40] = { 0 }, md5[40] = { 0 };
+    if (air.state.state_find_user(st, o->s1) >= 0) return err(CONFLICT, "已存在");
+    if (!adm_email_ok(o->s1) || o->s2.len > 64 || o->n1 < 0)
+        return err(INVAL, "email/name/quota");
+    for (i = 0; i < st->nusers; i++)   /* 单调 uid：现有最大 + 1（引导超管占 1） */
+        if (st->users[i].uid >= uid) uid = st->users[i].uid + 1;
+    /* 每用户盐：16 字节随机 hex（32 字符）；摘要 = md5(alt||pwd)（DESIGN §7.1） */
+    if (!std.encoding.random.rand_hex(alt, 16)) return err(IO, "无随机源");
+    try air.auth.auth_md5_hex((StrS){ alt, 32 }, o->s4, md5);
+    u = (User *)adm_push(&st->arena, (void **)&st->users, &st->nusers,
+                         (int)sizeof(User));
+    if (!u) return err(NOMEM, "admin: users 放不下");
+    memset(u, 0, sizeof *u);
+    u->uid = uid; u->enabled = 1; u->quota_micro = o->n1; u->note = S("");
+    u->created_ms = air.base.air_now_ms();
+    u->email = ADM_DUP(st, o->s1); u->name = ADM_DUP(st, o->s2);
+    u->role = ADM_DUP(st, o->s3);
+    u->pwd_alt = adm_dupn(st, alt, 32); u->pwd_md5 = adm_dupn(st, md5, 32);
+    if (!u->email.data || !u->role.data || !u->pwd_alt.data || !u->pwd_md5.data)
+        return err(NOMEM, "满");
+    try air.state.state_reindex(st);
+    if (o->out) *o->out = uid;
+    return 0;
+}
+
+/* 三态：n1 < 0 = quota 不变（args 没传），>= 0 = 设为该值；i1 < 0 = enabled 不变；
+ * role/note 空串同样表示「不变」。 */
+static int!error adm_user_upd(State *st, AdmOp *o)
+{
+    int idx = air.state.state_find_user(st, o->s1);
+    User *u = air.state.state_user(st, idx);
+    if (!u) return err(NOTFOUND, "admin: 用户不存在");
+    if (o->s3.len > 256) return err(INVAL, "admin: note 太长");
+    if (o->n1 >= 0) u->quota_micro = o->n1;
+    if (o->s2.len > 0) u->role = ADM_DUP(st, o->s2);
+    if (o->s3.len > 0) u->note = ADM_DUP(st, o->s3);
+    if (o->i1 == 0 && adm_last_super(st, u)) return err(DENIED, "admin: 末超管");
+    if (o->i1 >= 0) u->enabled = o->i1 ? 1 : 0;
+    /* 空串的 state_dup 合法地给 data=0，只对「这次传了的字段」要求拷贝成功 */
+    if ((o->s2.len > 0 && !u->role.data) || (o->s3.len > 0 && !u->note.data))
+        return err(NOMEM, "admin: arena 放不下");
+    return 0;
+}
+
+static int!error adm_user_del(State *st, AdmOp *o)
+{
+    int idx = air.state.state_find_user(st, o->s1);
+    User *u = air.state.state_user(st, idx); int i = 0;
+    if (!u) return err(NOTFOUND, "admin: 用户不存在");
+    if (adm_last_super(st, u)) return err(DENIED, "admin: 不能删掉最后一个超管");
+    if (!adm_drop(&st->arena, (void **)&st->users, &st->nusers, idx,
+                  (int)sizeof(User))) return err(NOMEM, "admin: users 放不下");
+    /* 名下的 key 一并吊销：email 是归属键，留着就是孤儿行（validate 也会拒） */
+    for (i = st->nkeys - 1; i >= 0; i--) {
+        if (air.util.str_eq(st->keys[i].email, o->s1) && !adm_drop(&st->arena,
+                (void **)&st->keys, &st->nkeys, i, (int)sizeof(ApiKey)))
+            return err(NOMEM, "admin: keys 放不下");
+    }
+    try air.state.state_reindex(st);
+    return 0;
+}
+
+/* 重置口令：换盐 + 换摘要（同一个口令两次重置也不该得到同样的摘要） */
+static int!error adm_user_pwd(State *st, AdmOp *o)
+{
+    int idx = air.state.state_find_user(st, o->s1);
+    User *u = air.state.state_user(st, idx);
+    char alt[40] = { 0 }, md5[40] = { 0 };
+    if (!u) return err(NOTFOUND, "admin: 用户不存在");
+    if (!std.encoding.random.rand_hex(alt, 16)) return err(IO, "admin: 无随机源");
+    try air.auth.auth_md5_hex((StrS){ alt, 32 }, o->s2, md5);
+    u->pwd_alt = adm_dupn(st, alt, 32); u->pwd_md5 = adm_dupn(st, md5, 32);
+    if (!u->pwd_alt.data || !u->pwd_md5.data) return err(NOMEM, "admin: 满");
+    return 0;
+}
+
+/* ---- 密钥：secret = "sk-air-"+32hex，prefix = 前 15 字节，sha256 = 整串 hex64 ---- */
+static int!error adm_key_add(State *st, AdmOp *o)
+{
+    ApiKey *k = 0; int owned = 0, i = 0; i64 kid = 1;
+    char sec[ADM_KEY_LEN + 1] = { 0 }, sha[65] = { 0 }, hex[40] = { 0 };
+    if (air.state.state_find_user(st, o->s1) < 0) return err(NOTFOUND, "无此用户");
+    if (!o->buf) return err(INVAL, "admin: 缺 secret 出口");
+    for (i = 0; i < st->nkeys; i++) {
+        if (air.util.str_eq(st->keys[i].email, o->s1)) owned++;
+        if (st->keys[i].id >= kid) kid = st->keys[i].id + 1;
+    }
+    if (owned >= ADM_KEY_MAX) return err(LIMIT, "admin: 每用户最多 32 个 key");
+    if (!std.encoding.random.rand_hex(hex, 16)) return err(IO, "无随机源");
+    memcpy(sec, "sk-air-", 7); memcpy(sec + 7, hex, 32);
+    std.encoding.sha256.sha256_hex(sec, (usize)ADM_KEY_LEN, sha);
+    if (air.state.state_find_key(st, (StrS){ sec, ADM_KEY_PREFIX }) >= 0)
+        return err(CONFLICT, "admin: key 前缀撞车");
+    k = (ApiKey *)adm_push(&st->arena, (void **)&st->keys, &st->nkeys,
+                           (int)sizeof(ApiKey));
+    if (!k) return err(NOMEM, "admin: keys 放不下");
+    memset(k, 0, sizeof *k);
+    k->id = kid; k->enabled = 1; k->expires_ms = o->n1;
+    k->created_ms = air.base.air_now_ms();
+    k->email = ADM_DUP(st, o->s1); k->name = ADM_DUP(st, o->s2);
+    k->scopes = ADM_DUP(st, o->s3);
+    k->prefix = adm_dupn(st, sec, ADM_KEY_PREFIX);
+    k->sha256 = adm_dupn(st, sha, 64);
+    if (!k->email.data || !k->prefix.data || !k->sha256.data)
+        return err(NOMEM, "满");
+    try air.state.state_reindex(st);
+    /* 明文只写进调用方的 Buf（一次性交付）：不进 State、不进审计、不进日志 */
+    air.util.buf_reset(o->buf);
+    try air.util.buf_put(o->buf, sec, ADM_KEY_LEN);
+    if (o->out) *o->out = kid;
+    return 0;
+}
+
+static int!error adm_key_del(State *st, AdmOp *o)
+{
+    int idx = -1, i = 0;
+    for (i = 0; i < st->nkeys; i++) if (st->keys[i].id == o->n1) idx = i;
+    if (idx < 0) return err(NOTFOUND, "admin: key 不存在");
+    if (!adm_drop(&st->arena, (void **)&st->keys, &st->nkeys, idx,
+                  (int)sizeof(ApiKey))) return err(NOMEM, "admin: keys 放不下");
+    try air.state.state_reindex(st);
+    return 0;
+}
+
+/* ---- 供应商 --------------------------------------------------------- */
+
+/* 字段边界与 CONFIG §2.5 / state_validate 一致，但报 INVAL（参数错）而不是 PARSE */
+static int adm_prov_ok(Provider *p)
+{
+    return air.util.str_eq(p->kind, S("openai")) && p->weight >= 1
+           && p->weight <= 1000 && p->priority >= 0 && p->priority <= 100
+           && p->max_conns >= 1 && p->max_conns <= 2048 && p->tls_verify >= 0
+           && p->timeout_ms >= 1000 && p->timeout_ms <= 1800000
+           && p->first_byte_ms >= 500 && p->first_byte_ms <= 600000
+           && p->tls_verify <= 1 && p->cost_cap_micro >= 0
+           && (p->pin_sha256.len == 0 || p->pin_sha256.len == 64);
+}
+
+/* headers 是对象（CONFIG §2.5：{"头名":"头值"}），不是数组 */
+static int!error adm_prov_hdr(State *st, Provider *p, Json *root)
+{
+    Json *h = root->get("headers"); int i = 0, n = 0;
+    if (!h) return 0; if (h->kind != JOBJ) return err(INVAL, "admin: hdr 对象");
+    n = h->count(); if (n > 64) return err(LIMIT, "admin: headers 最多 64 条");
+    p->hdr_name = 0; p->hdr_val = 0; p->nhdr = 0; if (n <= 0) return 0;
+    p->hdr_name = (StrS *)adm_arr(&st->arena, n, (int)sizeof(StrS));
+    p->hdr_val = (StrS *)adm_arr(&st->arena, n, (int)sizeof(StrS));
+    if (!p->hdr_name || !p->hdr_val) return err(NOMEM, "admin: headers 放不下");
+    for (i = 0; i < n; i++) {
+        Json *v = &h->kids[i];
+        if (v->kind != JSTR) return err(INVAL, "admin: headers 值需字符串");
+        p->hdr_name[i] = ADM_DUP(st, h->keys[i].s);
+        p->hdr_val[i] = ADM_DUP(st, v->s.s);
+    }
+    p->nhdr = n; return 0;
+}
+
+/* upsert 语义（docs/MCP.md §3.2）：传了的字段才覆盖，api_key 空串 = 保持原值 */
+static int!error adm_prov_up(State *st, AdmOp *o)
+{
+    u8 mem[8192] = { 0 };
+    Arena a = arena_make(mem, (int)sizeof mem);
+    Arena *pa = &a;
+    Json root = { 0 };
+    Provider *p = 0; int idx = 0;
+    StrS id = S(""), url = S(""), key = S(""), v = S("");
+    root = pa->json_parse((struct Str){ o->s1 }) catch e {
+        return err(PARSE, "admin: 空 args/非法 JSON");
+    };
+    if (root.kind != JOBJ) return err(INVAL, "admin: args 需要对象");
+    id = adm_fs(&root, "id"); url = adm_fs(&root, "base_url");
+    key = adm_fs(&root, "api_key");
+    if (id.len <= 0 || url.len <= 0) return err(INVAL, "admin: id/url 必填");
+    if (!adm_pid_ok(id)) return err(INVAL, "admin: id 只能 [a-z0-9._-]{1,64}");
+    if (!adm_url_ok(url)) return err(INVAL, "admin: base_url 必须 http(s)://");
+    idx = air.state.state_find_provider(st, id);
+    if (idx < 0) {
+        p = (Provider *)adm_push(&st->arena, (void **)&st->provs, &st->nprovs,
+                                 (int)sizeof(Provider));
+        if (!p) return err(NOMEM, "admin: providers 放不下");
+        memset(p, 0, sizeof *p);
+        p->kind = S("openai"); p->enabled = 1; p->max_conns = 128;
+        p->weight = 100; p->timeout_ms = 300000; p->first_byte_ms = 120000;
+        p->id = ADM_DUP(st, id);
+    } else p = air.state.state_provider(st, idx);
+    p->base_url = ADM_DUP(st, url);
+    if (key.len > 0) p->api_key = ADM_DUP(st, key);
+    v = adm_fs(&root, "kind"); if (v.len > 0) p->kind = ADM_DUP(st, v);
+    v = adm_fs(&root, "sni"); if (v.len > 0) p->sni = ADM_DUP(st, v);
+    v = adm_fs(&root, "pin_sha256"); if (v.len > 0) p->pin_sha256 = ADM_DUP(st, v);
+    p->tls_verify = adm_fb(&root, "tls_verify", p->tls_verify);
+    p->enabled = adm_fb(&root, "enabled", p->enabled);
+    p->timeout_ms = adm_fi(&root, "timeout_ms", p->timeout_ms);
+    p->first_byte_ms = adm_fi(&root, "first_byte_ms", p->first_byte_ms);
+    p->max_conns = (int)adm_fi(&root, "max_conns", p->max_conns);
+    p->weight = (int)adm_fi(&root, "weight", p->weight);
+    p->priority = (int)adm_fi(&root, "priority", p->priority);
+    p->cost_cap_micro = adm_fi(&root, "cost_cap_micro", p->cost_cap_micro);
+    try adm_prov_hdr(st, p, &root);
+    if (!p->id.data || !p->base_url.data) return err(NOMEM, "admin: arena 放不下");
+    if (!adm_prov_ok(p)) return err(INVAL, "admin: 供应商字段越界");
+    if (idx < 0) try air.state.state_reindex(st);
+    return 0;
+}
+
+static int!error adm_prov_del(State *st, AdmOp *o)
+{
+    int idx = air.state.state_find_provider(st, o->s1);
+    int i = 0, k = 0;
+    if (idx < 0) return err(NOTFOUND, "admin: 供应商不存在");
+    /* 还有模型绑着它就删 = 悬空绑定（validate 也拒）；force 语义留 REMAINING */
+    for (i = 0; i < st->nmodels; i++)
+        for (k = 0; k < st->models[i].nbinds; k++)
+            if (air.util.str_eq(st->models[i].binds[k].provider, o->s1))
+                return err(CONFLICT, "admin: 还有模型绑着这个供应商");
+    if (!adm_drop(&st->arena, (void **)&st->provs, &st->nprovs, idx,
+                  (int)sizeof(Provider)))
+        return err(NOMEM, "admin: providers 放不下");
+    try air.state.state_reindex(st);
+    return 0;
+}
+
+/* ---- 模型与绑定 ----------------------------------------------------- */
+
+static int!error adm_model_up(State *st, AdmOp *o)
+{
+    StrS name = S(""), ups = S(""), kind = S("");
+    Model *m = 0; int idx = 0, en = -1; i64 ev = 0;
+    if (!air.util.json_scan_str(o->s1, S("name"), &name)
+        || name.len <= 0 || name.len > 128)
+        return err(INVAL, "admin: name 必填/太长");
+    idx = air.state.state_find_model(st, name);
+    if (idx < 0) {
+        m = (Model *)adm_push(&st->arena, (void **)&st->models, &st->nmodels,
+                              (int)sizeof(Model));
+        if (!m) return err(NOMEM, "admin: models 放不下");
+        memset(m, 0, sizeof *m);
+        m->kind = S("chat"); m->enabled = 1; m->name = ADM_DUP(st, name);
+    } else m = air.state.state_model(st, idx);
+    if (air.util.json_scan_str(o->s1, S("upstream"), &ups) && ups.len > 0)
+        m->upstream = ADM_DUP(st, ups);
+    if (m->upstream.len <= 0) m->upstream = m->name;  /* 缺省 = name（§2.6） */
+    if (air.util.json_scan_str(o->s1, S("kind"), &kind) && kind.len > 0) {
+        if (!air.util.str_eq(kind, S("chat"))
+            && !air.util.str_eq(kind, S("responses"))) return err(INVAL, "kind");
+        m->kind = ADM_DUP(st, kind);
+    }
+    /* enabled 可能写成 true/false（bool）或 1/0（数字），两种都收 */
+    if (air.util.json_scan_bool(o->s1, S("enabled"), &en)) m->enabled = en;
+    else if ((ev = adm_js_num(o->s1, S("enabled"), -1)) >= 0) m->enabled = ev != 0;
+    if (!m->name.data || !m->upstream.data || !m->kind.data)
+        return err(NOMEM, "满");
+    if (idx < 0) try air.state.state_reindex(st);
+    return 0;
+}
+
+/* 删模型：绑定随模型一起丢弃（docs/MCP.md §3.2 的 model.delete 没有 CONFLICT） */
+static int!error adm_model_del(State *st, AdmOp *o)
+{
+    int idx = air.state.state_find_model(st, o->s1);
+    if (idx < 0) return err(NOTFOUND, "admin: 无此模型");
+    if (!adm_drop(&st->arena, (void **)&st->models, &st->nmodels, idx,
+                  (int)sizeof(Model)))
+        return err(NOMEM, "admin: models 放不下");
+    try air.state.state_reindex(st);
+    return 0;
+}
+
+static int!error adm_bind_up(State *st, AdmOp *o)
+{
+    Model *m = air.state.state_model(st, air.state.state_find_model(st, o->s1));
+    Bind *nb = 0;
+    int i = 0;
+    if (!m) return err(NOTFOUND, "admin: 模型不存在");
+    if (air.state.state_find_provider(st, o->s2) < 0)
+        return err(NOTFOUND, "无供应商");
+    if (o->n1 < 1 || o->n1 > 1000 || o->n2 < 0 || o->n2 > 100)
+        return err(INVAL, "admin: weight 1..1000、priority 0..100");
+    for (i = 0; i < m->nbinds; i++) {
+        if (!air.util.str_eq(m->binds[i].provider, o->s2)) continue;
+        /* 幂等：已绑就更新 weight/priority（docs/MCP.md §3.2） */
+        m->binds[i].weight = (int)o->n1; m->binds[i].priority = (int)o->n2;
+        return 0;
+    }
+    if (m->nbinds >= 16) return err(LIMIT, "admin: 最多 16 家绑定");
+    nb = (Bind *)adm_arr(&st->arena, m->nbinds + 1, (int)sizeof(Bind));
+    if (!nb) return err(NOMEM, "admin: bindings 放不下");
+    if (m->nbinds > 0) memcpy(nb, m->binds, (usize)m->nbinds * sizeof(Bind));
+    nb[m->nbinds].provider = ADM_DUP(st, o->s2);
+    if (!nb[m->nbinds].provider.data) return err(NOMEM, "满");
+    nb[m->nbinds].weight = (int)o->n1; nb[m->nbinds].priority = (int)o->n2;
+    m->binds = nb; m->nbinds++;
+    return 0;
+}
+
+static int!error adm_unbind_up(State *st, AdmOp *o)
+{
+    Model *m = air.state.state_model(st, air.state.state_find_model(st, o->s1));
+    int i = 0;
+    if (!m) return err(NOTFOUND, "admin: 模型不存在");
+    for (i = 0; i < m->nbinds; i++)
+        if (air.util.str_eq(m->binds[i].provider, o->s2)) break;
+    if (i >= m->nbinds) return err(NOTFOUND, "admin: 没有这条绑定");
+    if (!adm_drop(&st->arena, (void **)&m->binds, &m->nbinds, i,
+                  (int)sizeof(Bind))) return err(NOMEM, "admin: bindings 放不下");
+    return 0;
+}
+
+/* 限额只改传了的字段；边界与 state_validate 的 val_limits 一致（那里是兜底） */
+static int!error adm_limits_up(State *st, AdmOp *o)
+{
+    struct Limits *l = &st->lim;
+    i64 v = 0;
+    v = adm_js_num(o->s1, S("per_user_rps"), -1);
+    if (v >= 0 && v <= 100000) l->per_user_rps = (int)v;
+    else if (v > 100000) return err(INVAL, "admin: per_user_rps 0..100000");
+    v = adm_js_num(o->s1, S("global_rps"), -1);
+    if (v >= 0 && v <= 1000000) l->global_rps = (int)v;
+    else if (v > 1000000) return err(INVAL, "admin: global_rps 0..1000000");
+    v = adm_js_num(o->s1, S("per_user_inflight"), -1);
+    if (v > 0 && v <= 4096) l->per_user_inflight = (int)v;
+    else if (v == 0 || v > 4096) return err(INVAL, "admin: inflight 1..4096");
+    v = adm_js_num(o->s1, S("user_quota_micro"), -1);
+    if (v >= 0) l->user_quota_micro = v;
+    v = adm_js_num(o->s1, S("max_request_bytes"), -1);
+    if (v >= 1024 && v <= 268435456) l->max_request_bytes = v;
+    else if (v >= 0) return err(INVAL, "admin: max_request_bytes 1024..256M");
+    v = adm_js_num(o->s1, S("max_attempts"), -1);
+    if (v >= 1 && v <= 8) l->max_attempts = (int)v;
+    else if (v >= 0) return err(INVAL, "admin: max_attempts 1..8");
+    return 0;
+}
+
+static int!error adm_apply(State *st, AdmOp *o)
+{
+    switch (o->kind) {
+    case AK_USER_ADD: try adm_user_add(st, o); return 0;
+    case AK_USER_UPD: try adm_user_upd(st, o); return 0;
+    case AK_USER_DEL: try adm_user_del(st, o); return 0;
+    case AK_USER_PWD: try adm_user_pwd(st, o); return 0;
+    case AK_KEY_ADD: try adm_key_add(st, o); return 0;
+    case AK_KEY_DEL: try adm_key_del(st, o); return 0;
+    case AK_PROV_UP: try adm_prov_up(st, o); return 0;
+    case AK_PROV_DEL: try adm_prov_del(st, o); return 0;
+    case AK_MODEL_UP: try adm_model_up(st, o); return 0;
+    case AK_MODEL_DEL: try adm_model_del(st, o); return 0;
+    case AK_BIND: try adm_bind_up(st, o); return 0;
+    case AK_UNBIND: try adm_unbind_up(st, o); return 0;
+    case AK_LIMITS: try adm_limits_up(st, o); return 0;
+    default: return err(INVAL, "admin: 未知变更");
+    }
+}
+
+/* ---- 对外：写操作（签名是 air.opreg 依赖的冻结合同） ---------------- */
 int!error admin_user_create(StrS email, StrS name, StrS pwd, StrS role,
                             i64 quota_micro, i64 *uid)
 {
-    if (email.len <= 0 || !uid)
-        return err(INVAL, "admin: email required");
-    if (!admin_role_ok(role))
-        return err(INVAL, "admin: bad role");
-    if (!admin_pwd_ok(email, pwd))
-        return err(INVAL, "admin: bad password");
-    *uid = 0;
-    return err(UNSUP, "admin_user_create: M8");
+    AdmOp op = { .kind = AK_USER_ADD, .s2 = name, .s3 = role, .n1 = quota_micro };
+    if (email.len <= 0 || !uid) return err(INVAL, "admin: email required");
+    if (!admin_role_ok(role)) return err(INVAL, "admin: bad role");
+    if (!admin_pwd_ok(email, pwd)) return err(INVAL, "admin: bad password");
+    *uid = 0; op.s1 = email; op.s4 = pwd; op.out = uid;
+    return adm_txn(&op);
 }
-
 int!error admin_user_update(StrS email, int enabled, StrS role, i64 quota,
                             StrS note)
 {
-    if (email.len <= 0)
-        return err(INVAL, "admin: email required");
-    if (role.len > 0 && !admin_role_ok(role))
-        return err(INVAL, "admin: bad role");
-    if (quota < 0)
-        return err(INVAL, "admin: bad quota");
-    return err(UNSUP, "admin_user_update: M8");
+    AdmOp op = { .kind = AK_USER_UPD, .s2 = role, .s3 = note, .n1 = quota };
+    if (email.len <= 0) return err(INVAL, "admin: email required");
+    if (quota < -1) return err(INVAL, "admin: bad quota");
+    if (role.len > 0 && !admin_role_ok(role)) return err(INVAL, "admin: bad role");
+    op.s1 = email; op.i1 = enabled < 0 ? -1 : (enabled ? 1 : 0);
+    return adm_txn(&op);
 }
-
 int!error admin_user_delete(StrS email)
 {
-    if (email.len <= 0)
-        return err(INVAL, "admin: email required");
-    return err(UNSUP, "admin_user_delete: M8");
+    AdmOp op = { .kind = AK_USER_DEL, .s1 = email };
+    if (email.len <= 0) return err(INVAL, "admin: email required");
+    return adm_txn(&op);
 }
-
 int!error admin_user_reset_pwd(StrS email, StrS pwd)
 {
-    if (email.len <= 0)
-        return err(INVAL, "admin: email required");
-    if (!admin_pwd_ok(email, pwd))
-        return err(INVAL, "admin: bad password");
-    return err(UNSUP, "admin_user_reset_pwd: M8");
+    AdmOp op = { .kind = AK_USER_PWD, .s1 = email, .s2 = pwd };
+    if (email.len <= 0 || !admin_pwd_ok(email, pwd))
+        return err(INVAL, "admin: bad email/password");
+    return adm_txn(&op);
 }
-
 int!error admin_key_create(StrS email, StrS name, StrS scopes, i64 expires_ms,
                            Buf *secret_out, i64 *kid)
 {
-    if (email.len <= 0 || !secret_out || !kid)
-        return err(INVAL, "admin: bad arg");
-    if (expires_ms < 0)
-        return err(INVAL, "admin: bad expires");
-    *kid = 0;
-    return err(UNSUP, "admin_key_create: M8");
+    AdmOp op = { .kind = AK_KEY_ADD, .s2 = name, .s3 = scopes, .n1 = expires_ms };
+    if (email.len <= 0 || !secret_out || !kid) return err(INVAL, "admin: bad arg");
+    if (expires_ms < 0 || name.len > 64) return err(INVAL, "admin: bad arg");
+    *kid = 0; op.s1 = email; op.buf = secret_out; op.out = kid;
+    return adm_txn(&op);
 }
-
 int!error admin_key_revoke(i64 kid)
 {
-    if (kid <= 0)
-        return err(INVAL, "admin: bad kid");
-    return err(UNSUP, "admin_key_revoke: M8");
+    AdmOp op = { .kind = AK_KEY_DEL, .n1 = kid };
+    if (kid <= 0) return err(INVAL, "admin: bad kid");
+    return adm_txn(&op);
 }
-
 int!error admin_provider_upsert(StrS json_record)
 {
-    if (json_record.len <= 0)
-        return err(INVAL, "admin: empty record");
-    return err(UNSUP, "admin_provider_upsert: M8");
+    AdmOp op = { .kind = AK_PROV_UP, .s1 = json_record };
+    if (json_record.len <= 0) return err(INVAL, "admin: empty record");
+    return adm_txn(&op);
 }
-
 int!error admin_provider_delete(StrS id)
 {
-    if (id.len <= 0)
-        return err(INVAL, "admin: id required");
-    return err(UNSUP, "admin_provider_delete: M8");
+    AdmOp op = { .kind = AK_PROV_DEL, .s1 = id };
+    if (id.len <= 0) return err(INVAL, "admin: id required");
+    return adm_txn(&op);
 }
-
 int!error admin_model_upsert(StrS json_record)
 {
-    if (json_record.len <= 0)
-        return err(INVAL, "admin: empty record");
-    return err(UNSUP, "admin_model_upsert: M8");
+    AdmOp op = { .kind = AK_MODEL_UP, .s1 = json_record };
+    if (json_record.len <= 0) return err(INVAL, "admin: empty record");
+    return adm_txn(&op);
 }
-
 int!error admin_model_delete(StrS name)
 {
-    if (name.len <= 0)
-        return err(INVAL, "admin: name required");
-    return err(UNSUP, "admin_model_delete: M8");
+    AdmOp op = { .kind = AK_MODEL_DEL, .s1 = name };
+    if (name.len <= 0) return err(INVAL, "admin: name required");
+    return adm_txn(&op);
 }
-
 int!error admin_bind(StrS model, StrS provider, int weight, int priority)
 {
+    AdmOp op = { .kind = AK_BIND, .s1 = model, .s2 = provider, .n1 = weight };
     if (model.len <= 0 || provider.len <= 0)
-        return err(INVAL, "admin: model+provider required");
-    if (weight < 0 || weight > 1000 || priority < 0 || priority > 1000)
+        return err(INVAL, "admin: m/p required");
+    if (weight < 1 || weight > 1000 || priority < 0 || priority > 100)
         return err(INVAL, "admin: weight/priority out of range");
-    return err(UNSUP, "admin_bind: M8");
+    op.n2 = priority;
+    return adm_txn(&op);
 }
-
 int!error admin_unbind(StrS model, StrS provider)
 {
+    AdmOp op = { .kind = AK_UNBIND, .s1 = model, .s2 = provider };
     if (model.len <= 0 || provider.len <= 0)
-        return err(INVAL, "admin: model+provider required");
-    return err(UNSUP, "admin_unbind: M8");
+        return err(INVAL, "admin: m/p required");
+    return adm_txn(&op);
+}
+/* ---- 审计：环形 4096 条、进程内 ------------------------------------- */
+
+/* 截断尾部：宁可丢字，也不丢整条记录（actor/action/target/detail 都定长） */
+static int adm_acopy(char *dst, int cap, StrS s)
+{
+    int n = snprintf(dst, (usize)cap, "%.*s", (s.len > 0 && s.data) ? s.len : 0,
+                     (s.len > 0 && s.data) ? s.data : "");
+    return n > cap - 1 ? cap - 1 : n;
 }
 
-/* 审计：环形上限 4096，随 State 持久化（M8） */
+static int adm_audit_push(StrS actor, StrS action, StrS target, StrS detail)
+{
+    AdmAudit *e = 0;
+    adm_ring_gate.lock();
+    e = &adm_ring[adm_ring_n % ADM_AUDIT_SLOTS]; adm_ring_n++;
+    e->used = 1; e->ts = air.base.air_now_ms();
+    e->alen = adm_acopy(e->actor, (int)sizeof e->actor, actor);
+    e->clen = adm_acopy(e->action, (int)sizeof e->action, action);
+    e->tlen = adm_acopy(e->target, (int)sizeof e->target, target);
+    e->dlen = adm_acopy(e->detail, (int)sizeof e->detail, detail);
+    adm_ring_gate.unlock();
+    return 0;
+}
+
 int!error admin_audit_append(StrS actor, StrS action, StrS target, StrS detail)
 {
     if (action.len <= 0 || target.len <= 0)
         return err(INVAL, "admin: action+target required");
-    return err(UNSUP, "admin_audit_append: M8");
+    return adm_audit_push(actor, action, target, detail);
+}
+
+/* 给调用层（air.opreg）的统一入口：审计不该让业务操作失败，所以不回错误码。
+ * detail 由调用方保证不含密钥（本层不解析、不脱敏）。 */
+int admin_audit_note(StrS actor, StrS action, StrS target, StrS detail)
+{
+    return adm_audit_push(actor, action, target, detail);
+}
+
+static int adm_audit_row(Buf *b, AdmAudit *e, int *first)
+{
+    int bad = 0;
+    if (!e->used) return 0;
+    if (!*first) bad |= adm_w(b, S(","));
+    *first = 0;
+    bad |= adm_w(b, S("{\"ts\":")); bad |= adm_wi(b, e->ts);
+    bad |= adm_wkv(b, "actor", (StrS){ e->actor, e->alen });
+    bad |= adm_wkv(b, "action", (StrS){ e->action, e->clen });
+    bad |= adm_wkv(b, "target", (StrS){ e->target, e->tlen });
+    bad |= adm_wkv(b, "detail", (StrS){ e->detail, e->dlen });
+    return bad | adm_w(b, S("}"));
 }
 
 int!error admin_audit_list(Buf *out, int limit)
 {
-    if (!out || limit < 0)
-        return err(INVAL, "admin: bad arg");
-    return err(UNSUP, "admin_audit_list: M8");
-}
-
-test "校验层先挡住空参数与坏角色（不依赖 State）" {
-    i64 uid = 0;
-    int rc = admin_user_create(S(""), S("x"), S("password1"), S("user"), 0,
-                               &uid) catch e {
-        if (e.id != INVAL)
-            return err(1, "空 email 该报 INVAL");
-        return 0;
-    };
-
-    if (rc != 0)
-        return err(2, "意外成功");
-    rc = admin_user_create(S("a@b"), S("x"), S("password1"), S("root"), 0,
-                           &uid) catch e {
-        if (e.id != INVAL)
-            return err(3, "非法角色该报 INVAL");
-        return 0;
-    };
-    if (rc != 0)
-        return err(4, "意外成功");
-}
-
-test "口令策略：太短/等于 email 都拒绝" {
-    i64 uid = 0;
-    int rc = admin_user_create(S("a@b"), S("x"), S("short"), S("user"), 0,
-                               &uid) catch e {
-        if (e.id != INVAL)
-            return err(1, "太短该报 INVAL");
-        return 0;
-    };
-
-    if (rc != 0)
-        return err(2, "意外成功");
-    rc = admin_user_create(S("a@b"), S("x"), S("password1"), S("user"), 0, 0)
-        catch e {
-        if (e.id != INVAL)
-            return err(3, "空 uid 指针该报 INVAL");
-        return 0;
-    };
-    if (rc != 0)
-        return err(4, "意外成功");
-}
-
-test "绑定权重/优先级范围校验" {
-    int rc = admin_bind(S("gpt-4o"), S("openai-main"), -1, 0) catch e {
-        if (e.id != INVAL)
-            return err(1, "负权重该报 INVAL");
-        return 0;
-    };
-
-    if (rc != 0)
-        return err(2, "意外成功");
-    rc = admin_bind(S("gpt-4o"), S("openai-main"), 100, 0) catch e {
-        if (e.id != UNSUP)
-            return err(3, "合法参数应走到 UNSUP");
-        return 0;
-    };
-    if (rc != 0)
-        return err(4, "M8 之前不该真的绑定");
-}
-
-test "审计参数校验" {
-    Buf b = { 0, 0, 0 };
-
-    try air.util.buf_init(&b, 0);
-    defer air.util.buf_free(&b);
-    {
-        int rc = admin_audit_append(S("root"), S(""), S("x"), S("")) catch e {
-            if (e.id != INVAL)
-                return err(1, "空 action 该报 INVAL");
-            return 0;
-        };
-
-        if (rc != 0)
-            return err(2, "意外成功");
+    int n = 0, i = 0, first = 1, bad = 0, pos = 0;
+    if (!out || limit < 0) return err(INVAL, "admin: bad arg");
+    if (limit <= 0) limit = ADM_AUDIT_DEF;
+    if (limit > ADM_AUDIT_SLOTS) limit = ADM_AUDIT_SLOTS;
+    n = adm_ring_n < limit ? adm_ring_n : limit;   /* 新的在前 */
+    bad |= adm_w(out, S("["));
+    for (i = 0; i < n; i++) {
+        pos = (adm_ring_n - 1 - i) % ADM_AUDIT_SLOTS;
+        if (pos < 0) pos += ADM_AUDIT_SLOTS;
+        bad |= adm_audit_row(out, &adm_ring[pos], &first);
     }
+    bad |= adm_w(out, S("]"));
+    return bad ? err(LIMIT, "admin: 输出缓冲放不下") : 0;
+}
+
+/* ---- 对外：管理面读侧 ----------------------------------------------
+ * 取一份 State 引用 → 扫 JSON → 放引用；密钥明文不在 State 里（只存 prefix/
+ * sha256），列表天然不泄漏。五个宏把同一 out/bad 的写出压短。 */
+#define AW(s) bad |= adm_w(out, S(s))
+#define AWJ(v) bad |= adm_wj(out, v)
+#define AKV(k, v) bad |= adm_wkv(out, k, v)
+#define AWI(x) bad |= adm_wi(out, x)
+#define AWB(x) bad |= adm_wb(out, x)
+
+/* admin.key.list {email?} / user.key.list {}：email 缺省 = 当前身份；行形状按
+ * docs/MCP.md §3.1（id,name,prefix,scopes,enabled,created_ms,expires_ms,email）。 */
+static int!error adm_list_keys(StrS args, Buf *out, StrS actor)
+{
+    StateRef r = air.state.state_acquire();
+    StrS given = S(""), email = actor;
+    int i = 0, first = 1, bad = 0;
+    if (!r.st) return err(STATE, "admin: 还没有 State 快照");
+    if (air.util.json_scan_str(args, S("email"), &given) && given.len > 0)
+        email = given;
+    AW("[");
+    for (i = 0; i < r.st->nkeys; i++) {
+        ApiKey *k = &r.st->keys[i];
+        if (email.len > 0 && !air.util.str_eq(k->email, email)) continue;
+        if (!first) AW(",");
+        first = 0;
+        AW("{\"id\":"); AWI(k->id); AKV("email", k->email); AKV("name", k->name);
+        AKV("prefix", k->prefix); AKV("scopes", k->scopes);
+        AW(",\"enabled\":"); AWB(k->enabled); AW(",\"created_ms\":");
+        AWI(k->created_ms); AW(",\"expires_ms\":"); AWI(k->expires_ms); AW("}");
+    }
+    AW("]");
+    air.state.state_release(r);
+    return bad ? err(LIMIT, "admin: 输出缓冲放不下") : 0;
+}
+
+/* admin.user.list {limit?=50,offset?=0} → {total,users:[...]} */
+static int!error adm_list_users(StrS args, Buf *out)
+{
+    StateRef r = air.state.state_acquire();
+    i64 limit = 50, offset = 0;
+    int i = 0, shown = 0, bad = 0;
+    if (!r.st) return err(STATE, "admin: 还没有 State 快照");
+    limit = adm_js_num(args, S("limit"), 50);
+    offset = adm_js_num(args, S("offset"), 0);
+    if (limit < 1) limit = 1;
+    if (limit > 200) limit = 200;
+    if (offset < 0) offset = 0;
+    AW("{\"total\":"); AWI(r.st->nusers); AW(",\"users\":[");
+    for (i = 0; i < r.st->nusers && shown < (int)limit; i++) {
+        User *u = &r.st->users[i];
+        if (offset > 0) { offset--; continue; }
+        if (shown > 0) AW(",");
+        AW("{\"uid\":"); AWI(u->uid); AKV("email", u->email);
+        AKV("name", u->name); AKV("role", u->role);
+        AW(",\"enabled\":"); AWB(u->enabled); AW(",\"quota_micro\":");
+        AWI(u->quota_micro); AW(",\"created_ms\":"); AWI(u->created_ms); AW("}");
+        shown++;
+    }
+    AW("]}");
+    air.state.state_release(r);
+    return bad ? err(LIMIT, "admin: 输出缓冲放不下") : 0;
+}
+
+/* admin.model.list {} → [{name,upstream,kind,enabled,bindings:[...]}] */
+static int!error adm_list_models(Buf *out)
+{
+    StateRef r = air.state.state_acquire();
+    int i = 0, k = 0, bad = 0;
+    if (!r.st) return err(STATE, "admin: 还没有 State 快照");
+    AW("[");
+    for (i = 0; i < r.st->nmodels; i++) {
+        Model *m = &r.st->models[i];
+        if (i > 0) AW(",");
+        AW("{\"name\":"); AWJ(m->name); AKV("upstream", m->upstream);
+        AKV("kind", m->kind); AW(",\"enabled\":"); AWB(m->enabled);
+        AW(",\"bindings\":[");
+        for (k = 0; k < m->nbinds; k++) {
+            Bind *b = &m->binds[k];
+            if (k > 0) AW(",");
+            AW("{\"provider\":"); AWJ(b->provider);
+            AW(",\"weight\":"); AWI(b->weight); AW(",\"priority\":");
+            AWI(b->priority); AW("}");
+        }
+        AW("]}");
+    }
+    AW("]");
+    air.state.state_release(r);
+    return bad ? err(LIMIT, "admin: 输出缓冲放不下") : 0;
+}
+
+/* admin.limits.get / limits.set 的共同尾巴：{"limits":{...}} */
+static int!error adm_limits_out(Buf *out)
+{
+    StateRef r = air.state.state_acquire();
+    struct Limits *l = &r.st->lim;
+    int bad = 0;
+    if (!r.st) return err(STATE, "admin: 还没有 State 快照");
+    AW("{\"limits\":{\"per_user_rps\":"); AWI(l->per_user_rps);
+    AW(",\"global_rps\":"); AWI(l->global_rps); AW(",\"per_user_inflight\":");
+    AWI(l->per_user_inflight); AW(",\"user_quota_micro\":");
+    AWI(l->user_quota_micro); AW(",\"max_request_bytes\":");
+    AWI(l->max_request_bytes); AW(",\"max_attempts\":"); AWI(l->max_attempts);
+    AW("}}");
+    air.state.state_release(r);
+    return bad ? err(LIMIT, "admin: 输出缓冲放不下") : 0;
+}
+
+/* admin.provider.list {} → docs/MCP.md §3.2；api_key 永不出现（只列元数据/健康/成本） */
+static int!error adm_list_provs(Buf *out)
+{
+    StateRef r = air.state.state_acquire();
+    int i = 0, k = 0, j = 0, n = 0, bad = 0;
+    if (!r.st) return err(STATE, "admin: 无 State 快照");
+    AW("[");
+    for (i = 0; i < r.st->nprovs; i++) {
+        Provider *p = &r.st->provs[i];
+        if (i > 0) AW(",");
+        AW("{\"id\":"); AWJ(p->id); AKV("base_url", p->base_url);
+        AKV("kind", p->kind); AW(",\"enabled\":"); AWB(p->enabled);
+        AW(",\"weight\":"); AWI(p->weight); AW(",\"priority\":");
+        AWI(p->priority); AW(",\"health\":"); AWI(air.reg.reg_health(i));
+        AW(",\"models\":["); n = 0;
+        for (k = 0; k < r.st->nmodels; k++) {
+            Model *m = &r.st->models[k];
+            for (j = 0; j < m->nbinds; j++)
+                if (air.util.str_eq(m->binds[j].provider, p->id)) break;
+            if (j >= m->nbinds) continue;
+            if (n++ > 0) AW(",");
+            AWJ(m->name);
+        }
+        AW("],\"cost_used_micro\":"); AWI(air.reg.reg_cost_used(i));
+        AW(",\"cost_cap_micro\":"); AWI(p->cost_cap_micro); AW("}");
+    }
+    AW("]");
+    air.state.state_release(r);
+    return bad ? err(LIMIT, "admin: 输出缓冲放不下") : 0;
+}
+
+/* air.opreg 的管理面读侧入口（which 是 enum AdmRead 的偏移） */
+int!error admin_ops(int which, StrS args, Buf *out, StrS actor)
+{
+    AdmOp op = { 0 };
+    switch (which) {
+    case AR_KEY_LIST: return adm_list_keys(args, out, actor);
+    case AR_USER_KEY_LIST: return adm_list_keys(S(""), out, actor);
+    case AR_USER_LIST: return adm_list_users(args, out);
+    case AR_MODEL_LIST: return adm_list_models(out);
+    case AR_PROVIDER_LIST: return adm_list_provs(out);
+    case AR_LIMITS_GET: return adm_limits_out(out);
+    case AR_LIMITS_SET:
+        op.kind = AK_LIMITS; op.s1 = args;
+        try adm_txn(&op);
+        return adm_limits_out(out);
+    default: return err(UNSUP, "admin: 读侧未实现");
+    }
+}
+
+/* ---- 自测 ----------------------------------------------------------
+ * 内存 Store 用 air.state 自带的 Fake：每个 test 全新空库，写路径走真实 Clone/
+ * CAS（Fake.save 推进版本号，撞 CONFLICT 可钉住）。TCHK 失败即退出当前块；TERR
+ * 要求表达式抛出指定错误码（低 12 位才是模块内枚举值）。 */
+static Fake ADM_TS;
+
+static int adm_t_boot(void)
+{
+    Cfg c = { 0 };
+    Store s = ADM_TS;
+    int rc = 0;
+    memset(&ADM_TS, 0, sizeof ADM_TS);
+    c.boot_email = S("root@example.com");
+    c.boot_password = S("root-pass-1234");
+    rc = air.state.state_boot(&s, &c) catch e { return 0; };
+    return rc != 0;
+}
+
+static User *adm_t_user(State *st, StrS email)
+{
+    return air.state.state_user(st, air.state.state_find_user(st, email));
+}
+
+#define TCHK(c, n, m) do { if (!(c)) return err(n, m); } while (0)
+#define TREF(r) do { if ((r).st) air.state.state_release(r); \
+        (r) = air.state.state_acquire(); } while (0)
+#define TERR(expr, code, n, m) do { \
+        int hit_ = 0; \
+        (expr) catch e { \
+            hit_ = adm_ecode_is(e.id, code) ? 1 : 2; \
+            goto tdone_##n; \
+        }; \
+        tdone_##n: ; \
+        TCHK(hit_ == 1, n, m); \
+    } while (0)
+
+test "参数校验层（不依赖 State）" {
+    i64 uid = 0;
+    TERR(admin_user_create(S("a@b"), S("x"), S("password1"), S("root"), 0, &uid),
+         INVAL, 2, "坏角色");
+    TERR(admin_user_create(S("a@b"), S("x"), S("short"), S("user"), 0, &uid),
+         INVAL, 3, "短口令");
+    TERR(admin_bind(S("m"), S("p"), 0, 0), INVAL, 4, "weight 0");
+    TERR(admin_key_revoke(0), INVAL, 5, "kid <= 0");
+    TERR(admin_audit_append(S("a"), S(""), S("x"), S("")), INVAL, 6, "空 action");
+}
+
+test "用户：建/摘要/三态改/最后超管 DENIED/重置口令/删连带吊销" {
+    StateRef r = { 0 };
+    Buf sec = { 0, 0, 0 };
+    User *u = 0;
+    char md5[40] = { 0 };
+    i64 kid = 0, uid = 0;
+    int i = 0, left = 0;
+    TCHK(adm_t_boot(), 1, "内存 Store 引导失败");
+    try air.util.buf_init(&sec, 0);
+    defer air.util.buf_free(&sec);
+    try admin_user_create(S("bob@example.com"), S("Bob"), S("long-pass-1"),
+                          S("user"), 0, &uid);
+    TREF(r);
+    u = adm_t_user(r.st, S("bob@example.com"));
+    TCHK(u && uid == 2 && u->enabled && u->pwd_alt.len == 32, 2, "新用户字段");
+    TCHK(air.auth.auth_password_ok(u, S(""), S("long-pass-1")), 3, "口令可验");
+    TERR(admin_user_create(S("bob@example.com"), S("Bob"), S("long-pass-1"),
+                           S("user"), 0, &uid), CONFLICT, 4, "重复 email");
+    try admin_user_update(S("bob@example.com"), -1, S(""), -1, S(""));
+    TREF(r);
+    TCHK(adm_t_user(r.st, S("bob@example.com"))->enabled == 1, 5, "-1/空串不改");
+    try admin_user_update(S("bob@example.com"), 1, S("admin"), 500000, S("备注"));
+    TREF(r);
+    u = adm_t_user(r.st, S("bob@example.com"));
+    TCHK(u->quota_micro == 500000 && air.util.str_eq(u->role, S("admin")), 6, "三态");
+    TERR(admin_user_update(S("root@example.com"), 0, S(""), -1, S("")),
+         DENIED, 7, "停用最后超管");
+    try admin_user_reset_pwd(S("bob@example.com"), S("new-pass-22"));
+    TREF(r);
+    u = adm_t_user(r.st, S("bob@example.com"));
+    try air.auth.auth_md5_hex(u->pwd_alt, S("new-pass-22"), md5);
+    TCHK(air.util.str_eq(u->pwd_md5, (StrS){ md5, 32 }), 8, "重置口令");
+    try admin_key_create(S("bob@example.com"), S("k1"), S("infer"), 0, &sec, &kid);
+    try admin_user_delete(S("bob@example.com"));
+    TREF(r);
+    for (i = 0; i < r.st->nkeys; i++)
+        if (air.util.str_eq(r.st->keys[i].email, S("bob@example.com"))) left++;
+    TCHK(!adm_t_user(r.st, S("bob@example.com")) && left == 0, 9, "删连带吊销");
+    air.state.state_release(r);
+}
+
+test "key：形状/prefix/sha256/吊销/32 上限" {
+    StateRef r = { 0 };
+    Buf sec = { 0, 0, 0 };
+    char hex[70] = { 0 };
+    StrS s = S("");
+    i64 kid = 0, uid = 0;
+    int i = 0, ki = -1;
+    TCHK(adm_t_boot(), 1, "内存 Store 引导失败");
+    try air.util.buf_init(&sec, 0);
+    defer air.util.buf_free(&sec);
+    try admin_user_create(S("key@example.com"), S("K"), S("old-pass-11"),
+                          S("user"), 0, &uid);
+    try admin_key_create(S("key@example.com"), S("laptop"), S("infer,self"), 0,
+                         &sec, &kid);
+    s = air.util.buf_str(&sec);
+    TCHK(s.len == ADM_KEY_LEN && air.util.str_prefix(s, S("sk-air-")), 2, "39 字节");
+    std.encoding.sha256.sha256_hex(s.data, (usize)s.len, hex);
+    TREF(r);
+    ki = air.state.state_find_key(r.st, (StrS){ s.data, ADM_KEY_PREFIX });
+    TCHK(ki >= 0 && r.st->keys[ki].id == kid
+         && air.util.str_eq(r.st->keys[ki].sha256, (StrS){ hex, 64 }), 3,
+         "prefix/sha256");
+    try admin_key_revoke(kid);
+    TREF(r);
+    TCHK(air.state.state_find_key(r.st, (StrS){ s.data, ADM_KEY_PREFIX }) < 0, 4,
+         "已吊销");
+    for (i = 0; i < 32; i++)
+        try admin_key_create(S("key@example.com"), S("k"), S("infer"), 0, &sec, &kid);
+    TERR(admin_key_create(S("key@example.com"), S("k"), S("infer"), 0, &sec,
+                          &kid), LIMIT, 5, "第 33 个 key 应报 LIMIT");
+    air.state.state_release(r);
+}
+
+test "供应商/模型/绑定：upsert 语义、headers、幂等、CONFLICT 与 NOTFOUND" {
+    StateRef r = { 0 };
+    Provider *p = 0;
+    Model *m = 0;
+    TCHK(adm_t_boot(), 1, "内存 Store 引导失败");
+    try admin_provider_upsert(S("{\"id\":\"up1\",\"base_url\":\"https://a.example\","
+        "\"api_key\":\"sk-up-secret\",\"headers\":{\"X-Trace\":\"1\"}}"));
+    TREF(r);
+    p = air.state.state_provider(r.st, air.state.state_find_provider(r.st, S("up1")));
+    TCHK(p && p->nhdr == 1 && air.util.str_eq(p->api_key, S("sk-up-secret")), 2,
+         "落库");
+    /* 更新：api_key 空串 = 保持原值；没传的 timeout_ms 也不改 */
+    try admin_provider_upsert(S("{\"id\":\"up1\",\"base_url\":\"http://b.example\","
+                                "\"api_key\":\"\",\"weight\":50}"));
+    TREF(r);
+    p = air.state.state_provider(r.st, air.state.state_find_provider(r.st, S("up1")));
+    TCHK(p && p->weight == 50 && p->timeout_ms == 300000, 3, "upsert 保留/覆盖");
+    try admin_model_upsert(S("{\"name\":\"gpt-4o\"}"));
+    try admin_bind(S("gpt-4o"), S("up1"), 100, 0);
+    try admin_bind(S("gpt-4o"), S("up1"), 50, 7);
+    TREF(r);
+    m = air.state.state_model(r.st, air.state.state_find_model(r.st, S("gpt-4o")));
+    TCHK(m && air.util.str_eq(m->upstream, S("gpt-4o"))
+         && air.util.str_eq(m->kind, S("chat")) && m->nbinds == 1
+         && m->binds[0].weight == 50 && m->binds[0].priority == 7, 4, "幂等绑定");
+    TERR(admin_provider_delete(S("up1")), CONFLICT, 5, "有绑定应 CONFLICT");
+    try admin_unbind(S("gpt-4o"), S("up1"));
+    try admin_provider_delete(S("up1"));
+    TERR(admin_unbind(S("gpt-4o"), S("up1")), NOTFOUND, 6, "重复解绑");
+    air.state.state_release(r);
+}
+
+test "审计与读侧：转义/limit、key/user/model.list、limits 三态、不泄漏 secret" {
+    Buf out = { 0, 0, 0 };
+    Buf sec = { 0, 0, 0 };
+    StrS s = S("");
+    i64 kid = 0, uid = 0;
+    TCHK(adm_t_boot(), 1, "内存 Store 引导失败");
+    try air.util.buf_init(&out, 0);
+    defer air.util.buf_free(&out);
+    try air.util.buf_init(&sec, 0);
+    defer air.util.buf_free(&sec);
+    try admin_audit_append(S("a@example.com"), S("admin.bind"), S("m1"), S("{}"));
+    try admin_audit_append(S("b@example.com"), S("admin.unbind"), S("m2"),
+                           S("a\"b\\c"));
+    try admin_audit_list(&out, 2);
+    s = air.util.buf_str(&out);
+    TCHK(s.len > 0 && s.data[0] == '['
+         && air.util.str_find_from(s, S("a\\\"b\\\\c"), 0) >= 0
+         && air.util.str_find_from(s, S("\"target\":\"m2\""), 0)
+            < air.util.str_find_from(s, S("\"target\":\"m1\""), 0), 2, "审计");
+    air.util.buf_reset(&out);
+    try admin_user_create(S("ls@example.com"), S("Ls"), S("long-pass-1"),
+                          S("user"), 0, &uid);
+    try admin_key_create(S("ls@example.com"), S("k"), S("infer"), 0, &sec, &kid);
+    try admin_model_upsert(S("{\"name\":\"m1\",\"kind\":\"responses\"}"));
+    try admin_provider_upsert(S("{\"id\":\"up1\",\"base_url\":\"https://a.example\","
+                                "\"api_key\":\"sk-up-secret\"}"));
+    try admin_ops(AR_KEY_LIST, S("{\"email\":\"ls@example.com\"}"), &out,
+                  S("root@example.com"));
+    s = air.util.buf_str(&out);
+    TCHK(air.util.str_find_from(s, S("\"prefix\":\"sk-air-"), 0) >= 0
+         && air.util.str_find_from(s, S("\"email\":\"ls@example.com\""), 0) >= 0
+         && air.util.str_find_from(s, air.util.buf_str(&sec), 0) < 0, 3, "key.list");
+    air.util.buf_reset(&out);
+    try admin_ops(AR_USER_KEY_LIST, S(""), &out, S("ls@example.com"));
+    TCHK(air.util.str_find_from(air.util.buf_str(&out), S("sk-air-"), 0) > 0, 4,
+         "user.key.list");
+    air.util.buf_reset(&out);
+    try admin_ops(AR_USER_LIST, S("{\"limit\":10}"), &out, S(""));
+    TCHK(air.util.str_find_from(air.util.buf_str(&out), S("\"total\":2"), 0) >= 0,
+         5, "user.list total");
+    air.util.buf_reset(&out);
+    try admin_ops(AR_MODEL_LIST, S(""), &out, S(""));
+    TCHK(air.util.str_find_from(air.util.buf_str(&out), S("\"kind\":\"responses\""),
+                                0) >= 0, 6, "model.list");
+    air.util.buf_reset(&out);
+    try admin_ops(AR_LIMITS_SET, S("{\"per_user_rps\":33}"), &out, S(""));
+    TCHK(air.util.str_find_from(air.util.buf_str(&out), S("\"per_user_rps\":33"),
+                                0) >= 0, 7, "limits.set 只改传了的");
+    TERR(admin_ops(AR_LIMITS_SET, S("{\"per_user_inflight\":0}"), &out, S("")),
+         INVAL, 8, "inflight 0 应 INVAL");
+    air.util.buf_reset(&out);
+    try admin_ops(AR_LIMITS_GET, S(""), &out, S(""));
+    TCHK(air.util.str_find_from(air.util.buf_str(&out), S("\"per_user_inflight\":64"),
+                                0) >= 0, 9, "失败不改 State");
+    air.util.buf_reset(&out);
+    try admin_ops(AR_PROVIDER_LIST, S(""), &out, S(""));
+    TCHK(air.util.str_find_from(air.util.buf_str(&out), S("\"health\""), 0) >= 0
+         && air.util.str_find_from(air.util.buf_str(&out), S("sk-up"), 0) < 0, 10,
+         "provider.list 不泄漏 key");
+}
+
+test "state_commit 撞 CONFLICT：重放一次成功，连续两次才上抛" {
+    i64 uid = 0; StateRef r = { 0 }; int s0 = 0;
+    TCHK(adm_t_boot(), 1, "内存 Store 引导失败");
+    s0 = ADM_TS.saves;
+    ADM_TS.conflicts = 1;
+    try admin_user_create(S("cb@example.com"), S("Cb"), S("long-pass-1"),
+                          S("user"), 0, &uid);
+    TCHK(ADM_TS.saves == s0 + 2, 2, "撞一次应重放（两次 save）");
+    TREF(r);
+    TCHK(adm_t_user(r.st, S("cb@example.com")) != 0, 3, "重放后用户应存在");
+    ADM_TS.conflicts = 2;
+    TERR(admin_user_create(S("cb2@example.com"), S("C2"), S("long-pass-1"),
+                           S("user"), 0, &uid), CONFLICT, 4, "两次都撞应上抛");
+    TREF(r);
+    TCHK(!adm_t_user(r.st, S("cb2@example.com")), 5, "失败的变更不该进快照");
+    air.state.state_release(r);
 }
