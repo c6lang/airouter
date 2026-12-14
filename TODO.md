@@ -495,7 +495,7 @@ sub-047+sub-045）；**在飞** admin(M8a) / 多 worker(sub-038+048) / up_http(s
   mcp-tools-list/mcp-call-list/mcp-unknown-op/chat-nonstream/chat-stream/failover/
   neg-404/neg-401/neg-413/cluster-two-nodes）；
 - `JOBS=16 make debug` / `make release`：native 静态 ELF **5,363,848 字节**（~0.55 s）；
-  `make release-c99`：**453 s / 5,512,552 字节**静态 ELF（无 NEEDED / 无 INTERP；
+  `make release-c99`：**454 s / 5,512,664 字节**静态 ELF（无 NEEDED / 无 INTERP；
   C99 4 worker 冒烟：7 线程 / 4 LISTEN / 全端点 200 / login 200 / chat 200 /
   hey 19,631 rps 39,346×200 0 bad / SIGTERM 退出 0；`e2e --bin` 19/19 PASS）；
 - `make bench`：直连自测 ~80.9k rps；真实 RTT 门禁（4 worker + 5ms 上游时延，

@@ -177,7 +177,7 @@ make bench BENCH_TARGET=http://127.0.0.1:8080/v1/chat/completions \
    帧（任务帧 ABI `uint64_t f(p0,p1,p2,...)`、`rbp=(unsigned char*)p1`、写槽
    `rbp-16/-32/-48`、`if(p2) goto L<async_dispatch>`），所以 `make release-c99`
    与 `make release` 现在用**同一对工具链**（0.7.0 + v2 `rt.c6`）：C99 产物
-   （5,512,552 字节静态 ELF，构建约 453 s）实测能跑 `/healthz` 与
+   （5,512,664 字节静态 ELF，构建约 454 s）实测能跑 `/healthz` 与
    同连接两次 keep-alive。默认交付与性能门禁仍走 native（5,363,848 字节、
    构建约 0.55 s）；LLVM 与汇编后端的 async 仍被拒绝。当前 `rt.c6` 是
    **per-thread runtime**（每个 worker 线程自己的调度器/epoll，`C6C` 与

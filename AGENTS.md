@@ -243,8 +243,8 @@ worker 是 `workers + 3` 个线程，不随连接数涨）。
 （`c6c build --release`，仍静态 ELF，产物 **5,363,848 字节**，缓存热构建约
 0.55 s）。C99 后端在 0.7.0 + v2 这一对下**已支持任务帧 async**，
 `make release-c99`（同一套 `C6C` / `C6C_RT`，经 `scripts/build_c99.sh` 调
-`gcc -O2 -static`）可作 native 之外的备用/对照路径（构建约 453 s、
-产物 5,512,552 字节）。性能门禁仍一律在 `make release` 产物上测。
+`gcc -O2 -static`）可作 native 之外的备用/对照路径（构建约 454 s、
+产物 5,512,664 字节）。性能门禁仍一律在 `make release` 产物上测。
 真实 RTT 门禁（4v4 默认阻塞延迟 5/10 ms、c=64/128/256、全部 200）实测 ratio
 0.9986–1.0064（PASS，≥0.95）；loopback CPU 参考只有 3.7–23.0%（不作门禁）；
 高并发 5ms/c=256 异步延迟对照 ratio 约 0.89（CPU/连接分布容量限制，见
@@ -261,7 +261,7 @@ make toolchain        # 必须打印：TOOLCHAIN: ok c6c 0.7.0 + rt v2 (epoll)
 JOBS=16 make debug    # toolchain 已是前置
 JOBS=16 make test
 JOBS=8  make release  # native 0.7.0 + -O2 → build/airouter-release
-JOBS=8  make release-c99   # C99 后端（0.7.0 + v2，备用/对照，约 453 s）
+JOBS=8  make release-c99   # C99 后端（0.7.0 + v2，备用/对照，约 454 s）
 # 换机器 / 显式指定：C6C 与 C6C_RT 必须成对一起传
 C6C=/path/c6c/build/c6c C6C_RT=/path/c6c/lib/rt.c6 make debug
 ```

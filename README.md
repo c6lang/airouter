@@ -135,14 +135,14 @@ curl -sS -i -X POST http://127.0.0.1:8080/v1/chat/completions \
 | `make check` | 约 2 s | 前端检查 |
 | `make test` / `scripts/test_parallel.sh` | 约 5.6 s（并行段） | 21 个模块，0 失败 |
 | `make release` | 约 0.55 s（缓存热） | native 静态 ELF，**5,363,848 字节** |
-| `make release-c99` | 约 453 s | C99 单 TU 退路 `gcc -O2 -c`，**5,512,552 字节** |
+| `make release-c99` | 约 454 s | C99 单 TU 退路 `gcc -O2 -c`，**5,512,664 字节** |
 | `make e2e` | 约 1 s | `tests/e2e.py` **19 项**全过 |
 | `make link-audit` | 0.03 s | 两个产物都静态、无 NEEDED/INTERP |
 
 C99 路径慢在 `gcc -O2`：c6c 的 C 后端把整个程序（含它自带的 libc）发射成**一个**
 大 C 文件，这一段只能整个编，所以第二段的并行度在这里退化成 1（单 TU 退路）。
 相同工具链（0.7.0 + v2）下 native release 产物 **5,363,848 字节**，C99
-release 产物 **5,512,552 字节**；默认交付与性能门禁仍走 native。
+release 产物 **5,512,664 字节**；默认交付与性能门禁仍走 native。
 
 ## 常用目标
 
@@ -174,7 +174,7 @@ async 帧在两个后端都支持：
   约 5.36 MB，是交付与性能门禁的路径。
 - **C99（备用/对照）= `make release-c99`**：先 `c6c --emit-c` 得到可移植 C，再用
   `gcc -O2 -static -pthread` 链接；产物能被普通工具链审阅、复现、重新优化，
-  但构建约 453 s、产物约 5.51 MB。两者都写 `build/airouter-release`，
+  但构建约 454 s、产物约 5.51 MB。两者都写 `build/airouter-release`，
   后跑的覆盖先跑的；要审计/对比就分别跑完再 `make link-audit`。
 
 `scripts/build_c99.sh` 会按「逐 TU `--emit-c` → 逐 TU `--emit-ctu` + 运行时锚点

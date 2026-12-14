@@ -830,7 +830,7 @@ make release    # JOBS=$(nproc) 钳到 16 → c6c build --release -j $JOBS
 # release-c99（备用/对照）：同一对工具链（0.7.x + v2）的 C99 后端 + gcc 优化 + 静态链接
 #   三阶段并行：逐 TU --emit-c（xargs -P）→ 逐 TU gcc -c（xargs -P）→ 一次链接
 make release-c99  # JOBS 同左 → scripts/build_c99.sh -j $JOBS
-                  #   产物 build/airouter-release（约 453 s，约 5.51 MB）
+                  #   产物 build/airouter-release（约 454 s，约 5.51 MB）
 ```
 
 判据（`make link-audit`）：两个产物都 `statically linked`；`readelf -dW` 无
@@ -899,7 +899,7 @@ K8s：Deployment（3+ 副本，`/readyz` 探针）、Service、Ingress 终止 TL
    自动失效重编。C99 后端的 async 帧缺口已由 c6c 提交 `7099dcb` 补齐，
    所以 `make release-c99` 与 `make release` 用**同一对工具链**；默认交付
    与性能门禁仍走 native（约 5,363,848 字节、缓存热构建约 0.55 s），C99
-   路径（约 453 s、5,512,552 字节）作备用/对照。两种产物都是
+   路径（约 454 s、5,512,664 字节）作备用/对照。两种产物都是
    静态 ELF；`tests/e2e.py` 19 项全过。
 10. **性能口径与高并发 CPU 上限**：真实 RTT 门禁的精确判据是
     `proxy_rps / direct_rps >= 0.95`（4v4 假上游默认阻塞延迟、c=64/128/256、
