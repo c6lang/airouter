@@ -46,10 +46,10 @@ make link-audit && make e2e` 全绿；两产物都 `statically linked`、无 NEE
 
 ## 2. M1 — 基础层（base/util/cfg）
 
-- [ ] `air.base`：Role/IdentKind/Error/Identity、时钟、随机
-- [ ] `air.util`：`Buf`、字符串比较/查找/切分、十六进制、`strmap`、
+- [ ] [sub-002] `air.base`：Role/IdentKind/Error/Identity、时钟、随机
+- [ ] [sub-003] `air.util`：`Buf`、字符串比较/查找/切分、十六进制、`strmap`、
   JSON 快扫（顶层 `"model"`/`"stream"`）、`json_escape_into`、日志
-- [ ] `air.cfg`：env + argv（`--listen/--workers/--store/--redis/--node-id/
+- [ ] [sub-002] `air.cfg`：env + argv（`--listen/--workers/--store/--redis/--node-id/
   --admin-email/--admin-password/--log-level/--version/--help`）
 - [ ] 单测：Buf 增长/溢出、strmap 碰撞与缺失、JSON 快扫（转义、嵌套、缺失）、
   cfg 默认值与非法值
@@ -64,11 +64,11 @@ make link-audit && make e2e` 全绿；两产物都 `statically linked`、无 NEE
 - [ ] `air.state`：不可变快照 + 引用计数、`state_boot`（空库引导超管+随机
   JWT 密钥）、`state_reload`（版本比较）、`state_mutable`/`state_commit`（CAS）、
   查找函数（strmap）
-- [ ] `air.store`：`interface Store` + FileStore（原子写 + flock + 版本比对 +
+- [ ] [sub-004] `air.store`：`interface Store` + FileStore（原子写 + flock + 版本比对 +
   `files/` 子目录）
-- [ ] `air.store_redis`：最小 RESP 客户端（AUTH/SELECT/GET/SET/DEL/EXPIRE/
+- [ ] [sub-004] `air.store_redis`：最小 RESP 客户端（AUTH/SELECT/GET/SET/DEL/EXPIRE/
   INCRBY/SET NX PX）+ RedisStore
-- [ ] `air.cfg` 补 store 相关字段解析
+- [ ] [sub-002] `air.cfg` 补 store 相关字段解析
 - [ ] 单测：编解码往返、坏文档拒绝、CAS 冲突、并发引导只成功一次、
   文件原子性（写一半不留残档）、Redis 用假服务端（python3 或 c6）
 - [ ] `--check` 子命令：加载配置与 State 并打印摘要（不监听）
@@ -202,8 +202,10 @@ handler 能拿到正确状态与 body。
 
 - [ ] `tests/e2e.py`：假上游（明文）+ 真二进制 + curl，覆盖设计 §6/§7/§8
   全部验收点；一条命令跑完，失败打印响应
-- [ ] `bench/fakeup.c6`：4 worker 假上游（JSON + SSE）
-- [ ] `scripts/bench_gate.sh`：直连 vs 代理 3 轮中位数，断言 ≥95%
+- [ ] [sub-005] `bench/fake_upstream.c6`：单文件假上游（keep-alive、JSON + SSE、
+  `--latency-ms`/`--fail-every`/`--chunks`，热路径零 malloc）
+- [ ] [sub-005] `bench/run_bench.sh` + `bench/post.lua`：直连 vs 代理 `--rounds`
+  轮中位数，ratio < 0.95 退出 2；网关未就绪时 SKIP 且 exit 0
 - [ ] `docs/BENCH.md`：机器、commit、数字、p99、CPU/RSS、口径
 - [ ] `docs/API.md`（数据面 + 登录）、`docs/MCP.md`（工具表）、
   `docs/CONFIG.md`（全参数）、`docs/DEPLOY.md`（systemd/k8s/ingress）
