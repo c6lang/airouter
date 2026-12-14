@@ -828,6 +828,26 @@ K8s：Deployment（3+ 副本，`/readyz` 探针）、Service、Ingress 终止 TL
 6. **不支持 HTTP/2 入站**；上游也只走 HTTP/1.1。
 7. **单进程内 State 快照全量复制**：用户/模型规模上限由 State Arena
    大小决定（默认 16 MiB，约 2 万用户/2 千模型），重载是 O(文档大小)。
+8. **并发规模受三样东西同时约束**，启动期会把实际值打进日志
+   （`conn budget: max_conns=N nofile=cur/hard timer_slots=M`）：
+   - **fd 软限**：默认 1024 只能撑 ~500 连接；`--max-conns 60000` 会把目标
+     fd 折算成 `2*max_conns+256` 并在启动期 `setrlimit` 抬软限（受硬限约束，
+     抬不到只 WARN 不退出）。容器/ systemd 必须配 `LimitNOFILE`，否则会被
+     hard limit 卡住。
+   - **定时器槽**：`tmr_init_cap(min(max_conns, fd预算/2))`。表满时 `tmr_arm`
+     返回 0（**拒绝**新连接），不再静默丢弃 deadline —— 后者会导致请求永不
+     超时，属于正确性 bug，不是容量取舍。
+   - **每连接常驻内存**：读写缓冲默认 **2 KiB**（`air.http` 入站、`air.up`
+     收/发各一份），请求头/响应头超过 2 KiB 时按 2048→4096→8192→16384
+     翻倍增长（上限 16384，超了 431），一次连接最多 3 次 realloc，热路径
+     仍然零分配。按 2 KiB 档算，每连接约 8 KiB（含结构体），10 万连接
+     ≈ 800 MB；10 万连接的另一个前提是 `--nofile ≥ 200256`。
+9. **运行时并发模型取决于构建方式**：c6c 0.6.7 的原生后端在协程 `await`
+   `c6_io` 上若拿不到 epoll（静态链接缺 `epoll_create1` 弱符号）会退回
+   「每挂起协程一条 OS 线程 + poll」，实测 64 连接即涨到 69 线程、`-c 128`
+   吞吐掉两个数量级。**性能门禁必须在 release（C99→gcc+glibc）产物上测**，
+   debug 产物只用于功能调试；若两者都要能跑高并发，需要修 c6c 运行时
+   （已单独派工，见 TODO §13）。
 
 ## 14. 里程碑
 
