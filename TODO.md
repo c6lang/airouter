@@ -286,15 +286,16 @@ monitor 验收后才合并（worker 从不跑 git）。
 | `[sub-040]` | air.tlsa/tlsa_rec `enum Error` 成员加前缀（消除文本内联重名） | src/air/tlsa.c6、tlsa_rec.c6 | ✅ 已合并（86/44 test；`make check` 仍红=编译器合并 TU 问题，见 sub-042） |
 | `[sub-041]` | 修 auth JWT 篡改测试的 base64url 尾位 flake | src/air/auth.c6 | ✅ 已合并（改签名段中间字符 d2+4；3/3 干净；auth 仍 1199 行） |
 | `[sub-038]` | rt.c6 调度器 `__thread` 化 + app 多 worker（SO_REUSEPORT） | c6c/lib/rt.c6、src/air/app.c6、cluster.c6 | 🚧 在飞（worktree 内 `rt_local.c6` 验证，完成后由 monitor 装回 c6 仓） |
-| `[sub-042]` | c6c `check`（pm_check）多源 `-fsyntax-only` 的 `enum Error` 误报 | /home/winger/c6/c6c/src/*.c6 | 🚧 在飞（根因已定：22 源合并成一个 TU 时 `jsk_find` 类似的多源扫描把 std.core.err 号段算成 0） |
-| `[sub-043]` | M7 openai：chat/responses 转发泵 + `/v1/models` + 计量 | src/air/openai.c6 | 🚧 在飞（唯一出来的失败用例 `chat-nonstream` 等它） |
-| `[sub-044]` | 修 `opreg.jsk_find`：逗号后空白导致后续顶层 key 全丢（`login-ok` -32600） | src/air/opreg.c6 | 🚧 在飞（已手工复现：紧凑 JSON 200，Python `json.dumps` 带空格 → method required） |
+| `[sub-042]` | c6c `check` 多源合并 TU 的 `enum Error` 误报 | /home/winger/c6/c6c/src/{src,mod,parse_data}.c6 | ✅ 已修并提交 c6 仓 `d20c026`（根因：`.c6` 每展开一次就新建 SrcFile，多 TU 进程文件 id 冲过 8192 → `mod_of_file` 返回 0 → 错误码枚举号段算成 0 → 假重定义；改为所有模式按路径缓存文件身份 + `module` 声明按（名,偏移）容忍重复展开。`make check` rc=0；c6 套件 run-tests 139/0+78/2/0、diag 327/0、std 397/0、pm 88/0、lint 通过） |
+| `[sub-043]` | M7 openai：chat/responses 转发泵 + `/v1/models` + 计量 | src/air/openai.c6 | 🚧 在飞（e2e `chat-nonstream` 等它） |
+| `[sub-044]` | 修 `opreg.jsk_find`：逗号后空白导致后续顶层 key 全丢（`login-ok` -32600） | src/air/opreg.c6 | ✅ 已合并（逗号后 `jsk_ws`；回归 10 行；opreg 1200 行顶格；opreg 239 test 0 failure） |
 | `[sub-045]` | M8a admin：State 唯一写路径（用户/key/供应商/模型/绑定/限额）+ 审计 + 读侧 ops | src/air/admin.c6、opreg.c6 | 🚧 在飞（e2e `admin-create-user` / `admin-create-key` 等它） |
+| `[sub-046]` | 修 `mcp_emit_content` 信封缺根 `}`（所有 `tools/call` 响应非法 JSON） | src/air/mcp.c6 | ✅ 已合并（补根 `}` + 回归 1 块；mcp 257 test 0 failure；e2e `login-ok`/`mcp-tools-list`/`mcp-call-list`/`mcp-unknown-op` 转 PASS → PASS 10 / FAIL 1 / SKIP 8） |
 
 依赖链：**已通** base/cfg/util → store/state → http → auth → reg → up → app →
-cluster → mcp/opreg；**在飞** openai(M7) / admin(M8a) / 多 worker(sub-038) /
-c6c check(sub-042)；**待派** M9b-3（usage flusher / 信号排空 / 心跳）→
-M10c（性能门禁 ≥95% + 并发曲线 + README）。
+cluster → mcp/opreg（e2e 除 admin/chat 链外全 PASS）；**在飞** openai(M7) /
+admin(M8a) / 多 worker(sub-038)；**待派** M9b-3（usage flusher / 信号排空 /
+心跳）→ M10c（性能门禁 ≥95% + 并发曲线 + README）。
 
 本轮已知阻塞：
 
@@ -348,3 +349,29 @@ M10c（性能门禁 ≥95% + 并发曲线 + README）。
    `std/net/tlsrec`、`std/net/quictls`、`std/data/json`。后者有 worker 直接把
    `std/data/json.c6` 改成切片版，但那份补丁在 c6 仓库里连 `json.c6` 自己都编不过，
    已回滚（`git checkout -- std/data/json.c6`，回归 82/0）。
+
+## 15. 2026-12-15 进展与踩坑
+
+1. **`make check` 红是 c6c 的 bug，已修**（c6 仓 `d20c026`）：`.c6` 的 import 是文本内联，
+   以前每个非 CTU 模式每次展开都新建一个 `SrcFile`；一个进程同时编多个 TU
+   （`c6c check` 把 22 个源压进同一预处理栈、`c6c -o a x.c6 y.c6` 多 TU）时文件 id
+   累加冲过 8192，而 `FILES.by_id`/`FILE_MOD`/`C6K_CLASS` 都是 8192 项、`Tok.file`
+   是 u16 → `mod_of_file()` 返回 0 → `std.core.err` 的 `enum Error` 号段基址算成 0、
+   成员登记成裸值 → 假 `redeclaration of 'INVAL'`。修法：所有模式按路径缓存 `.c6`
+   文件身份（展开语义不变，`pragma_once` 仍只在 CTU 预置）+ `module` 声明按
+   （模块名, 声明偏移）容忍重复展开（真写两条仍报错）。
+   - 验证：`make check` rc=0；c6 套件 `run-tests` 139/0 与 78/2/0、`diag-tests` 327/0、
+     `std-tests -j8` 397/0、`pm-tests` 88/0（**必须用原位 `./build/c6c`**，拷到 /tmp
+     会因找不到 sibling 的 `lib/rt.c6`/资源而大面积失败）、`lint.sh` 通过。
+2. **MCP JSON 读取器不认逗号后空白**（`air.opreg` `jsk_find`，已修）：跳逗号后没
+   `jsk_ws`，下一轮把空格当键的开引号，导致 Python `json.dumps` 默认带空格报文
+   里 `id`/`method` 全丢 → `-32600 method required` 且 id 回 null。修后带空格/紧凑
+   都正常；opreg 1200 行顶格。
+3. **`tools/call` 信封缺根 `}`**（`air.mcp` `mcp_emit_content`，已修）：`}],\"isError\":false}`
+   少最后一个 `}`，所有 `tools/call` 响应非法 JSON；补 `}}` + 回归测试。e2e 由此
+   `login-ok`/`mcp-tools-list`/`mcp-call-list`/`mcp-unknown-op` 全转 PASS
+   （PASS 10 / FAIL 1 / SKIP 8，唯一 FAIL 是 `admin-create-user` 等 sub-045）。
+4. **auth JWT 篡改 flake 已修**（sub-041）：改 base64url 最后一个字符可能只改填充位、
+   解码后签名字节不变；改成改签名段中间字符 `d2+4`。
+5. **tlsa/tlsa_rec enum 成员加前缀**（sub-040）虽不再必要（check 根因在 c6c），但
+   消除了文本内联时 `enum Error` 成员撞名的隐患，保留。
