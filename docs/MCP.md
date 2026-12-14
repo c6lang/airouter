@@ -93,7 +93,8 @@ state_version:7}`。`ops_visible` 是当前身份可见的操作数。
               "result":{"uid":2,"email":"bob@example.com","role":"user"}}]}
 ```
 
-未知/不可见操作 → `NOTFOUND`（不泄漏存在性）。
+未知操作名 → JSON-RPC `-32602`（与 `api.call` 同一条通道，见 §2.4 的表）；
+查得到操作但该字段/对象业务上不存在 → `isError:true` + `NOTFOUND`。
 
 ### 2.4 `api.call`
 
