@@ -271,9 +271,15 @@ M8a(admin，需 M3) → M7(openai，需 M5+M6+M4) → M9b(cluster/app 接线) �
 
 本轮已知阻塞：
 
-- **默认 profile 就是 DeepSeek 官方 `deepseek-v4.1-flash`**：`~/.dsh/settings.yaml`
-  里新加的 `ds-flash` 只是一个**独立 provider 条目**，要重启才进 profile 列表；
-  想用官方 flash 不必等它——不指定 `profile` 派工即可。
+- **当前会话的供应商不是官方 DeepSeek**：env 是 `UYA_AGENT_PROVIDER=opencode`、
+  `UYA_AGENT_BASE_URL=https://opencode.ai/zen/go/v1/`、`UYA_AGENT_MODEL=deepseek-v4.1-flash`
+  ——模型名是 deepseek 系，但走的是 **opencode zen 中转**。官方直连已用
+  `DEEPSEEK_API_KEY` 验过（`GET /models` 200、`POST /chat/completions` 200/0.4s、
+  `effort` 支持 low/high/max）。要切官方：退出会话后
+  `source ~/ds.conf && exec dsh`；`~/.dsh/settings.yaml` 里已加好 `ds-flash`
+  provider + worker（`apiKeyEnv: DEEPSEEK_API_KEY`），重启后派工加
+  `profile="ds-flash"` 即可。**运行期不可切换**（profile 启动时读入内存，
+  `subagent(profile="ds-flash")` 会报 `unknown worker profile`）。
 - **`qwen4-35b` 只能单并发**：并行派两个 qwen worker，第二个会被饿死（`sub-010`
   等 `sub-005` 的槽位等了 1 小时，`tests/` 一个字没写）。规则：**同时只派一个
   qwen worker**，其余走默认模型。
