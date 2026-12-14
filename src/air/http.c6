@@ -5,19 +5,16 @@
  *
  * 约定（DESIGN §5.8）：
  *   - 一个连接一个 HttpConn，in/body 缓冲挂在连接上、跟连接同生共死
- *     （不 free 单个字段，keep-alive 直接 hc_reset 复用缓冲）；
+ *     （keep-alive 用 hc_reset 复用，只 memmove 掉已消费的前缀 = pipelining）；
  *   - hc_fill 返回 >0 字节 / 0 EOF / -1 错 / -2 EAGAIN。它**不 await**：
  *     调用方先 `await c6_io(fd, C6_CO_EV_READ)` 再调用，fd 必须 O_NONBLOCK；
  *   - hc_parse 返回 1 完整 / 0 还要读 / -1 坏；坏在哪看 hc_err（400/431/413/501）；
- *   - 热路径零分配：每请求只用连接自带的 in/body 缓冲；pipelining 靠 hc_reset
- *     只 memmove 已消费的前缀（剩下的字节就是下一个请求的起点）。
+ *   - 热路径零分配：缓冲 2 KiB 起步，装不下时才按需翻倍（hc_in_room）。
  *
- * 为什么自己扫起始行而不用 std.net.http：**实测互斥**（c6c 0.6.7）。只要同一编译
- * 里存在 air.base/air.util 导出的 `Str` 别名（本项目到处都有），std.text.str 自带的
- * `struct Str { char[:] s; }` 就会和它撞车，`self->s` 被解析成 `char[:]` 而报「结构体
- * 没有成员 's'」。所以只借 std 的词法口径（tchar、obs-fold 不收、值里不许有控制字符），
- * 实现是本模块的单趟指针扫描 —— 正好是本模块的职责（DESIGN §2），且能区分
- * 400/431/413/501（std 只给 PARSE）。
+ * 为什么自己扫起始行而不用 std.net.http：**实测互斥**（c6c 0.6.7）。同一编译里
+ * 只要有 air.base/air.util 导出的 `StrS` 别名，std.text.str 的 `struct Str`
+ * 就会撞车（`self->s` 被当成 `char[:]`）。所以只借 std 的词法口径，实现是单趟
+ * 指针扫描：正好是本模块的职责（DESIGN §2），且能区分 400/431/413/501。
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,11 +35,10 @@ typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import
 #define HTTP_MAX_HDRS 64
 /* 请求头硬上限（AIR_MAX_HEAD 同值；宏不跨 import 稳定传递，故本地再钉一次） */
 #define HTTP_MAX_HEAD 16384
-/* 连接缓冲初始容量：一次 read 就能把头连同小 body 一起取回（DESIGN §9.2） */
-#define HTTP_IN_CAP 16384
-/* 栈上临时读区：只有 in 快满、需要扩容时才走这条路 */
-#define HTTP_READ_CHUNK 16384
-/* 直接读的最小空闲量：小于它就改走临时区，避免每字节一次 syscall */
+/* 入站缓冲初始容量 2 KiB：够装普通请求头 + 小 body，每连接常驻按 DESIGN §9
+ * 从 16 KiB 压到 2 KiB；装不下再翻倍（见 hc_in_room） */
+#define HTTP_IN_CAP 2048
+/* 空闲少于此值就翻倍：再读一次就满了，干脆长一档，别退化成每次读 100 字节 */
 #define HTTP_READ_MIN 1024
 #define HTTP_HEAD_BUF 768
 #define HTTP_ERR_BUF 1024
@@ -106,6 +102,7 @@ struct HttpConn {
     int ck_pos;       /* chunked 下一个未消费字节在 in 里的偏移 */
     i64 ck_left;      /* 当前块的剩余数据字节 */
     int streaming;    /* http_stream_begin 之后为 1 */
+    char *view_base;  /* 上一次解析头时 in.p 的值：变了说明视图失效（搬块） */
 };
 
 /* ---- 生命周期 ---- */
@@ -142,15 +139,13 @@ void hc_destroy(HttpConn *c)
     free(c);
 }
 
-/* keep-alive 复用：只清解析状态，缓冲留着（AGENTS §9.3）。**不清空 in**：
+/* keep-alive 复用：只清解析状态，缓冲留着（涨过不缩）。**不清空 in**：
  * pipelining 时后面的字节已属于下一个请求，只 memmove 掉已消费的前缀。 */
 void hc_reset(HttpConn *c)
 {
     int keep = 0;
     if (!c) return;
-    /* 报文坏过：consumed 不可信（解析在半路返回），整段丢弃 */
-    if (c->err != HERR_NONE)
-        c->consumed = c->in.len;
+    if (c->err != HERR_NONE) c->consumed = c->in.len;  /* 坏过：consumed 不可信 */
     keep = c->in.len - c->consumed;
     if (keep < 0) keep = 0;
     if (keep > 0 && c->consumed > 0)
@@ -160,17 +155,15 @@ void hc_reset(HttpConn *c)
     air.util.buf_reset(&c->body);
     c->parsed = 0, c->eof = 0, c->err = HERR_NONE, c->hd_done = 0;
     c->consumed = 0, c->body_off = 0, c->body_got = 0, c->streaming = 0;
-    c->ck_state = 0, c->ck_pos = 0, c->ck_left = 0;
-    /* 下一个请求的首字节早就到了（P 之后那个）：时间戳从这里算起 */
-    if (keep > 0)
+    c->ck_state = 0, c->ck_pos = 0, c->ck_left = 0, c->view_base = c->in.p;
+    if (keep > 0)  /* 下一个请求的首字节早就到了：时间戳从这里算起 */
         c->req.rx_ms = air.base.air_mono_ms();
 }
 
 /* 首字节时间只打一次 */
 static void hc_stamp(HttpConn *c)
 {
-    if (c && c->req.rx_ms == 0)
-        c->req.rx_ms = air.base.air_mono_ms();
+    if (c && c->req.rx_ms == 0) c->req.rx_ms = air.base.air_mono_ms();
 }
 
 /* 测试与「字节已在内存里」的场景：直接往 in 里追加，不碰 fd */
@@ -185,50 +178,7 @@ int hc_feed(HttpConn *c, const void *p, int n)
     return 0;
 }
 
-/* read 的返回值归一化：>0 字节 / 0 EOF / -1 错 / -2 EAGAIN */
-static int hc_fill_ret(HttpConn *c, long n)
-{
-    if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? -2 : -1;
-    if (n == 0) {
-        c->eof = 1;
-        return 0;
-    }
-    c->in.len += (int)n;
-    hc_stamp(c);
-    return (int)n;
-}
-
-int hc_fill(HttpConn *c)
-{
-    int room = 0;
-    int rc = 0;
-    long n = 0;
-    if (!c || c->fd < 0) return -1;
-    room = c->in.cap - c->in.len;
-    if (room >= HTTP_READ_MIN) {
-        /* 直接读进连接缓冲：一次 copy 都不多花 */
-        do {
-            n = (long)read(c->fd, c->in.p + c->in.len, (usize)room);
-        } while (n < 0 && errno == EINTR);
-        return hc_fill_ret(c, n);
-    }
-    /* in 快满：借栈上临时区读一块再交给 buf_put 扩容；临时区放块内免 memset */
-    {
-        char tmp[HTTP_READ_CHUNK] = { 0 };
-
-        do {
-            n = (long)read(c->fd, tmp, sizeof tmp);
-        } while (n < 0 && errno == EINTR);
-        if (n <= 0) return hc_fill_ret(c, n);
-        rc = air.util.buf_put(&c->in, tmp, (int)n) catch e { return -1; };
-    }
-    if (rc != 0) return -1;
-    hc_stamp(c);
-    return (int)n;
-}
-
-/* ---- 解析：起始行 / 头 / body ---- */
-
+/* 解析失败：记下 HERR_* 原因（调用方按它回状态码），统一返回 -1 */
 static int hc_fail(HttpConn *c, int kind)
 {
     if (c)
@@ -236,11 +186,52 @@ static int hc_fail(HttpConn *c, int kind)
     return -1;
 }
 
+/* 保证 in 至少有 HTTP_READ_MIN 空闲，必要时翻倍。为什么翻倍而不是按需精确算：
+ * 头的大小分布集中（几百字节到几 KB），翻倍到 16 KiB 最多 3 次，之后整条连接
+ * 不再动堆，热路径零 malloc（AGENTS §0.2.1）。头阶段顶到 HTTP_MAX_HEAD 还装不
+ * 下就是 431；头解析完之后 body 也攒在 in 里，那次上限由 max_body 在 hc_parse
+ * 挡。涨过不缩：keep-alive 的下一条请求头分布相同，缩回去只会再涨一次。
+ * realloc 可能挪块：hc_parse 比对 in.p 与 view_base 即知视图失效，重扫一遍。 */
+static int hc_in_room(HttpConn *c)
+{
+    int room = c->in.cap - c->in.len;
+    int want = c->in.cap > 0 ? c->in.cap * 2 : HTTP_IN_CAP;
+
+    if (room >= HTTP_READ_MIN) return 0;
+    if (!c->hd_done && want > HTTP_MAX_HEAD) want = HTTP_MAX_HEAD;
+    if (want <= c->in.cap) return room > 0 ? 0 : -1;   /* 头到顶了：431 */
+    char *np = (char *)realloc(c->in.p, (usize)want);
+    if (!np) return -1;
+    c->in.p = np;
+    c->in.cap = want;
+    return 0;
+}
+
+int hc_fill(HttpConn *c)
+{
+    long n = 0;
+    if (!c || c->fd < 0) return -1;
+    if (hc_in_room(c) != 0)
+        return hc_fail(c, c->hd_done ? HERR_BODY : HERR_HEAD);
+    /* 一次 read 直接落进连接缓冲：不多一次 copy，也不占栈 */
+    do {
+        n = (long)read(c->fd, c->in.p + c->in.len,
+                       (usize)(c->in.cap - c->in.len));
+    } while (n < 0 && errno == EINTR);
+    /* 返回值归一化：>0 字节 / 0 EOF / -1 错 / -2 EAGAIN */
+    if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? -2 : -1;
+    if (n == 0) { c->eof = 1; return 0; }
+    c->in.len += (int)n;
+    hc_stamp(c);
+    return (int)n;
+}
+
+/* ---- 解析：起始行 / 头 / body ---- */
+
 /* 头结束位置（"\r\n\r\n" 之后）。0 = 还要读；-1 = 超 16 KiB（431） */
 static int hc_scan_head(HttpConn *c)
 {
-    int i = 0;
-    int n = c->in.len;
+    int i = 0, n = c->in.len;
     for (i = 0; i + 3 < n; i++) {
         if (c->in.p[i] != '\r' || c->in.p[i + 1] != '\n') continue;
         if (c->in.p[i + 2] != '\r' || c->in.p[i + 3] != '\n') continue;
@@ -256,7 +247,7 @@ static void hc_split_target(HttpConn *c)
 {
     StrS t = c->req.target;
     int i = 0;
-    for (i = 0; i < t.len; i++) {
+    for (; i < t.len; i++) {
         if (t.data[i] == '?') {
             c->req.path = (StrS){ t.data, i };
             c->req.query = (StrS){ t.data + i + 1, t.len - i - 1 };
@@ -375,10 +366,7 @@ StrS hc_header(HttpConn *c, StrS name)
 /* 逐个头定语义。集中在一处：走私防护要求「CL 与 TE 一起看」，拆开就漏 */
 static int hc_framing(HttpConn *c)
 {
-    int i = 0;
-    int have_cl = 0;
-    int have_te = 0;
-    int chunked = 0;
+    int i = 0, have_cl = 0, have_te = 0, chunked = 0;
     i64 clv = 0;
     for (i = 0; i < c->req.nhdrs; i++) {
         StrS n = c->req.hdrs[i].name;
@@ -417,23 +405,16 @@ static int hc_parse_hdrs(HttpConn *c, StrS hd, int *pos)
 {
     StrS line = S("");
     for (;;) {
-        int colon = -1;
         int i = 0;
-        StrS name = S("");
-        StrS value = S("");
+        StrS name = S(""), value = S("");
         if (!hc_line(hd, pos, &line)) return hc_fail(c, HERR_BAD);
         if (line.len == 0) return 0;
         if (line.data[0] == ' ' || line.data[0] == '\t') return hc_fail(c, HERR_BAD);
-        for (i = 0; i < line.len; i++) {
-            if (line.data[i] == ':') {
-                colon = i;
-                break;
-            }
-        }
-        if (colon <= 0) return hc_fail(c, HERR_BAD);
-        name = (StrS){ line.data, colon };
-        value = air.util.str_trim((StrS){ line.data + colon + 1,
-                                         line.len - colon - 1 });
+        for (i = 0; i < line.len && line.data[i] != ':'; i++)
+            ;
+        if (i <= 0 || i >= line.len) return hc_fail(c, HERR_BAD);
+        name = (StrS){ line.data, i };
+        value = air.util.str_trim((StrS){ line.data + i + 1, line.len - i - 1 });
         if (!hc_token_ok(name) || !hc_text_ok(value)) return hc_fail(c, HERR_BAD);
         if (c->req.nhdrs >= HTTP_MAX_HDRS) return hc_fail(c, HERR_HEAD);
         c->req.hdrs[c->req.nhdrs].name = name;
@@ -447,22 +428,14 @@ static int hc_parse_head(HttpConn *c, int head_end)
 {
     StrS hd = { c->in.p, head_end };
     StrS line = S("");
-    int pos = 0;
-    int sp1 = -1;
-    int sp2 = -1;
-    int i = 0;
-    int maj = 0;
-    int min = 0;
+    int pos = 0, sp1 = 0, sp2 = 0, i = 0, maj = 0, min = 0;
     if (!hc_line(hd, &pos, &line)) return hc_fail(c, HERR_BAD);
-    for (i = 0; i < line.len; i++) {
-        if (line.data[i] != ' ') continue;
-        if (sp1 < 0) {
-            sp1 = i;
-            continue;
-        }
-        sp2 = i;
-        break;
-    }
+    for (i = 0; i < line.len && line.data[i] != ' '; i++)
+        ;
+    sp1 = i;
+    for (i = sp1 + 1; i < line.len && line.data[i] != ' '; i++)
+        ;
+    sp2 = i;
     /* METHOD SP TARGET SP VERSION：三段都不许空 */
     if (sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 1 >= line.len) return hc_fail(c, HERR_BAD);
     c->req.method = (StrS){ line.data, sp1 };
@@ -492,11 +465,8 @@ static int hc_hexval(int ch)
 /* 解析一行 chunk 大小（含块扩展），成功后推进到数据起点 */
 static int hc_chunk_size(HttpConn *c)
 {
-    int i = c->ck_pos;
-    int n = c->in.len;
+    int i = c->ck_pos, n = c->in.len, any = 0, digits = 0;
     u64 v = 0;
-    int any = 0;
-    int digits = 0;
     for (; i < n; i++) {
         int d = hc_hexval((int)(unsigned char)c->in.p[i]);
         if (d < 0) break;
@@ -581,17 +551,24 @@ static int hc_chunk_step(HttpConn *c)
 
 int hc_parse(HttpConn *c)
 {
-    int head = 0;
+    int head = 0, got = 0;
     i64 need = 0;
-    int got = 0;
     if (!c) return -1;
     if (c->parsed) return 1;
     if (c->err != HERR_NONE) return -1;
+    /* 缓冲搬过家（realloc 挪块）：method/hdrs 等视图指旧块。头字节还在，重扫
+     * 一遍即落回新块（比按差值平移安全：StrS 的 data 是 const 成员不能赋值） */
+    if (c->hd_done && c->in.p != c->view_base) {
+        c->view_base = c->in.p;
+        c->req.nhdrs = 0;
+        if (hc_parse_head(c, c->body_off) < 0) return -1;
+    }
     if (!c->hd_done) {
         head = hc_scan_head(c);
         if (head <= 0) return head;
         if (hc_parse_head(c, head) < 0) return -1;
         c->hd_done = 1;
+        c->view_base = c->in.p;
         c->body_off = head;
         c->ck_pos = head;
         hc_stamp(c);
@@ -667,15 +644,13 @@ struct HcStatus {
 };
 
 static const struct HcStatus hc_status[] = {
-    { 100, "Continue" }, { 200, "OK" }, { 201, "Created" },
-    { 204, "No Content" }, { 206, "Partial Content" },
-    { 301, "Moved Permanently" }, { 302, "Found" }, { 304, "Not Modified" },
-    { 307, "Temporary Redirect" }, { 400, "Bad Request" },
+    { 100, "Continue" }, { 200, "OK" }, { 201, "Created" }, { 204, "No Content" },
+    { 206, "Partial Content" }, { 301, "Moved Permanently" }, { 302, "Found" },
+    { 304, "Not Modified" }, { 307, "Temporary Redirect" }, { 400, "Bad Request" },
     { 401, "Unauthorized" }, { 403, "Forbidden" }, { 404, "Not Found" },
-    { 405, "Method Not Allowed" }, { 408, "Request Timeout" },
-    { 409, "Conflict" }, { 413, "Payload Too Large" },
-    { 415, "Unsupported Media Type" }, { 429, "Too Many Requests" },
-    { 431, "Request Header Fields Too Large" },
+    { 405, "Method Not Allowed" }, { 408, "Request Timeout" }, { 409, "Conflict" },
+    { 413, "Payload Too Large" }, { 415, "Unsupported Media Type" },
+    { 429, "Too Many Requests" }, { 431, "Request Header Fields Too Large" },
     { 500, "Internal Server Error" }, { 501, "Not Implemented" },
     { 502, "Bad Gateway" }, { 503, "Service Unavailable" },
     { 504, "Gateway Timeout" }
@@ -684,8 +659,7 @@ static const struct HcStatus hc_status[] = {
 /* 完整状态文本表（表驱动：加码只加一行） */
 StrS http_status_text(int status)
 {
-    int i = 0;
-    int n = (int)(sizeof hc_status / sizeof hc_status[0]);
+    int i = 0, n = (int)(sizeof hc_status / sizeof hc_status[0]);
     for (i = 0; i < n; i++) {
         if (hc_status[i].code == status) {
             char *p = (char *)hc_status[i].text;
@@ -709,25 +683,22 @@ static int hc_head(char *dst, int cap, int status, StrS ctype, i64 nbody,
 {
     StrS t = http_status_text(status);
     char *ct = (char *)"application/octet-stream";
-    int ctlen = 24;
-    int n = 0;
+    int ctlen = 24, n = 0, m = 0;
     if (!dst || cap <= 0) return -1;
     if (ctype.data && ctype.len > 0) ct = ctype.data, ctlen = ctype.len;
-    if (chunked) {
-        n = snprintf(dst, (usize)cap,
-                     "HTTP/1.1 %d %.*s\r\nContent-Type: %.*s\r\n"
-                     "Transfer-Encoding: chunked\r\nConnection: %s\r\n\r\n",
-                     status, t.len, t.data, ctlen, ct,
-                     keep ? "keep-alive" : "close");
-    } else {
-        n = snprintf(dst, (usize)cap,
-                     "HTTP/1.1 %d %.*s\r\nContent-Type: %.*s\r\n"
-                     "Content-Length: %lld\r\nConnection: %s\r\n\r\n",
-                     status, t.len, t.data, ctlen, ct, (long long)nbody,
-                     keep ? "keep-alive" : "close");
-    }
+    n = snprintf(dst, (usize)cap, "HTTP/1.1 %d %.*s\r\nContent-Type: %.*s\r\n",
+                 status, t.len, t.data, ctlen, ct);
     if (n < 0 || n >= cap) return -1;
-    return n;
+    if (chunked)
+        m = snprintf(dst + n, (usize)(cap - n),
+                     "Transfer-Encoding: chunked\r\nConnection: %s\r\n\r\n",
+                     keep ? "keep-alive" : "close");
+    else
+        m = snprintf(dst + n, (usize)(cap - n), "Content-Length: %lld\r\n"
+                     "Connection: %s\r\n\r\n", (long long)nbody,
+                     keep ? "keep-alive" : "close");
+    if (m < 0 || n + m >= cap) return -1;
+    return n + m;
 }
 
 /* 写满 n 字节，只有 EAGAIN 才 await 可写。MSG_NOSIGNAL 必须有：对端已关时
@@ -755,8 +726,7 @@ async int http_reply(void *p, int status, StrS ctype, StrS body)
 {
     HttpConn *c = (HttpConn *)p;
     char head[HTTP_HEAD_BUF] = { 0 };
-    int hn = 0;
-    int rc = 0;
+    int hn = 0, rc = 0;
     if (!c || status <= 0 || body.len < 0) return -1;
     if (body.len > 0 && !body.data) return -1;
     hn = hc_head(head, (int)sizeof head, status, ctype, (i64)body.len,
@@ -790,9 +760,7 @@ async int http_reply_error(void *c, int status, StrS code, StrS msg)
     char ecode[128] = { 0 };
     char body[HTTP_ERR_BUF] = { 0 };
     StrS type = S("");
-    int mn = 0;
-    int cn = 0;
-    int blen = 0;
+    int mn = 0, cn = 0, blen = 0;
     if (!c || status <= 0) return -1;
     /* 转义放不下就丢掉那段文本：宁可少一条 message，也不写半个 JSON */
     mn = air.util.json_escape_into(msg, emsg, (int)sizeof emsg);
@@ -858,37 +826,67 @@ async int http_stream_end(void *p)
 /* 断言：失败时用行号当错误码（不用手工编号，插测试也不会串号） */
 #define CHK(cond, msg) do { if (!(cond)) return err(__LINE__, msg); } while (0)
 
+/* 按 step 分片写进 socket，每片后 hc_fill + hc_parse：和 app_serve_conn 同节奏，
+ * 否则测不到 2 KiB 缓冲的翻倍路径。返回最后一次 hc_parse（1 / 0 / -1）。 */
+static int hc_push(int wr, HttpConn *c, const char *p, int n, int step)
+{
+    int off = 0, rc = 0;
+    while (off < n) {
+        int k = n - off < step ? n - off : step;
+        if (write(wr, p + off, (usize)k) != k) return -1;
+        off += k;
+        if (hc_fill(c) <= 0) return rc != 0 ? rc : -1;
+        rc = hc_parse(c);
+        if (rc != 0) return rc;
+    }
+    return rc;
+}
+
+/* 造一个总长正好 total 的合法请求头：多个 X-Pad，最后一行补足余量。
+ * 中间头的值给足 380 字节 —— 头个数必须 < 64（HTTP_MAX_HDRS 是另一道上限）。 */
+static int hc_mkhead(char *dst, int total)
+{
+    int o = snprintf(dst, (usize)total, "GET /v1/models HTTP/1.1\r\nHost: h\r\n");
+    int pad = total - o - 11;             /* "X-Pad: " + 值 + CRLF + 空行 */
+    while (o > 0 && o + 400 < total - 40) {
+        o += snprintf(dst + o, (usize)(total - o), "X-Pad%d: ", o);
+        memset(dst + o, 'a', 380);
+        o += 380;
+        memcpy(dst + o, "\r\n", 2);
+        o += 2;
+        pad = total - o - 11;
+    }
+    if (pad < 1) return -1;
+    memcpy(dst + o, "X-Pad: ", 7);
+    memset(dst + o + 7, 'a', (usize)pad);
+    memcpy(dst + o + 7 + pad, "\r\n\r\n", 4);
+    return total;
+}
+
 test "解析：最小 GET（方法/路径/查询/Host/空体）" {
     HttpConn *c = hc_new(-1, 1024);
     CHK(c != 0, "hc_new");
-    CHK(FEED(c, "GET /v1/models?limit=3 HTTP/1.1\r\nHost: a.example\r\n\r\n") == 0,
-        "hc_feed");
-    CHK(hc_parse(c) == 1, "应解析出完整请求");
-    CHK(air.util.str_eq(c->req.method, S("GET")), "method");
-    CHK(air.util.str_eq(c->req.path, S("/v1/models")), "path 应在 '?' 前断开");
-    CHK(air.util.str_eq(c->req.query, S("limit=3")), "query");
-    CHK(air.util.str_eq(c->req.host, S("a.example")), "Host 应单独存");
+    CHK(FEED(c, "GET /v1/models?limit=3 HTTP/1.1\r\nHost: a.example\r\n\r\n") == 0
+        && hc_parse(c) == 1, "应解析出完整请求");
+    CHK(air.util.str_eq(c->req.method, S("GET"))
+        && air.util.str_eq(c->req.path, S("/v1/models"))
+        && air.util.str_eq(c->req.query, S("limit=3"))
+        && air.util.str_eq(c->req.host, S("a.example")), "method/path/query/Host");
     CHK(c->req.keep_alive == 1 && c->req.nhdrs == 1, "1.1 默认保活 / 头数");
-    CHK(hc_body_len(c) == 0 && c->req.content_length == 0, "空体");
-    CHK(hc_err(c) == 0, "成功时 hc_err 应为 0");
+    CHK(hc_body_len(c) == 0 && c->req.content_length == 0 && hc_err(c) == 0, "空体");
     hc_destroy(c);
 }
 
 test "解析：keep-alive 按版本与 Connection 头" {
-    const char *req[4] = {
-        "GET / HTTP/1.1\r\n\r\n",
-        "GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
-        "GET / HTTP/1.0\r\n\r\n",
-        "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
-    };
+    const char *req[4] = { "GET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nConnection: close\r\n\r\n", "GET / HTTP/1.0\r\n\r\n",
+        "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n" };
     int want[4] = { 1, 0, 0, 1 };
     HttpConn *c = hc_new(-1, 1024);
-    int i = 0;
     CHK(c != 0, "hc_new");
-    for (i = 0; i < 4; i++) {
+    for (int i = 0; i < 4; i++) {
         CHK(hc_feed(c, req[i], (int)strlen(req[i])) == 0, "feed");
-        CHK(hc_parse(c) == 1, "解析");
-        CHK(c->req.keep_alive == want[i], "keep-alive 判定不对");
+        CHK(hc_parse(c) == 1 && c->req.keep_alive == want[i], "keep-alive 判定");
         hc_reset(c);
     }
     hc_destroy(c);
@@ -899,59 +897,47 @@ test "解析：头名大小写不敏感，重复头取第一个" {
     CHK(c != 0, "hc_new");
     FEED(c, "GET / HTTP/1.1\r\nX-Trace: one\r\nx-trace: two\r\nHost: h\r\n\r\n");
     CHK(hc_parse(c) == 1 && c->req.nhdrs == 3, "应收到 3 个头");
-    CHK(air.util.str_eq(hc_header(c, S("X-TRACE")), S("one")),
-        "大小写不敏感且取第一个");
-    CHK(hc_header(c, S("X-None")).len == 0, "查不到应给空");
+    CHK(air.util.str_eq(hc_header(c, S("X-TRACE")), S("one"))
+        && hc_header(c, S("X-None")).len == 0, "取第一个 / 查不到给空");
     hc_destroy(c);
 }
 
-test "解析：64 头通过，第 65 个头 → 431" {
-    char req[2048] = { 0 };
-    int o = 0;
-    int i = 0;
+test "解析：64 头通过，第 65 个头 → 431（头个数是独立于字节数的上限）" {
     HttpConn *c = hc_new(-1, 65536);
-    CHK(c != 0, "hc_new");
-    o += snprintf(req + o, sizeof req - o, "GET / HTTP/1.1\r\nHost: h\r\n");
-    for (i = 0; i < 63; i++)
-        o += snprintf(req + o, sizeof req - o, "X-H%d: v\r\n", i);
-    o += snprintf(req + o, sizeof req - o, "\r\n");
-    CHK(hc_feed(c, req, o) == 0 && hc_parse(c) == 1 && c->req.nhdrs == 64,
-        "64 个头应通过");
+    CHK(c != 0 && FEED(c, "GET / HTTP/1.1\r\n") == 0, "hc_new");
+    for (int i = 0; i < 64; i++)
+        CHK(FEED(c, "X-H: v\r\n") == 0, "前 64 个头");
+    CHK(FEED(c, "\r\n") == 0 && hc_parse(c) == 1 && c->req.nhdrs == 64, "64 通过");
     hc_reset(c);
-    CHK(FEED(c, "GET / HTTP/1.1\r\nHost: h\r\n") == 0, "feed 第二个");
-    for (i = 0; i < 64; i++)
-        CHK(FEED(c, "X-65: v\r\n") == 0, "feed 第 65 个头");
-    CHK(hc_feed(c, "\r\n", 2) == 0, "空行");
-    CHK(hc_parse(c) == -1 && hc_err(c) == 2, "第 65 个头应 431");
+    FEED(c, "GET / HTTP/1.1\r\n");
+    for (int i = 0; i < 65; i++)
+        CHK(FEED(c, "X-H: v\r\n") == 0, "第 65 个头");
+    CHK(FEED(c, "\r\n") == 0 && hc_parse(c) == -1 && hc_err(c) == 2, "第 65 个 431");
     hc_destroy(c);
 }
 
 test "解析：Content-Length 体分两次到达（零拷贝视图）" {
     HttpConn *c = hc_new(-1, 1024);
-    CHK(c != 0, "hc_new");
-    CHK(FEED(c, "POST /v1/chat HTTP/1.1\r\nContent-Length: 11\r\n\r\n") == 0,
-        "feed 头");
+    CHK(c != 0 && FEED(c, "POST /v1/chat HTTP/1.1\r\n"
+                       "Content-Length: 11\r\n\r\n") == 0, "hc_new / feed 头");
     CHK(hc_parse(c) == 0, "体没到齐应返回 0");
     CHK(FEED(c, "hello ") == 0 && hc_parse(c) == 0, "只到一半仍要 0");
     CHK(FEED(c, "world") == 0 && hc_parse(c) == 1, "到齐应返回 1");
-    CHK(hc_body_len(c) == 11, "体长 11");
-    CHK(memcmp(c->req.body.data, "hello world", 11) == 0, "体内容不对");
-    CHK(c->req.body.data >= c->in.p && c->req.body.data < c->in.p + c->in.len,
-        "体应是 in 内部的视图");
+    CHK(hc_body_len(c) == 11 && memcmp(c->req.body.data, "hello world", 11) == 0
+        && c->req.body.data >= c->in.p && c->req.body.data < c->in.p + c->in.len,
+        "体长/内容/应在 in 内");
     hc_destroy(c);
 }
 
 test "解析：chunked 三块 + 块扩展 + 分片到达 + 尾部头" {
     HttpConn *c = hc_new(-1, 4096);
-    CHK(c != 0, "hc_new");
-    CHK(FEED(c, "POST /v1/chat HTTP/1.1\r\n"
-                "Transfer-Encoding: chunked\r\n\r\n") == 0, "feed 头");
+    CHK(c != 0 && FEED(c, "POST /v1/chat HTTP/1.1\r\n"
+                       "Transfer-Encoding: chunked\r\n\r\n") == 0, "feed 头");
     CHK(hc_parse(c) == 0 && c->req.chunked == 1, "chunked 应置位且还要读");
     CHK(FEED(c, "5;ext=1\r\nhello\r\n") == 0 && hc_parse(c) == 0, "第一块");
     CHK(FEED(c, "1\r\n \r\n") == 0 && hc_parse(c) == 0, "第二块");
     CHK(FEED(c, "6\r\nworld") == 0 && hc_parse(c) == 0, "第三块只到一半");
-    CHK(FEED(c, "!\r\n0\r\nX-Sum: 1\r\n\r\n") == 0, "收尾");
-    CHK(hc_parse(c) == 1, "尾部空行后应完整");
+    CHK(FEED(c, "!\r\n0\r\nX-Sum: 1\r\n\r\n") == 0 && hc_parse(c) == 1, "收尾");
     CHK(hc_body_len(c) == 12 && memcmp(c->req.body.data, "hello world!", 12) == 0,
         "解码后的 body 不对");
     hc_destroy(c);
@@ -959,9 +945,8 @@ test "解析：chunked 三块 + 块扩展 + 分片到达 + 尾部头" {
 
 test "解析：CL+TE 与重复 CL → 400（走私防护）" {
     HttpConn *c = hc_new(-1, 1024);
-    CHK(c != 0, "hc_new");
-    FEED(c, "POST / HTTP/1.1\r\nContent-Length: 3\r\n"
-            "Transfer-Encoding: chunked\r\n\r\nabc");
+    CHK(c != 0 && FEED(c, "POST / HTTP/1.1\r\nContent-Length: 3\r\n"
+        "Transfer-Encoding: chunked\r\n\r\nabc") == 0, "hc_new / feed");
     CHK(hc_parse(c) == -1 && hc_err(c) == 1, "CL+TE 应 400");
     hc_reset(c);
     FEED(c, "POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd");
@@ -979,23 +964,17 @@ test "解析：pipelining 一次喂两个请求，reset 后接着解析" {
     CHK(hc_parse(c) == 1 && air.util.str_eq(c->req.path, S("/a")), "第一个请求");
     hc_reset(c);
     CHK(c->in.len == 28, "reset 只该丢掉已消费的前缀");
-    CHK(hc_parse(c) == 1 && air.util.str_eq(c->req.path, S("/b")),
-        "第二个请求应无需再喂");
-    CHK(c->req.rx_ms != 0, "流水线请求的时间戳应在 reset 时补打");
+    CHK(hc_parse(c) == 1 && air.util.str_eq(c->req.path, S("/b"))
+        && c->req.rx_ms != 0, "第二个请求无需再喂 / 时间戳补打");
     hc_destroy(c);
 }
 
 test "解析：坏请求行 / 缺 version / obs-fold / 非 1.x" {
-    const char *bad[4] = {
-        "GET\r\n\r\n",
-        "GET /x\r\n\r\n",
-        "GET /x HTTP/1.1 extra\r\n\r\n",
-        "GET /x HTTP/1.1\r\nBad Header: v\r\n\r\n"
-    };
+    const char *bad[4] = { "GET\r\n\r\n", "GET /x\r\n\r\n",
+        "GET /x HTTP/1.1 extra\r\n\r\n", "GET /x HTTP/1.1\r\nBad Header: v\r\n\r\n" };
     HttpConn *c = hc_new(-1, 1024);
-    int i = 0;
     CHK(c != 0, "hc_new");
-    for (i = 0; i < 4; i++) {
+    for (int i = 0; i < 4; i++) {
         CHK(hc_feed(c, bad[i], (int)strlen(bad[i])) == 0, "feed");
         CHK(hc_parse(c) == -1 && hc_err(c) == 1, "应 400");
         hc_reset(c);
@@ -1008,67 +987,64 @@ test "解析：坏请求行 / 缺 version / obs-fold / 非 1.x" {
     hc_destroy(c);
 }
 
-test "解析：头超过 16 KiB → 431；chunked 畸形 → 400" {
+test "解析：头超 16 KiB → 431（一次喂爆与逐片涨到顶都要挡）" {
     char big[17408] = { 0 };
-    int o = 0;
-    int i = 0;
+    int fds[2] = { -1, -1 };
     HttpConn *c = hc_new(-1, 65536);
-    CHK(c != 0, "hc_new");
-    o += snprintf(big + o, sizeof big - o, "GET / HTTP/1.1\r\n");
-    for (i = 0; o < 16800; i++)
-        o += snprintf(big + o, sizeof big - o,
-                      "X-Pad%d: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n", i);
-    CHK(hc_feed(c, big, o) == 0, "feed");
-    CHK(hc_parse(c) == -1 && hc_err(c) == 2, "头超限应 431");
+    int o = hc_mkhead(big, 17000);
+    CHK(c != 0 && o == 17000, "造 17 KiB 头");
+    CHK(hc_feed(c, big, o) == 0 && hc_parse(c) == -1 && hc_err(c) == 2,
+        "头超限应 431");
     hc_reset(c);
     FEED(c, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n");
     CHK(hc_parse(c) == -1 && hc_err(c) == 1, "非十六进制块长应 400");
     hc_destroy(c);
+    /* 真 socket 上逐片长：431 必须来自增长上限，而不是一次喂爆 */
+    CHK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair");
+    c = hc_new(fds[0], 65536);
+    CHK(c != 0, "hc_new 2");
+    CHK(hc_push(fds[1], c, big, o, 512) == -1 && hc_err(c) == 2, "涨到顶应 431");
+    hc_destroy(c);
+    close(fds[0]);
+    close(fds[1]);
 }
 
 test "解析：体超 max_body → 413（CL 与 chunked 都挡）" {
     HttpConn *c = hc_new(-1, 4);
-    CHK(c != 0, "hc_new");
-    FEED(c, "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello");
+    CHK(c != 0 && FEED(c, "POST / HTTP/1.1\r\n"
+        "Content-Length: 5\r\n\r\nhello") == 0, "hc_new");
     CHK(hc_parse(c) == -1 && hc_err(c) == 3, "CL 超限应 413");
     hc_destroy(c);
     c = hc_new(-1, 4);
-    CHK(c != 0, "hc_new 2");
-    FEED(c, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+    CHK(c != 0 && FEED(c, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "5\r\nhello\r\n") == 0, "hc_new 2");
     CHK(hc_parse(c) == -1 && hc_err(c) == 3, "chunked 超限应 413");
     hc_destroy(c);
 }
 
 test "解析：顶层 stream / model 快扫，嵌套同名不算" {
     HttpConn *c = hc_new(-1, 4096);
-    CHK(c != 0, "hc_new");
-    CHK(FEED(c, "POST /v1/chat HTTP/1.1\r\nContent-Length: 73\r\n\r\n"
-                "{\"nested\":{\"model\":\"inner\",\"stream\":true},"
-                "\"model\":\"gpt-4o\",\"stream\":true}") == 0, "feed");
-    CHK(hc_parse(c) == 1, "解析");
-    CHK(hc_want_stream(c) == 1, "顶层 stream:true");
-    CHK(air.util.str_eq(hc_model(c), S("gpt-4o")),
-        "顶层 model 应是 gpt-4o（嵌套里的 inner 不算）");
+    CHK(c != 0 && FEED(c, "POST /v1/chat HTTP/1.1\r\nContent-Length: 73\r\n\r\n"
+        "{\"nested\":{\"model\":\"inner\",\"stream\":true},"
+        "\"model\":\"gpt-4o\",\"stream\":true}") == 0, "hc_new / feed");
+    CHK(hc_parse(c) == 1 && hc_want_stream(c) == 1
+        && air.util.str_eq(hc_model(c), S("gpt-4o")), "顶层 model/stream");
     hc_destroy(c);
     c = hc_new(-1, 4096);
-    CHK(c != 0, "hc_new 2");
-    FEED(c, "POST /v1/chat HTTP/1.1\r\nContent-Length: 22\r\n\r\n"
-            "{\"stream\":false,\"n\":1}");
-    CHK(hc_parse(c) == 1 && hc_want_stream(c) == 0, "stream:false 不该要流");
-    CHK(hc_model(c).len == 0, "没有 model 应给空");
+    CHK(c != 0 && FEED(c, "POST /v1/chat HTTP/1.1\r\nContent-Length: 22\r\n\r\n"
+                       "{\"stream\":false,\"n\":1}") == 0, "hc_new 2");
+    CHK(hc_parse(c) == 1 && hc_want_stream(c) == 0 && hc_model(c).len == 0,
+        "stream:false / 没 model");
     hc_destroy(c);
 }
 
 test "接口：入参校验 / hc_err / 负 fd / 未解析时的默认值" {
     HttpConn *c = hc_new(-1, 1024);
     CHK(c != 0, "hc_new");
-    CHK(hc_parse(c) == 0, "空缓冲应返回「还要读」");
-    CHK(hc_body_len(c) == 0 && hc_want_stream(c) == 0 && hc_model(c).len == 0,
-        "未解析时一律给空");
-    CHK(hc_feed(c, 0, 1) == -1, "空指针应拒绝");
-    CHK(hc_feed(c, "x", -1) == -1, "负长度应拒绝");
-    CHK(hc_fill(c) == -1, "负 fd 的 hc_fill 应报错");
-    CHK(hc_fd(c) == -1, "fd 回读");
+    CHK(hc_parse(c) == 0 && hc_body_len(c) == 0 && hc_want_stream(c) == 0
+        && hc_model(c).len == 0, "空缓冲 / 未解析时一律给空");
+    CHK(hc_feed(c, 0, 1) == -1 && hc_feed(c, "x", -1) == -1, "空指针/负长度拒绝");
+    CHK(hc_fill(c) == -1 && hc_fd(c) == -1, "负 fd 的 hc_fill 应报错");
     hc_mark_close(c);
     hc_destroy(c);
     hc_destroy(0);
@@ -1076,11 +1052,9 @@ test "接口：入参校验 / hc_err / 负 fd / 未解析时的默认值" {
 
 test "hc_fill：读到字节 / EAGAIN / EOF 三种返回" {
     int fds[2] = { -1, -1 };
-    HttpConn *c = 0;
     CHK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0, "sp");
-    c = hc_new(fds[0], 1024);
-    CHK(c != 0, "hc_new");
-    CHK(write(fds[1], "GET / HTTP/1.1\r\n\r\n", 18) == 18, "write");
+    HttpConn *c = hc_new(fds[0], 1024);
+    CHK(c != 0 && write(fds[1], "GET / HTTP/1.1\r\n\r\n", 18) == 18, "write");
     CHK(hc_fill(c) == 18 && hc_parse(c) == 1, "应读满一个请求");
     hc_reset(c);
     CHK(hc_fill(c) == -2, "空 socket 应 -2（EAGAIN，不阻塞）");
@@ -1091,110 +1065,136 @@ test "hc_fill：读到字节 / EAGAIN / EOF 三种返回" {
 }
 
 test "写出：http_reply 与 http_reply_error（真写 socket + OpenAI 形状）" {
-    int fds[2] = { -1, -1 };
+    int fds[2] = { -1, -1 }, n = 0;
     char buf[2048] = { 0 };
-    HttpConn *c = 0;
-    struct http_reply_task *t = 0;
-    struct http_reply_error_task *e = 0;
-    StrS raw = S("");
-    StrS body = S("");
-    int n = 0;
-    int i = 0;
-
+    StrS raw = S(""), body = S("");
     CHK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair");
-    c = hc_new(fds[0], 1024);
-    CHK(c != 0, "hc_new");
-    FEED(c, "GET / HTTP/1.1\r\n\r\n");
-    CHK(hc_parse(c) == 1, "解析");
-    t = http_reply(c, 200, S("text/plain"), S("hi"));
+    HttpConn *c = hc_new(fds[0], 1024);
+    CHK(c != 0 && FEED(c, "GET / HTTP/1.1\r\n\r\n") == 0 && hc_parse(c) == 1,
+        "解析");
+    struct http_reply_task *t = http_reply(c, 200, S("text/plain"), S("hi"));
     CHK(__c6_co_wait(t) == 0 && t->val == 0, "http_reply 写失败");
     __c6_co_destroy(t);
     n = (int)read(fds[1], buf, sizeof buf - 1);
-    CHK(n > 0, "回读失败");
     raw = (StrS){ buf, n };
-    CHK(air.util.str_find_from(raw, S("HTTP/1.1 200 OK\r\n"), 0) == 0, "状态行");
-    CHK(air.util.str_find_from(raw, S("Content-Length: 2\r\n"), 0) >= 0, "CL");
-    CHK(air.util.str_find_from(raw, S("Connection: keep-alive"), 0) >= 0,
-        "保活连接应回 keep-alive");
-    CHK(air.util.str_find_from(raw, S("\r\n\r\nhi"), 0) >= 0, "空行 + body");
+    CHK(n > 0 && air.util.str_find_from(raw, S("HTTP/1.1 200 OK\r\n"), 0) == 0
+        && air.util.str_find_from(raw, S("Content-Length: 2\r\n"), 0) >= 0
+        && air.util.str_find_from(raw, S("Connection: keep-alive"), 0) >= 0
+        && air.util.str_find_from(raw, S("\r\n\r\nhi"), 0) >= 0, "200 头/体");
     /* 同一连接：坏报文之后的错误响应必须自己带 close */
-    hc_mark_close(c);
-    hc_reset(c);
+    hc_mark_close(c), hc_reset(c);
     FEED(c, "GET\r\n\r\n");
     CHK(hc_parse(c) == -1, "坏请求应失败");
-    e = http_reply_error(c, 429, S("too_many_requests"), S("slow \"down\""));
+    struct http_reply_error_task *e =
+        http_reply_error(c, 429, S("too_many_requests"), S("slow \"down\""));
     CHK(__c6_co_wait(e) == 0 && e->val == 0, "写失败");
     __c6_co_destroy(e);
     n = (int)read(fds[1], buf, sizeof buf - 1);
-    CHK(n > 0, "回读失败 2");
     raw = (StrS){ buf, n };
-    CHK(air.util.str_find_from(raw, S("HTTP/1.1 429 Too Many Requests"), 0) == 0,
-        "429 状态行");
-    CHK(air.util.str_find_from(raw, S("Connection: close"), 0) >= 0,
-        "close 之后必须 close");
-    for (i = 0; i + 3 < n; i++) {
-        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r'
-            && buf[i + 3] == '\n') {
-            body = (StrS){ buf + i + 4, n - i - 4 };
-            break;
-        }
-    }
+    CHK(n > 0 && air.util.str_find_from(raw,
+            S("HTTP/1.1 429 Too Many Requests"), 0) == 0
+        && air.util.str_find_from(raw, S("Connection: close"), 0) >= 0, "429 + close");
+    int bo = air.util.str_find_from(raw, S("\r\n\r\n"), 0);
+    body = (StrS){ buf + bo + 4, n - bo - 4 };   /* 头体分隔之后就是 JSON */
     /* std.data.json 同样因 Str 冲突不能 import，这里按 shape 断言 */
-    CHK(body.len > 0, "没找到 JSON body");
-    CHK(air.util.str_find_from(body, S("{\"error\":{\"message\":\""), 0) == 0,
-        "JSON 开头不对");
-    CHK(air.util.str_find_from(body, S("slow \\\"down\\\""), 0) >= 0,
-        "引号应被转义");
-    CHK(air.util.str_find_from(body, S("\"type\":\"rate_limit_error\""), 0) >= 0,
-        "429 的 type 应为 rate_limit_error");
-    CHK(air.util.str_find_from(body, S("\"code\":\"too_many_requests\""), 0) >= 0,
-        "code 不对");
+    CHK(body.len > 0
+        && air.util.str_find_from(body, S("{\"error\":{\"message\":\""), 0) == 0
+        && air.util.str_find_from(body, S("slow \\\"down\\\""), 0) >= 0
+        && air.util.str_find_from(body, S("\"type\":\"rate_limit_error\""), 0) >= 0
+        && air.util.str_find_from(body, S("\"code\":\"too_many_requests\""), 0) >= 0,
+        "JSON body 形状");
+    CHK(air.util.str_eq(http_status_text(413), S("Payload Too Large")), "413");
+    CHK(air.util.str_eq(http_status_text(431),
+                        S("Request Header Fields Too Large")) == 1, "431");
+    CHK(air.util.str_eq(http_status_text(999), S("Error")), "未知码给 Error");
     hc_destroy(c);
     close(fds[0]);
     close(fds[1]);
 }
 
 test "写出：stream_begin / write / end 的 chunk 帧（含没 begin 的失败）" {
-    int fds[2] = { -1, -1 };
+    int fds[2] = { -1, -1 }, n = 0;
     char buf[2048] = { 0 };
-    HttpConn *c = 0;
-    struct http_stream_begin_task *b = 0;
-    struct http_stream_write_task *w = 0;
-    struct http_stream_end_task *e = 0;
-    StrS got = S("");
-    int n = 0;
     CHK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair");
-    c = hc_new(fds[0], 1024);
+    HttpConn *c = hc_new(fds[0], 1024);
     CHK(c != 0, "hc_new");
-    w = http_stream_write(c, "x", 1);
+    struct http_stream_write_task *w = http_stream_write(c, "x", 1);
     CHK(__c6_co_wait(w) == 0 && w->val == -1, "没 begin 应失败");
     __c6_co_destroy(w);
-    b = http_stream_begin(c, 200, S("text/event-stream"));
+    struct http_stream_begin_task *b =
+        http_stream_begin(c, 200, S("text/event-stream"));
     CHK(__c6_co_wait(b) == 0 && b->val == 0, "begin 失败");
     __c6_co_destroy(b);
     w = http_stream_write(c, "data: x\n\n", 9);
     CHK(__c6_co_wait(w) == 0 && w->val == 0, "write 失败");
     __c6_co_destroy(w);
-    e = http_stream_end(c);
+    struct http_stream_end_task *e = http_stream_end(c);
     CHK(__c6_co_wait(e) == 0 && e->val == 0, "end 失败");
     __c6_co_destroy(e);
     n = (int)read(fds[1], buf, sizeof buf - 1);
-    CHK(n > 0, "回读失败");
-    got = (StrS){ buf, n };
-    CHK(air.util.str_find_from(got, S("\r\n9\r\ndata: x\n\n\r\n"), 0) >= 0,
-        "块帧应是 <hex>\\r\\n<data>\\r\\n");
-    CHK(air.util.str_find_from(got, S("0\r\n\r\n"), 0) >= 0,
-        "结尾应是 0\\r\\n\\r\\n");
+    StrS got = (StrS){ buf, n };
+    CHK(n > 0 && air.util.str_find_from(got, S("\r\n9\r\ndata: x\n\n\r\n"), 0) >= 0
+        && air.util.str_find_from(got, S("0\r\n\r\n"), 0) >= 0, "块帧 + 结尾");
     hc_destroy(c);
     close(fds[0]);
     close(fds[1]);
 }
 
-test "状态文本：常用码全覆盖，未知给 Error" {
-    CHK(air.util.str_eq(http_status_text(200), S("OK")), "200");
-    CHK(air.util.str_eq(http_status_text(413), S("Payload Too Large")), "413");
-    CHK(air.util.str_eq(http_status_text(431),
-                        S("Request Header Fields Too Large")), "431");
-    CHK(air.util.str_eq(http_status_text(999), S("Error")), "未知码");
-    CHK(air.util.str_eq(http_status_text(-1), S("Error")), "负码");
+test "缓冲：2 KiB 起步按需翻倍；12 KiB body 涨过之后头视图仍指向原位" {
+    char wire[17000] = { 0 };
+    char body[12288] = { 0 };
+    /* 2050 的头让 "\r\n\r\n" 正好跨在 2048（= 初始容量）这条读边界上 */
+    int size[4] = { 2048, 2049, 8192, 2050 }, fds[2] = { -1, -1 };
+    CHK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair");
+    for (int i = 0; i < 4; i++) {
+        HttpConn *c = hc_new(fds[0], 65536);
+        CHK(c != 0 && hc_mkhead(wire, size[i]) == size[i], "造头");
+        CHK(hc_push(fds[1], c, wire, size[i], 512) == 1, "分片头应解析成功");
+        CHK(air.util.str_eq(c->req.path, S("/v1/models")) && c->req.host.len == 1
+            && c->in.cap >= size[i] && c->in.cap <= HTTP_MAX_HEAD, "视图/容量");
+        hc_destroy(c);
+    }
+    /* 12 KiB body：头只有 ~50 字节，增长会搬块 —— 头视图必须跟着落到新块 */
+    HttpConn *c = hc_new(fds[0], 65536);
+    int n = snprintf(wire, sizeof wire, "POST /v1/chat HTTP/1.1\r\nHost: h\r\n"
+                     "Content-Length: %d\r\n\r\n", (int)sizeof body);
+    CHK(c != 0 && n > 0, "造 body 请求");
+    for (int i = 0; i < (int)sizeof body; i++) body[i] = (char)('a' + i % 26);
+    memcpy(wire + n, body, sizeof body);
+    CHK(hc_push(fds[1], c, wire, n + (int)sizeof body, 512) == 1, "12 KiB body");
+    CHK(hc_body_len(c) == (int)sizeof body
+        && memcmp(c->req.body.data, body, sizeof body) == 0, "body 原样");
+    CHK(air.util.str_eq(c->req.path, S("/v1/chat")) && c->req.host.len == 1,
+        "头视图应随缓冲重定位");
+    hc_destroy(c);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+test "chunked：2 KiB 边界切在块长度行中间" {
+    char wire[2600] = { 0 };
+    int fds[2] = { -1, -1 }, h = 0, d = 0;
+    CHK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair");
+    HttpConn *c = hc_new(fds[0], 65536);
+    CHK(c != 0, "hc_new");
+    h = snprintf(wire, sizeof wire, "POST /v1/chat HTTP/1.1\r\n"
+                 "Transfer-Encoding: chunked\r\n\r\n");
+    /* 第一块让下一个长度行从 2047 开始：2 KiB 的读边界切在它第 2 个字节前 */
+    d = 2047 - h - 7;                       /* 长度行 5 + 数据 d + 块尾 CRLF 2 */
+    h += snprintf(wire + h, sizeof wire - (usize)h, "%03x\r\n", d);
+    memset(wire + h, 'a', (usize)d);
+    h += d;
+    memcpy(wire + h, "\r\n10\r\n", 6);      /* 块尾 + 下一个长度行（16 字节块） */
+    h += 6;
+    memset(wire + h, 'b', 16);
+    h += 16;
+    memcpy(wire + h, "\r\n0\r\n\r\n", 9);
+    h += 9;
+    CHK(hc_push(fds[1], c, wire, h, 1024) == 1, "分片 chunked 应解析完");
+    CHK(hc_body_len(c) == d + 16 && c->req.body.data[0] == 'a'
+        && c->req.body.data[d - 1] == 'a' && c->req.body.data[d] == 'b'
+        && c->req.body.data[d + 15] == 'b', "块边界处内容不对");
+    hc_destroy(c);
+    close(fds[0]);
+    close(fds[1]);
 }

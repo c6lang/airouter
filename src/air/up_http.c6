@@ -376,6 +376,24 @@ test "up_head_parse：17 KiB 头超过上限 → -1" {
     UP_T(2, "超限", up_head_parse(up_test_httpbig, n, &h) == -1);
 }
 
+test "up_head_parse：3 KiB 头正常；半头分片（1 KiB 先到）先 0 后 1" {
+    char raw[4096] = { 0 };
+    UpHead h = { 0 };
+    int n = 0;
+
+    n = snprintf(raw, sizeof raw, "HTTP/1.1 200 OK\r\n");
+    while (n < 3000 && n > 0)
+        n += snprintf(raw + n, sizeof raw - (usize)n,
+                      "X-Pad: 0123456789abcdef0123456789abcdef\r\n");
+    n += snprintf(raw + n, sizeof raw - (usize)n, "Content-Length: 7\r\n\r\n");
+    UP_T(1, "3 KiB 头应能解析", n > 3000 && up_head_parse(raw, n, &h) == 1
+        && h.status == 200 && h.content_length == 7);
+    UP_T(2, "前 1 KiB 没头尾应 0", up_head_parse(raw, 1024, &h) == 0);
+    UP_T(3, "补上剩下应 1", up_head_parse(raw, n, &h) == 1 && h.status == 200);
+    UP_T(4, "非正长度都当半头", up_head_parse(raw, 0, &h) == 0
+        && up_head_parse(raw, -3, &h) == 0);
+}
+
 test "up_req_build：请求行 + 补 Host/CL，已有的不重复" {
     char out[512] = { 0 };
     int n = 0;

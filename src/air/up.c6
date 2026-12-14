@@ -43,7 +43,9 @@ enum {
     UP_ADDR_MAX = 3,
     UP_DNS_TTL_MS = 60000,
     UP_LINE_MAX = 1024,     /* chunk 行/trailer 单行上限 */
-    UP_SEND_INIT = 8192,    /* 发送缓冲一次预留，之后只增不缩 */
+    UP_HEAD_MAX = 16384,
+    UP_RECV_INIT = 2048,    /* 收缓冲初始 2 KiB：响应头装不下再翻倍到上限 */
+    UP_SEND_INIT = 2048,    /* 发送缓冲一次预留 2 KiB，之后只增不缩 */
     UP_RLX = 0,             /* __atomic 的 relaxed（值同 C11） */
     UP_SEQ = 5,             /* __atomic 的 seq_cst */
     UP_FREE = 0, UP_CONNECT = 1, UP_READY = 2,
@@ -59,8 +61,8 @@ struct UpConn {
     i64 timeout_ms, first_byte_ms, deadline, first_deadline, body_left;
     i64 chunk_left;
     char host[UP_HOST_MAX]; /* 自己的副本：State 快照会被换掉，不能借用视图 */
-    Buf in;                 /* 帧读取缓冲（头/chunk 行），16 KiB */
-    Buf out;                /* 发送缓冲 + 响应头文本（视图指向这里） */
+    Buf in;                 /* 帧读取缓冲（头/chunk 行）：2 KiB 起，按需涨到 16 KiB */
+    Buf out;                /* 发送缓冲 + 响应头文本（视图指向这里）：2 KiB 起 */
 };
 
 /* 每 worker 的 DNS 缓存：getaddrinfo 是同步调用，只能靠缓存降频。 */
@@ -110,7 +112,8 @@ static int up_set_nonblock(int fd)
     return fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 ? -1 : 0;
 }
 
-/* 缓冲跟着句柄分配一次，之后只 reset 不 free（DESIGN §9.3） */
+/* 缓冲跟着句柄分配一次，之后只 reset 不 free（DESIGN §9.3）。初始按 2 KiB
+ * 起：绝大多数响应头一屏就装下，省下的常驻内存是「连接数 × 14 KiB」。 */
 static UpConn *up_conn_new(UpPool *p)
 {
     UpConn *c = 0;
@@ -123,7 +126,7 @@ static UpConn *up_conn_new(UpPool *p)
     memset(c, 0, sizeof *c);
     c->fd = -1;
     if (!c->in.p) {
-        rc = air.util.buf_init(&c->in, UP_HEAD_MAX) catch e { return 0; };
+        rc = air.util.buf_init(&c->in, UP_RECV_INIT) catch e { return 0; };
         if (rc != 0) return 0;
     }
     if (!c->out.p) {
@@ -430,8 +433,9 @@ int up_test_adopt(StateRef sr, int prov_idx, int fd, void **out)
 
 /* ---- 写出 ---- */
 
-/* 把发送缓冲扩到 need 字节。只在单次请求比现有容量大时发生（8 KiB 起），
- * 旧内容反正会被 up_req_build 从 0 重写，所以直接换一块更大的。 */
+/* 把发送缓冲扩到 need 字节。只在单次请求比现有容量大时发生（2 KiB 起），
+ * 旧内容反正会被 up_req_build 从 0 重写，所以直接换一块更大的；换过之后
+ * cap 只增不减，同一条 keep-alive 上的小请求永远不再动堆。 */
 static int!error up_out_reserve(UpConn *c, int need)
 {
     if (c->out.cap >= need) return 0;
@@ -549,16 +553,35 @@ static void up_in_compact(UpConn *c)
     c->in_off = 0;
 }
 
+/* in 用满了就翻倍，顶到 UP_HEAD_MAX（16 KiB）为止：响应头能到 16 KiB，但绝大
+ * 多数不到 2 KiB，一上来按 16 KiB 常驻是「连接数 × 14 KiB」的白付。涨过不缩：
+ * 同一条 keep-alive 上的下一条响应大小分布相同，缩回去只会再涨一次。
+ * 头文本视图在 out 里（up_read_head 先拷再解析），所以 in 搬家没有指针要修。 */
+static int up_in_grow(UpConn *c)
+{
+    int want = c->in.cap * 2;
+    char *np = 0;
+
+    if (c->in.cap >= UP_HEAD_MAX) return -1;
+    if (want > UP_HEAD_MAX || want <= c->in.cap) want = UP_HEAD_MAX;
+    np = (char *)realloc(c->in.p, (usize)want);
+    if (!np) return -1;
+    c->in.p = np;
+    c->in.cap = want;
+    return 0;
+}
+
 /* 追加读进 in：>0 新字节 / 0 EOF / -1 错。只用于头与 chunk 行。 */
 static async int up_fill_in(void *u)
 {
     UpConn *c = (UpConn *)u;
 
     for (;;) {
-        up_in_compact(c);
-        int room = c->in.cap - c->in.len;
+        int room = 0;
 
-        if (room <= 0) return -1;
+        up_in_compact(c);
+        if (c->in.cap <= c->in.len && up_in_grow(c) != 0) return -1;
+        room = c->in.cap - c->in.len;
         if (await up_wait(c, C6_CO_EV_READ) < 0) return -1;
         long n = (long)read(c->fd, c->in.p + c->in.len, (usize)room);
 
@@ -585,7 +608,8 @@ async int up_read_head(void *u, UpHead *h)
         int idx = up_find_head(c->in.p + c->in_off, avail);
 
         if (idx < 0) {
-            if (avail > UP_HEAD_MAX) { c->keep_alive = 0; return 0; }
+            /* 顶到 16 KiB 还没见到空行：上游头超限，这条连接不能再用 */
+            if (avail >= UP_HEAD_MAX) { c->keep_alive = 0; return 0; }
             if (await up_fill_in(c) <= 0) return 0;
             continue;
         }
@@ -979,6 +1003,57 @@ test "up_send：请求行 + 已有 Host/CL 不重复，缺了才补" {
     }
     UP_T(7, "补 Host/无 CL", strstr(wire, "Host: test\r\n") != 0
         && strstr(wire, "Content-Length:") == 0);
+    up_test_done(&t);
+}
+
+test "up_send：20 KiB 体走增长路径；同一连接再发不再重分配" {
+    UpT t = { 0 };
+    char body[20480] = { 0 };
+    char wire[21000] = { 0 };
+    int got = 0, want = 0;
+    char *p0 = 0;
+    int c0 = 0;
+
+    memset(body, 'x', sizeof body);
+    UP_T(1, "open", up_test_open(&t));
+    UP_T(2, "发 20 KiB", up_test_write(t.u, S("POST"), S("/v1/chat/completions"),
+        S("Content-Type: application/json\r\n"),
+        (StrS){ body, (int)sizeof body }) == 0);
+    p0 = ((UpConn *)t.u)->out.p;
+    c0 = ((UpConn *)t.u)->out.cap;
+    want = ((UpConn *)t.u)->out.len;
+    UP_T(3, "发送缓冲涨到体量", c0 >= (int)sizeof body && want > c0 / 2);
+    while (got < want) {
+        long n = (long)read(t.peer, wire + got, (usize)(want - got));
+
+        if (n <= 0) break;
+        got += (int)n;
+    }
+    UP_T(4, "一次写全", got == want);
+    UP_T(5, "体原样", memcmp(wire + want - (int)sizeof body, body,
+                             sizeof body) == 0);
+    /* 同一条连接再发小的：cap 已够，指针与容量都不许再变（热路径零 malloc） */
+    UP_T(6, "小请求不重分配", up_test_write(t.u, S("GET"), S("/v2/x"),
+        S(""), S("")) == 0 && ((UpConn *)t.u)->out.p == p0
+        && ((UpConn *)t.u)->out.cap == c0);
+    up_test_done(&t);
+}
+
+test "up_read_head：3 KiB 响应头跨过 2 KiB 收缓冲（按需涨到 4 KiB）" {
+    UpT t = { 0 };
+    char hd[4096] = { 0 };
+    int o = 0;
+
+    o = snprintf(hd, sizeof hd, "HTTP/1.1 200 OK\r\n");
+    while (o < 3000 && o > 0)
+        o += snprintf(hd + o, sizeof hd - (usize)o,
+                      "X-Pad-%d: 0123456789abcdef0123456789abcdef\r\n", o);
+    o += snprintf(hd + o, sizeof hd - (usize)o, "Content-Length: 2\r\n\r\n");
+    UP_T(1, "构造", o > 3000 && o < (int)sizeof hd);
+    UP_T(2, "open", up_test_open(&t) && up_test_send(t.peer, hd));
+    UP_T(3, "大响应头应解析", up_test_head(t.u, &t.h) == 1 && t.h.status == 200
+        && t.h.content_length == 2);
+    UP_T(4, "收缓冲涨过初始值", ((UpConn *)t.u)->in.cap > UP_RECV_INIT);
     up_test_done(&t);
 }
 
