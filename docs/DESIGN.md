@@ -741,7 +741,10 @@ State 轮询：每 `state_poll_ms`（默认 2000）读 `version`（Redis 只读�
 ### 11.3 心跳与节点视图
 
 - 每节点每 5s 写 `<files>/nodes/<node_id>.json`（或 Redis `air:node:<id>`，
-  TTL 15s）：`{node_id, addr, started_ms, inflight, rps, version}`；
+  TTL 15s）：`{node_id, role, addr, started_ms, inflight, rps, state_version,
+  age_ms}`；`age_ms` 在内存视图恒 0，读取方按文件 mtime/TTL 判 `stale`；
+- 心跳用临时文件 + `rename` 原子覆盖，读方不会读到半截 JSON；`node_id`
+  只收 `[A-Za-z0-9._-]` 且不以 `.` 开头才写，否则跳过并告警；退出时删文件；
 - `admin.cluster.nodes` 合并心跳列表；超时节点显示 `stale`；
 - 无 leader：唯一需要「先到先得」的是 State 引导，用文件 `O_EXCL` /
   Redis `SET NX` 抢；抢输的节点等 500ms 重新 load。
@@ -758,10 +761,17 @@ State 轮询：每 `state_poll_ms`（默认 2000）读 `version`（Redis 只读�
 
 ### 11.5 滚动升级与排空
 
-1. `SIGTERM` → 置 `draining`，`/readyz` 立刻 503，LB 摘流量；
-2. 关闭监听 fd；在飞请求继续（上限 `grace_ms`，默认 30s）；
-3. 到点未完成 → 主动 `shutdown` 所有在飞 fd（客户端看到 499/连接关闭）；
-4. flush 用量快照、注销心跳、关闭上游池、退出。
+1. `SIGTERM`/`SIGINT` → 信号处理器只做 async-signal-safe 的事：原子置
+   `draining` + 往启动期建好的 socketpair 写 1 字节，唤醒主事件循环里的
+   watcher 协程；`/readyz` 立刻 503（`reason=draining`），新的数据面请求
+   直接回 503 `draining`；
+2. 排空期间监听保持打开（让 LB 探测仍能拿到 `/readyz` 503 而非连接拒绝），
+   在飞请求继续跑完（上限 `grace_ms`，默认 30000，`AIR_GRACE_MS` 覆盖）；
+3. 在飞清零或 `grace_ms` 到期 → 后台收尾线程 join 心跳线程、删除心跳文件、
+   记一行 `draining: 退出`，随后 `exit(0)`（内核关闭所有 fd；超时未完成的
+   在飞请求由客户端看到连接关闭）；
+4. usage 快照落盘（`openai_flush_usage`）与上游池显式关闭尚未接线，见
+   REMAINING；心跳注销已在此路径完成。
 
 ### 11.6 指标（Prometheus 文本）
 

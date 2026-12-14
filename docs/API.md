@@ -97,9 +97,9 @@
 
 | 路径 | 认证 | 说明 |
 |---|---|---|
-| `GET /healthz` | 无 | 存活：进程能响应即 `200 {"ok":true}` |
-| `GET /readyz` | 无 | 就绪：`200`；排空中或 State 未装载 `503` |
-| `GET /version` | 无 | `{name,version,node_id,pid,started_ms,state_version}` |
+| `GET /healthz` | 无 | 存活：进程能响应即 `200 {"ok":true,"role":"<role>","version":"0.1.0","node_id":"...","state_version":N,"draining":false}`（排空时仍 200，`draining` 变 true） |
+| `GET /readyz` | 无 | 就绪：`200`；排空中（`reason=draining`）或 State 未装载 `503` |
+| `GET /version` | 无 | `{name,version,role,node_id,pid,started_ms,state_version,workers}` |
 | `GET /metrics` | 无 | Prometheus 文本（见 DESIGN §11.6） |
 
 ## 7. 示例

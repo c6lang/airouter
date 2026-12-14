@@ -22,7 +22,8 @@
 | `--redis ADDR` | `AIR_REDIS` | `127.0.0.1:6379` | Redis 地址 |
 | `--redis-pass PASS` | `AIR_REDIS_PASS` | 空 | Redis AUTH |
 | `--redis-db N` | `AIR_REDIS_DB` | `0` | Redis SELECT |
-| `--node-id ID` | `AIR_NODE_ID` | `hostname-pid` | 集群心跳/用量快照标识 |
+| `--node-id ID` | `AIR_NODE_ID` | `hostname-pid` | 集群心跳/用量快照标识；心跳文件名只收 `[A-Za-z0-9._-]`，非法则跳过心跳并告警 |
+| `--role NAME` | `AIR_ROLE` | `leader` | 节点角色（`[A-Za-z0-9_-]{1,32}`），进 `/healthz`、`/version` 与心跳；当前仅作标识，不做 leader 选举 |
 | `--log-level L` | `AIR_LOG_LEVEL` | `info` | `error|warn|info|debug` |
 | `--max-request-bytes N` | `AIR_MAX_REQUEST_BYTES` | `16777216` | 取与 State 的同名上限的较小值（CLI 为进程级硬上限，启动期在读 State 前生效） |
 | `--state-poll-ms N` | `AIR_STATE_POLL_MS` | `2000` | State 版本轮询间隔 |
@@ -37,7 +38,12 @@
 
 - `--admin-*` 只在 Store **为空**时使用；Store 已有 State 时忽略（不覆盖口令）；
 - 引导口令没显式给时，生成 24 字符随机串打印到 **stderr**，且只打印一次；
-- `--check` 的退出码：0 正常、2 配置错、3 Store 打不开/State 解析失败。
+- `--check` 的退出码：0 正常、2 配置错、3 Store 打不开/State 解析失败；
+- `AIR_GRACE_MS`（**没有**对应 CLI 参数）：`SIGTERM`/`SIGINT` 后等待在飞请求
+  完成的上限毫秒，默认 `30000`；非正整数/非法值回落默认，上限 `3600000`；
+- 心跳：每 5s 原子写 `<dir>/files/nodes/<node-id>.json`（临时文件 + rename），
+  内容 `{node_id, role, addr, started_ms, inflight, rps, state_version, age_ms}`；
+  优雅退出时删除该文件。写失败只告警一次，不影响服务。
 
 ## 2. State 文档
 
@@ -135,7 +141,8 @@
 ├── state.json            # State 文档（原子写：tmp + fsync + rename）
 ├── state.lock            # flock 串行化 + CAS 版本校验
 └── files/
-    ├── nodes/<node-id>.json     # 心跳（每 5s 覆盖，TTL 15s 由读取方判 stale）
+    ├── nodes/<node-id>.json     # 心跳（每 5s 覆盖，TTL 15s 由读取方判 stale；
+    │                            #   role/addr/started_ms/inflight/rps/state_version）
     └── usage/<node-id>.json     # 用量快照（每 usage_flush_ms 覆盖）
 ```
 

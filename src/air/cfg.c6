@@ -56,6 +56,7 @@ struct Cfg {
     StrS redis_pass;
     int redis_db;
     StrS node_id;
+    StrS role;              /* 节点角色：进 /healthz、/version 与心跳 */
     StrS log_level;
     i64 max_request_bytes;
     i64 state_poll_ms;
@@ -69,7 +70,7 @@ struct Cfg {
 
 /* ---- 边界（docs/CONFIG.md §1/§2） ---- */
 
-#define CFG_OPTS        18      /* 参数表容量，必须等于 cfg_bind 的条目数 */
+#define CFG_OPTS        19      /* 参数表容量，必须等于 cfg_bind 的条目数 */
 #define CFG_PATH_MAX    1024    /* state_file / node_id 拼接缓冲 */
 #define CFG_MSG_MAX     160     /* 带参数原文的错误消息 */
 
@@ -202,6 +203,8 @@ static int cfg_bind(struct CfgOpt *t, Cfg *c)
                 (char *)"--redis-db 需要 0..15 的整数");
     i = cfg_opt(t, i, (char *)"node-id", (char *)"AIR_NODE_ID", CFG_STR,
                 &c->node_id, 1, 0, (char *)"--node-id 不能为空");
+    i = cfg_opt(t, i, (char *)"role", (char *)"AIR_ROLE", CFG_STR,
+                &c->role, 1, 0, (char *)"--role 需要 1..32 个 [A-Za-z0-9_-]");
     i = cfg_opt(t, i, (char *)"log-level", (char *)"AIR_LOG_LEVEL", CFG_STR,
                 &c->log_level, 1, 0,
                 (char *)"--log-level 只能是 error/warn/info/debug");
@@ -237,6 +240,7 @@ static void cfg_defaults(Cfg *c)
     c->redis_pass = S("");
     c->redis_db = 0;
     c->node_id = S("");       /* 由 cfg_finish 补成 <host>-<pid> */
+    c->role = S("leader");
     c->log_level = S("info");
     c->max_request_bytes = 16777216ll;
     c->state_poll_ms = 2000ll;
@@ -478,8 +482,21 @@ i64 cfg_nofile_want(Cfg *c)
 /* 枚举型/语法型的跨字段校验。数值边界在 cfg_apply 里就查完了。 */
 static int!error cfg_check(Cfg *c)
 {
+    int i = 0;
+
     if (!cfg_listen_ok(c->listen))
         return err(INVAL, "--listen 需要 host:port（port 1..65535）");
+    /* --role 进 JSON/心跳文件名：限死字符集与长度，其余一律 INVAL */
+    if (c->role.len <= 0 || c->role.len > 32)
+        return err(INVAL, "--role 需要 1..32 个 [A-Za-z0-9_-]");
+    for (i = 0; i < c->role.len; i++) {
+        char ch = c->role.data[i];
+        int ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+
+        if (!ok)
+            return err(INVAL, "--role 需要 1..32 个 [A-Za-z0-9_-]");
+    }
     /* --nofile 的 0 = 自动，其余必须 ≥1024：三位数软限一定是写错，静默夹紧会
      * 让人以为自己配的值生效了 */
     if (c->nofile > 0 && c->nofile < CFG_NOFILE_MIN)
@@ -602,7 +619,7 @@ int!error cfg_parse(int argc, char **argv, Cfg *out)
 }
 
 /* 帮助表一行：选项 / env / 默认值三列按固定宽度对齐（短了补空格） */
-static void cfg_help_row(char *opt, char *env, char *dflt)
+static void cfg_help_row(const char *opt, const char *env, const char *dflt)
 {
     printf("  %-24s %-22s %s\n", opt, env, dflt);
 }
@@ -613,46 +630,29 @@ void cfg_help(void)
     printf("用法：airouter [选项]（优先级 argv > env > 默认值）\n\n");
     /* 表头单独写死：%-Ns 按字节补空格，中文表头会错位 */
     printf("  选项                       env                    默认值\n");
-    cfg_help_row((char *)"--listen HOST:PORT", (char *)"AIR_LISTEN",
-                 (char *)"0.0.0.0:8787");
-    cfg_help_row((char *)"--workers N", (char *)"AIR_WORKERS",
-                 (char *)"0 = auto（上限 16）");
-    cfg_help_row((char *)"--backlog N", (char *)"AIR_BACKLOG", (char *)"1024");
-    cfg_help_row((char *)"--max-conns N", (char *)"AIR_MAX_CONNS",
-                 (char *)"10000（16..1000000）");
-    cfg_help_row((char *)"--nofile N", (char *)"AIR_NOFILE",
-                 (char *)"0 = 自动（max_conns*2+256）");
-    cfg_help_row((char *)"--no-reuseport", (char *)"AIR_NO_REUSEPORT",
-                 (char *)"关（默认开）");
-    cfg_help_row((char *)"--store file|redis", (char *)"AIR_STORE",
-                 (char *)"file");
-    cfg_help_row((char *)"--dir PATH", (char *)"AIR_DIR",
-                 (char *)"/var/lib/airouter");
-    cfg_help_row((char *)"--state-file PATH", (char *)"AIR_STATE_FILE",
-                 (char *)"<dir>/state.json");
-    cfg_help_row((char *)"--redis ADDR:PORT", (char *)"AIR_REDIS",
-                 (char *)"127.0.0.1:6379");
-    cfg_help_row((char *)"--redis-pass PASS", (char *)"AIR_REDIS_PASS",
-                 (char *)"空");
-    cfg_help_row((char *)"--redis-db N", (char *)"AIR_REDIS_DB",
-                 (char *)"0（0..15）");
-    cfg_help_row((char *)"--node-id ID", (char *)"AIR_NODE_ID",
-                 (char *)"<hostname>-<pid>");
-    cfg_help_row((char *)"--log-level L", (char *)"AIR_LOG_LEVEL",
-                 (char *)"info");
-    cfg_help_row((char *)"--max-request-bytes N", (char *)"AIR_MAX_REQUEST_BYTES",
-                 (char *)"16777216");
-    cfg_help_row((char *)"--state-poll-ms N", (char *)"AIR_STATE_POLL_MS",
-                 (char *)"2000");
-    cfg_help_row((char *)"--usage-flush-ms N", (char *)"AIR_USAGE_FLUSH_MS",
-                 (char *)"10000");
-    cfg_help_row((char *)"--admin-email E", (char *)"AIR_BOOT_EMAIL",
-                 (char *)"admin@local");
-    cfg_help_row((char *)"--admin-password P", (char *)"AIR_BOOT_PWD",
-                 (char *)"随机（只打印一次）");
-    cfg_help_row((char *)"--check", (char *)"-", (char *)"不监听，只校验配置");
-    cfg_help_row((char *)"--version", (char *)"-", (char *)"打印版本");
-    cfg_help_row((char *)"--help / -h", (char *)"-", (char *)"本帮助");
+    cfg_help_row("--listen HOST:PORT", "AIR_LISTEN", "0.0.0.0:8787");
+    cfg_help_row("--workers N", "AIR_WORKERS", "0 = auto（上限 16）");
+    cfg_help_row("--backlog N", "AIR_BACKLOG", "1024");
+    cfg_help_row("--max-conns N", "AIR_MAX_CONNS", "10000（16..1000000）");
+    cfg_help_row("--nofile N", "AIR_NOFILE", "0 = 自动（max_conns*2+256）");
+    cfg_help_row("--no-reuseport", "AIR_NO_REUSEPORT", "关（默认开）");
+    cfg_help_row("--store file|redis", "AIR_STORE", "file");
+    cfg_help_row("--dir PATH", "AIR_DIR", "/var/lib/airouter");
+    cfg_help_row("--state-file PATH", "AIR_STATE_FILE", "<dir>/state.json");
+    cfg_help_row("--redis ADDR:PORT", "AIR_REDIS", "127.0.0.1:6379");
+    cfg_help_row("--redis-pass PASS", "AIR_REDIS_PASS", "空");
+    cfg_help_row("--redis-db N", "AIR_REDIS_DB", "0（0..15）");
+    cfg_help_row("--node-id ID", "AIR_NODE_ID", "<hostname>-<pid>");
+    cfg_help_row("--role NAME", "AIR_ROLE", "leader");
+    cfg_help_row("--log-level L", "AIR_LOG_LEVEL", "info");
+    cfg_help_row("--max-request-bytes N", "AIR_MAX_REQUEST_BYTES", "16777216");
+    cfg_help_row("--state-poll-ms N", "AIR_STATE_POLL_MS", "2000");
+    cfg_help_row("--usage-flush-ms N", "AIR_USAGE_FLUSH_MS", "10000");
+    cfg_help_row("--admin-email E", "AIR_BOOT_EMAIL", "admin@local");
+    cfg_help_row("--admin-password P", "AIR_BOOT_PWD", "随机（只打印一次）");
+    cfg_help_row("--check", "-", "不监听，只校验配置");
+    cfg_help_row("--version", "-", "打印版本");
+    cfg_help_row("--help / -h", "-", "本帮助");
     printf("\nlog-level：error | warn | info | debug\n");
     printf("边界：workers 0..16、backlog 1..65535、redis-db 0..15、\n");
     printf("      max-conns 16..1000000、nofile 0|1024..4194304、\n");
@@ -691,6 +691,7 @@ static void cfg_test_clear_env(void)
     cfg_test_env("AIR_REDIS_PASS", 0);
     cfg_test_env("AIR_REDIS_DB", 0);
     cfg_test_env("AIR_NODE_ID", 0);
+    cfg_test_env("AIR_ROLE", 0);
     cfg_test_env("AIR_LOG_LEVEL", 0);
     cfg_test_env("AIR_MAX_REQUEST_BYTES", 0);
     cfg_test_env("AIR_STATE_POLL_MS", 0);
@@ -729,7 +730,6 @@ static int cfg_test_listen(char *addr)
 test "默认值：全部字段与 docs/CONFIG.md §1 一致" {
     Cfg c = { 0 };
     char *argv[1] = { (char *)"airouter" };
-
     cfg_test_clear_env();
     if (cfg_test_parse(1, argv, &c) != 0)
         return err(1, "空 argv 应该成功");
@@ -755,6 +755,15 @@ test "默认值：全部字段与 docs/CONFIG.md §1 一致" {
         return err(11, "admin 引导默认值");
     if (c.show_help || c.show_version || c.check_only)
         return err(12, "标志位默认全关");
+    if (!str_eq(c.role, S("leader")))
+        return err(13, "role 默认 leader");
+    if (cfg_test_one((char *)"--role", (char *)"proxy") != 0
+        || cfg_test_one((char *)"--role", (char *)"bad!char") != INVAL
+        || cfg_test_one((char *)"--role", (char *)"") != INVAL
+        || cfg_test_one((char *)"--role",
+                        (char *)"012345678901234567890123456789012")
+        != INVAL)
+        return err(14, "--role 合法/非法值");
 }
 
 test "argv 覆盖：字符串/整数/i64 三类字段都能改" {
@@ -773,7 +782,6 @@ test "argv 覆盖：字符串/整数/i64 三类字段都能改" {
         0
     };
     int argc = 33;
-
     cfg_test_clear_env();
     if (cfg_test_parse(argc, argv, &c) != 0)
         return err(1, "全参数 argv 应该成功");
@@ -806,7 +814,6 @@ test "env 覆盖默认值，且 argv 压过 env" {
     char *argv_env[1] = { (char *)"airouter" };
     char *argv_win[] = { (char *)"airouter", (char *)"--workers",
                          (char *)"5", 0 };
-
     cfg_test_clear_env();
     cfg_test_env("AIR_LISTEN", "127.0.0.1:18080");
     cfg_test_env("AIR_WORKERS", "3");
@@ -884,7 +891,6 @@ test "数值边界：workers/backlog/redis-db 的最小值、最大值与越界"
     };
     int want[] = { 0, 0, INVAL, INVAL, 0, 0, INVAL, INVAL, 0, 0, INVAL };
     int i = 0;
-
     cfg_test_clear_env();
     for (i = 0; names[i]; i++) {
         if (cfg_test_one(names[i], vals[i]) != want[i])
@@ -907,7 +913,6 @@ test "数值边界：max-request-bytes 与两个毫秒参数" {
     };
     int want[] = { 0, 0, INVAL, INVAL, 0, 0, INVAL, 0, 0, INVAL };
     int i = 0;
-
     cfg_test_clear_env();
     for (i = 0; names[i]; i++) {
         if (cfg_test_one(names[i], vals[i]) != want[i])
@@ -918,7 +923,6 @@ test "数值边界：max-request-bytes 与两个毫秒参数" {
 test "数值解析：非数字、溢出位数、空值都算非法" {
     Cfg c = { 0 };
     char *argv[3] = { (char *)"airouter", (char *)"--workers", (char *)"abc" };
-
     cfg_test_clear_env();
     if (cfg_test_one((char *)"--workers", (char *)"4x") != INVAL)
         return err(1, "4x");
@@ -942,7 +946,6 @@ test "store/log-level 的枚举值：只认 CONFIG 里写的几个" {
     char *levels[] = { (char *)"error", (char *)"warn", (char *)"info",
                        (char *)"debug", (char *)"verbose", 0 };
     int i = 0;
-
     cfg_test_clear_env();
     for (i = 0; levels[i]; i++) {
         int want = i == 4 ? INVAL : 0;
@@ -971,7 +974,6 @@ test "未知参数、缺值、开关带值都报 INVAL" {
                        (char *)"--workers", (char *)"4" };
     char *bare[2] = { (char *)"airouter", (char *)"listen" };
     char *flagval[2] = { (char *)"airouter", (char *)"--check=1" };
-
     cfg_test_clear_env();
     if (cfg_test_parse(2, unk, &c) != INVAL)
         return err(1, "未知长选项");
@@ -993,7 +995,6 @@ test "--help/--version/--check 只置标志位" {
     char *hs[2] = { (char *)"airouter", (char *)"-h" };
     char *v[2] = { (char *)"airouter", (char *)"--version" };
     char *ck[2] = { (char *)"airouter", (char *)"--check" };
-
     cfg_test_clear_env();
     if (cfg_test_parse(2, h, &c) != 0 || c.show_help != 1)
         return err(1, "--help");
@@ -1017,7 +1018,6 @@ test "--help/--version/--check 只置标志位" {
 test "state-file 默认 <dir>/state.json，显式值不被覆盖" {
     Cfg c = { 0 };
     char *argv[3] = { (char *)"airouter", (char *)"--dir", (char *)"/tmp/air" };
-
     cfg_test_clear_env();
     if (cfg_test_parse(3, argv, &c) != 0)
         return err(1, "--dir");
@@ -1045,7 +1045,6 @@ test "state-file 默认 <dir>/state.json，显式值不被覆盖" {
 test "node-id 默认 hostname-pid，显式值不被覆盖" {
     Cfg c = { 0 };
     char *argv[1] = { (char *)"airouter" };
-
     cfg_test_clear_env();
     if (cfg_test_parse(1, argv, &c) != 0)
         return err(1, "空 argv");
@@ -1086,7 +1085,6 @@ test "--listen 语法：合法地址都放过，缺端口/坏端口都拒" {
                     (char *)"http://127.0.0.1:80", (char *)"x:8a",
                     (char *)"[::1:8080", (char *)"host name:80", 0 };
     int i = 0;
-
     cfg_test_clear_env();
     for (i = 0; good[i]; i++) {
         if (cfg_test_listen(good[i]) != 0)
@@ -1116,7 +1114,6 @@ test "--listen 语法：合法地址都放过，缺端口/坏端口都拒" {
 test "max-conns/nofile 默认值；--nofile 0 走自动算式（含 4096 下限）" {
     Cfg c = { 0 };
     char *argv[1] = { (char *)"airouter" };
-
     cfg_test_clear_env();
     if (cfg_test_parse(1, argv, &c) != 0)
         return err(1, "空 argv 应该成功");
@@ -1142,7 +1139,6 @@ test "max-conns/nofile：env 覆盖默认值，argv 压过 env" {
     char *argv_win[] = { (char *)"airouter", (char *)"--max-conns",
                          (char *)"2000", (char *)"--nofile",
                          (char *)"8192", 0 };
-
     cfg_test_clear_env();
     cfg_test_env("AIR_MAX_CONNS", "500");
     cfg_test_env("AIR_NOFILE", "2048");
