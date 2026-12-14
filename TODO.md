@@ -229,3 +229,30 @@ handler 能拿到正确状态与 body。
 - 严格全局限流（需 Redis INCR 热路径）
 - HTTP/2 入站、WebSocket、请求内容录制、计费结算
 - 管理面 Web UI（按需求只用 MCP）
+
+## 13. 派工看板（[sub-NNN] = 已派出的 worker）
+
+规则：未标 `[sub-NNN]` 的条目 = 还没派工；每个 worker 一个独立 worktree，
+monitor 验收后才合并（worker 从不跑 git）。
+
+| 标签 | 范围 | 文件（互不重叠） | 状态 |
+|---|---|---|---|
+| `[sub-001]` | M0 骨架 + 双后端构建 + 并行编译 | Makefile、c6c.yaml、scripts/、src/air/*（桩） | ✅ 已合并 |
+| `[sub-002]` | M1a base / cfg | src/air/base.c6、cfg.c6 | ✅ 已合并（31+90 test） |
+| `[sub-003]` | M1b util（strmap/JSON 快扫/日志） | src/air/util.c6 | ✅ 已合并（50 test） |
+| `[sub-004]` | M2b store / store_redis | src/air/store.c6、store_redis.c6 | 🚧 进行中 |
+| `[sub-005]` | M10a 基准：假上游 + 压测客户端 | bench/ | 🚧 进行中（qwen4-35b） |
+| `[sub-006]` | M2a state / state_json | src/air/state.c6、state_json.c6 | 🚧 进行中 |
+| `[sub-007]` | M5 http 解析/写出 | src/air/http.c6 | 🚧 进行中 |
+| `[sub-008]` | M9a timer 超时线程 | src/air/timer.c6 | 🚧 进行中 |
+| `[sub-009]` | M8b MCP 协议 + 操作注册表 | src/air/mcp.c6 | 🚧 进行中 |
+| `[sub-010]` | M10b e2e 框架 + python 假上游 | tests/ | 🚧 进行中（qwen4-35b） |
+
+依赖链（下一批派工顺序）：`sub-006` → M3(auth)/M4(reg)/M6(up) 并行 →
+M8a(admin，需 M3) → M7(openai，需 M5+M6+M4) → M9b(cluster/app 接线) → M10c(门禁)。
+
+本轮已知阻塞：
+
+- `ds-flash` worker profile 未在**运行期**注册（运行期只认 `self` / `qwen4-35b`），
+  改 `~/.dsh/settings.yaml` 要重启才生效；monitor 模式不能写非文档文件，
+  配置补丁见 docs/CONFIG.md 之外的会话记录 / 由 build 模式落地。
