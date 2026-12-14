@@ -1,23 +1,56 @@
-/* air.store：interface Store + FileStore（默认后端）。
+/* air.store：interface Store + FileStore（单机 / 共享盘后端）。
  *
- * 依赖：air.base（Str/Error）、air.cfg（Cfg）、air.util（Buf）、std.core.types。
- * 不做：Redis 细节（air.store_redis）、State 编解码（air.state_json）、业务。
+ * 依赖：air.base（Str/Error/时钟/随机）、air.cfg（Cfg）、air.util（Buf/日志）、
+ *       air.store_redis（redis 后端 + 两个共用纯函数）、std.os.time（锁重试的
+ *       5ms 间隔）。建目录、上锁这两小块是本地实现的，理由见 store_mkdirs /
+ *       StoreLock 的注释。
  *
- * M0：**接口与方法签名**已冻结（DESIGN §5.4），FileStore 的读写是 M2 的活，
- * 现在显式返回 UNSUP —— 不静默成功，免得引导流程以为已经落盘。
+ * 依赖方向是单向的：本模块 import air.store_redis，它不 import 回来。原因很
+ * 硬：c6c 的 import 是文本内联，环会一路展开到「#include 嵌套太深」报错；
+ * 而跨模块的弱定义/构造函数注册都不可用（见 air.store_redis 头注释里的实测
+ * 结论）。所以 redis 后端整体被内联进本模块的 TU，store_open 直接就能构造
+ * 它 —— 代价只是二进制里多一份 static 副本，这在 c6c 里是常态。
+ * 不做：Redis 细节（air.store_redis）、State 编解码（air.state_json）、业务；
+ *       不解释 version 的语义（调用方写进文档，这里只负责「比 + 落盘」）。
  *
- * 所有权：FileStore 里的 Str 指向 cfg 的内存（生命周期 = 进程），自己不分配；
- * store_destroy 只做「接口对象」的收尾（M2 起才会 free RedisStore 的连接）。
+ * 布局（DESIGN §5.4 / CONFIG §3.1）：
+ *   <dir>/state.json   State 文档（整份 CAS）
+ *   <dir>/state.lock   CAS 的串行化锁（fcntl 记录锁，跨进程有效）
+ *   <dir>/files/<name> 附件（节点心跳、用量快照），名字走白名单
+ *
+ * 写 = 「同目录临时文件 → write → fsync → rename → fsync 目录」：直接覆盖
+ * state.json 会让读方（另一个节点的 state_poll）看到半份文档；同目录 rename
+ * 是原子的，再 fsync 目录才能保证崩溃后不会退回旧名字。
+ *
+ * 版本从文档里的 "version" 字段读（不另建 sidecar：两份真相必然漂移）。
+ * save 拿到锁之后**重新读一遍**当前版本，和 base_version 不等就返回 CONFLICT
+ * 并把「现在是多少」写进 *new_version，让调用方决定重试还是放弃。
+ *
+ * 阻塞：这里的 read/write/fcntl 都是阻塞调用。它不是 /v1 热路径（AGENTS
+ * §0.2.2 管的是数据面），调用点是启动引导、MCP 管理操作与轮询；M9 会把写
+ * 操作挪到专用线程，在那之前保持「锁等待 ≤2s、失败要快」。
+ *
+ * 所有权：FileStore 的 context 由 store_open 用 malloc 一次（路径全是定长
+ * 字段，没有第二块分配），close() 里 free；owned = 0 的是单测里栈上的实例。
+ * Str 一律是视图，不拥有内存，所以路径都拷进 context 的定长缓冲（POSIX
+ * 接口还要 NUL 结尾）。
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 module air.store;
 import air.base;
 import air.cfg;
+import air.store_redis;
 import air.util;
 import std.core.types;
+import std.os.time;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
@@ -30,6 +63,10 @@ enum Error {
     EXPIRED = 10, STATE = 11
 };
 
+#define STORE_PATH_MAX 1024
+#define STORE_DOC_MAX (32 * 1024 * 1024)   /* 整份 State 的上限，超了报 LIMIT */
+#define STORE_LOCK_WAIT_MS 2000            /* CAS 抢锁最多等 2s（DESIGN §5.4） */
+
 /* 唯一写 State 文档的地方：load/save 是整份文档的 CAS，
  * read_file/write_file 是 files/ 下的附件（节点心跳、用量快照）。 */
 interface Store {
@@ -41,44 +78,416 @@ interface Store {
     void close();
 };
 
-struct FileStore {
-    Str dir;           /* <dir>/state.json + <dir>/files/ */
-    Str state_path;
-    int kind_tag;      /* 0 */
+/* state.lock 上的跨进程排他锁（POSIX fcntl 记录锁）。
+ *
+ * 为什么不用 std.os.lock：import 会把它的 test 块一并带进每个 import 本模块
+ * 的模块，而那些 test 用固定的 build/lock-test.lock 路径 —— `make test -j16`
+ * 里十几个模块进程同时跑同一个测试，会互相抢锁，报出一堆与本模块无关的
+ * FAIL（实测并发跑挂 10 个模块、串行跑全绿）。这里只用得着其中一小块
+ * （open + F_SETLK 重试），语义与 std 的那份一致：同一进程内不互斥、fork
+ * 出来的子进程不继承锁、close 会放掉本进程在该文件上的所有锁。 */
+struct StoreLock {
+    int handle;                      /* -1 = 没打开 */
+    int held;
 };
 
-/* TODO(M2): <dir>/state.json 读取；版本从文档头或 sidecar 取 */
+static void store_lock_init(StoreLock *self, char *path)
+{
+    int f = -1;
+
+    if (!self)
+        return;
+    self->handle = -1;
+    self->held = 0;
+    if (!path || !*path)
+        return;
+    f = open(path, O_RDWR | O_CREAT, 0600);
+    if (f < 0)
+        return;
+    fcntl(f, F_SETFD, FD_CLOEXEC);
+    self->handle = f;
+}
+
+/* 拿排他锁，最多等 wait_ms 毫秒：1 = 拿到，0 = 超时没拿到，-1 = 出错 */
+static int store_lock_acquire(StoreLock *self, int wait_ms)
+{
+    struct flock fl = { 0 };
+
+    if (!self || self->handle < 0)
+        return -1;
+    memset(&fl, 0, sizeof fl);
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;                    /* 0 = 到文件尾（整文件） */
+    for (;;) {
+        if (fcntl(self->handle, F_SETLK, &fl) == 0) {
+            self->held = 1;
+            return 1;
+        }
+        if (errno != EACCES && errno != EAGAIN && errno != EINTR)
+            return -1;
+        if (wait_ms <= 0)
+            return 0;
+        if (wait_ms < 5) {
+            std.os.time.sleep_ms((u64)wait_ms);
+            wait_ms = 0;
+        } else {
+            std.os.time.sleep_ms(5);
+            wait_ms -= 5;
+        }
+    }
+}
+
+/* 放锁（没拿着也算成功） */
+static void store_lock_release(StoreLock *self)
+{
+    struct flock fl = { 0 };
+
+    if (!self || self->handle < 0 || !self->held)
+        return;
+    memset(&fl, 0, sizeof fl);
+    fl.l_type = F_UNLCK;
+    fl.l_whence = SEEK_SET;
+    if (fcntl(self->handle, F_SETLK, &fl) == 0)
+        self->held = 0;
+}
+
+/* 关锁文件（顺带放掉本进程在该文件上的所有锁） */
+static void store_lock_dispose(StoreLock *self)
+{
+    if (!self)
+        return;
+    if (self->handle >= 0)
+        close(self->handle);
+    self->handle = -1;
+    self->held = 0;
+}
+
+struct FileStore {
+    char dir[STORE_PATH_MAX];        /* <dir>，递归建过（0700） */
+    char state_path[STORE_PATH_MAX]; /* <dir>/state.json 或 --state-file */
+    char state_dir[STORE_PATH_MAX];  /* state_path 的父目录（临时文件落这里） */
+    char lock_path[STORE_PATH_MAX];  /* <dir>/state.lock */
+    char files_dir[STORE_PATH_MAX];  /* <dir>/files */
+    StoreLock lock;                  /* 常开的锁文件句柄 */
+    int kind_tag;                    /* 0 */
+    int owned;                       /* 1 = 这块 context 是 malloc 的 */
+};
+
+/* ---- 路径/名字：全部定长、零分配 ---- */
+
+static Str store_view(char *p)
+{
+    return (Str){ p, (int)strlen(p) };
+}
+
+/* Str 拷进 NUL 结尾缓冲；放不下返回 -1（不写半截） */
+static int store_copy(char *dst, int cap, Str s)
+{
+    if (!dst || cap <= 0 || s.len < 0 || !s.data)
+        return -1;
+    if (s.len + 1 > cap)
+        return -1;
+    memcpy(dst, s.data, (usize)s.len);
+    dst[s.len] = 0;
+    return s.len;
+}
+
+/* base + "/" + name；base 末尾的 '/' 不重复补（根目录 "/" 也不补）。 */
+static int store_join(Str base, Str name, char *dst, int cap)
+{
+    int n = base.len;
+    int sep = 0;
+    int need = 0;
+
+    if (!base.data || n <= 0 || !dst || cap <= 0 || !name.data)
+        return -1;
+    while (n > 1 && base.data[n - 1] == '/')
+        n--;
+    sep = (n == 1 && base.data[0] == '/') ? 0 : 1;
+    need = n + sep + name.len + 1;
+    if (need > cap)
+        return -1;
+    memcpy(dst, base.data, (usize)n);
+    if (sep)
+        dst[n] = '/';
+    if (name.len > 0)
+        memcpy(dst + n + sep, name.data, (usize)name.len);
+    dst[n + sep + name.len] = 0;
+    return n + sep + name.len;
+}
+
+/* 取父目录：没有 '/' 给 "."（和 POSIX dirname 一致，join(dir,base) 能还原）。 */
+static int store_dirname(const char *path, char *dst, int cap)
+{
+    int n = 0;
+
+    if (!path || !dst || cap <= 0)
+        return -1;
+    n = (int)strlen(path);
+    while (n > 1 && path[n - 1] == '/')
+        n--;
+    while (n > 0 && path[n - 1] != '/')
+        n--;
+    if (n <= 0) {
+        if (cap < 2)
+            return -1;
+        dst[0] = '.';
+        dst[1] = 0;
+        return 1;
+    }
+    while (n > 1 && path[n - 1] == '/')
+        n--;
+    if (n + 1 > cap)
+        return -1;
+    memcpy(dst, path, (usize)n);
+    dst[n] = 0;
+    return n;
+}
+
+/* mkdir -p：递归建目录，权限 0700（CONFIG §3.1），已存在不算错。
+ *
+ * 为什么不用 std.os.fs.fs_mkdir_p：import 会把它的 test 块带进每个 import
+ * 本模块的模块，而那些 test 用固定的相对路径（"hello"、build/...）；`make
+ * test -j16` 里十几个模块进程同时跑同一份测试会互相踩文件，报出与本模块无关
+ * 的 FAIL（实测并发跑挂 3 个模块、串行跑全绿）。这里只需要「逐级 mkdir」这
+ * 一个动作，顺手写清楚比拖一整套 std 测试进来划算。 */
+static int store_mkdirs(const char *path, int mode)
+{
+    char buf[STORE_PATH_MAX] = { 0 };
+    int n = 0;
+    int i = 0;
+
+    if (!path || !path[0])
+        return -1;
+    n = (int)strlen(path);
+    if (n + 1 > (int)sizeof buf)
+        return -1;
+    memcpy(buf, path, (usize)n + 1);
+    for (i = 1; i <= n; i++) {
+        if (buf[i] != '/' && buf[i] != 0)
+            continue;
+        buf[i] = 0;
+        /* EEXIST 之外都可能真有问题（EACCES/ENOTDIR），交给调用方翻成 IO */
+        if (mkdir(buf, (mode_t)mode) != 0 && errno != EEXIST)
+            return -1;
+        if (i < n)
+            buf[i] = '/';
+    }
+    return 0;
+}
+
+/* ---- 文档读写 ---- */
+
+/* 读整份文件进 out（先 reset）。不存在/空文件 → NOTFOUND：
+ * 空库是「还没有 State」的正规状态，不该报 IO，也不该当 PARSE。 */
+static int!error store_read_all(const char *path, Buf *out)
+{
+    char chunk[8192] = { 0 };
+    int fd = 0;
+    int total = 0;
+    int n = 0;
+
+    if (!path || !out)
+        return err(INVAL, "store: null arg");
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        if (errno == ENOENT)
+            return err(NOTFOUND, "store: 文件不存在");
+        return err(IO, "store: open 失败");
+    }
+    defer close(fd);
+    air.util.buf_reset(out);
+    for (;;) {
+        n = (int)read(fd, chunk, (usize)sizeof chunk);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return err(IO, "store: read 失败");
+        }
+        if (n == 0)
+            break;
+        try air.util.buf_put(out, chunk, n);
+        total += n;
+        if (total > STORE_DOC_MAX)
+            return err(LIMIT, "store: 文档超过 32MiB");
+    }
+    if (total <= 0)
+        return err(NOTFOUND, "store: 文件是空的");
+    return 0;
+}
+
+/* 全量写 + fsync。短写（write 返回 0）当错误：继续等只会死循环。 */
+static int!error store_write_body(int fd, Str data)
+{
+    int off = 0;
+
+    while (off < data.len) {
+        ssize_t k = write(fd, data.data + off, (usize)(data.len - off));
+
+        if (k < 0) {
+            if (errno == EINTR)
+                continue;
+            return err(IO, "store: write 失败");
+        }
+        if (k == 0)
+            return err(IO, "store: write 短写");
+        off += (int)k;
+    }
+    if (fsync(fd) != 0)
+        return err(IO, "store: fsync 失败");
+    return 0;
+}
+
+/* 原子写：dir 里建临时文件 → 写 → fsync → rename → fsync(dir)。
+ * 临时文件必须和目标同目录：跨目录 rename 会退化成「拷贝 + 删除」，
+ * 那就没有任何原子性可言了。 */
+static int!error store_write_atomic(const char *dir, const char *path,
+                                    Str data, u32 mode)
+{
+    char tmp[STORE_PATH_MAX] = { 0 };
+    int fd = 0;
+    int dfd = 0;
+    int n = 0;
+
+    if (!dir || !path || !data.data)
+        return err(INVAL, "store: null arg");
+    n = snprintf(tmp, sizeof tmp, "%s/.tmp.%d.%08llx", dir, (int)getpid(),
+                 (unsigned long long)air.base.air_rand64());
+    if (n <= 0 || n >= (int)sizeof tmp)
+        return err(LIMIT, "store: 临时文件名过长");
+    /* O_EXCL：绝不覆盖别的写者的临时文件（随机名理论上会撞） */
+    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, (mode_t)mode);
+    if (fd < 0)
+        return err(IO, "store: 建临时文件失败");
+    {
+        int rc = store_write_body(fd, data) catch e {
+            close(fd);
+            unlink(tmp);
+            return err(e.id, "store: 临时文件写失败");
+        };
+        (void)rc;
+    }
+    close(fd);
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return err(IO, "store: rename 失败");
+    }
+    /* rename 本身也要 fsync 目录才落盘；失败只影响「崩溃后是否回退」，
+     * 不该把已经成功的写入报成失败，所以这里不看返回值。 */
+    dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+    return 0;
+}
+
+/* ---- FileStore：Store 的实现 ---- */
+
+/* 当前版本：state.json 不存在 → 0（空库引导）；存在但读不出 version → 报错，
+ * 不猜（猜错就会用错误的 base 覆盖掉别人的文档）。 */
+static int!error file_cur_version(FileStore *self, i64 *out)
+{
+    Buf b = { 0, 0, 0 };
+    i64 v = 0;
+
+    if (!self || !out)
+        return err(INVAL, "store: null arg");
+    *out = 0;
+    try air.util.buf_init(&b, 0);
+    defer air.util.buf_free(&b);
+    {
+        int rc = store_read_all(self->state_path, &b) catch e {
+            if (e.id == NOTFOUND)
+                return 0;           /* 空库：当前版本就是 0 */
+            return err(e.id, e.msg);
+        };
+        (void)rc;
+    }
+    if (!store_doc_version(air.util.buf_str(&b), &v))
+        return err(PARSE, "store: 当前文档里没有 version 字段");
+    *out = v;
+    return 0;
+}
+
 int!error load(FileStore *self, Buf *out, i64 *version)
 {
+    i64 v = 0;
+
     if (!self || !out || !version)
         return err(INVAL, "store: null arg");
     *version = 0;
-    return err(UNSUP, "FileStore.load: M2");
+    try store_read_all(self->state_path, out);
+    if (!store_doc_version(air.util.buf_str(out), &v))
+        return err(PARSE, "store: state.json 里没有 version 字段");
+    *version = v;
+    return 0;
 }
 
-/* TODO(M2): 临时文件 + fsync + rename，`<dir>/state.lock` flock 里比版本 */
 int!error save(FileStore *self, Str doc, i64 base_version, i64 *new_version)
 {
+    i64 cur = 0;
+
     if (!self || !doc.data || !new_version)
         return err(INVAL, "store: null arg");
     *new_version = base_version;
-    return err(UNSUP, "FileStore.save: M2");
+    /* 锁要包住「读版本 → 比 → 写」整段：只锁写的话，两个写者会同时
+     * 通过版本比对，后一个把前一个的文档悄悄覆盖掉。 */
+    if (store_lock_acquire(&self->lock, STORE_LOCK_WAIT_MS) != 1)
+        return err(IO, "store: state.lock 忙（2s 没抢到）");
+    defer store_lock_release(&self->lock);
+    try file_cur_version(self, &cur);
+    if (cur != base_version) {
+        /* 把「现在是多少」告诉调用方：它要么按这个 base 重新改一遍，
+         * 要么如实报冲突；store 不替它重试（重试语义属于 air.state）。 */
+        *new_version = cur;
+        return err(CONFLICT, "cas: version mismatch");
+    }
+    try store_write_atomic(self->state_dir, self->state_path, doc, 0600);
+    *new_version = base_version + 1;
+    return 0;
 }
 
-/* TODO(M2): <dir>/files/<name> */
+/* 附件路径：<dir>/files/<name>。名字先过白名单（防穿越）再拼。 */
+static int!error file_path_for(FileStore *self, Str name, char *path, int cap)
+{
+    if (!self || !path || cap <= 0)
+        return err(INVAL, "store: null arg");
+    if (!store_name_ok(name))
+        return err(INVAL, "store: 附件名非法（只允许 [a-z0-9._-] 与子目录）");
+    if (store_join(store_view(self->files_dir), name, path, cap) < 0)
+        return err(LIMIT, "store: 附件路径过长");
+    return 0;
+}
+
 int!error read_file(FileStore *self, Str name, Buf *out)
 {
+    char path[STORE_PATH_MAX] = { 0 };
+
     if (!self || !out)
         return err(INVAL, "store: null arg");
-    return err(UNSUP, "FileStore.read_file: M2");
+    try file_path_for(self, name, path, (int)sizeof path);
+    try store_read_all(path, out);
+    return 0;
 }
 
-/* TODO(M2): 同 save 的原子写 */
 int!error write_file(FileStore *self, Str name, Str data)
 {
+    char path[STORE_PATH_MAX] = { 0 };
+    char dir[STORE_PATH_MAX] = { 0 };
+
     if (!self || !data.data)
         return err(INVAL, "store: null arg");
-    return err(UNSUP, "FileStore.write_file: M2");
+    try file_path_for(self, name, path, (int)sizeof path);
+    if (store_dirname(path, dir, (int)sizeof dir) < 0)
+        return err(LIMIT, "store: 附件目录过长");
+    /* 子目录（nodes/、usage/）按需建：文件后端没有「预建目录树」这一步。 */
+    if (store_mkdirs(dir, 0700) != 0)
+        return err(IO, "store: 建附件目录失败");
+    try store_write_atomic(dir, path, data, 0600);
+    return 0;
 }
 
 int kind(FileStore *self)
@@ -86,60 +495,503 @@ int kind(FileStore *self)
     return self ? self->kind_tag : -1;
 }
 
+/* 关锁文件、释放 context。owned = 0 的（单测里栈上的实例）只关 fd。 */
 void close(FileStore *self)
 {
-    (void)self;
+    if (!self)
+        return;
+    store_lock_dispose(&self->lock);
+    if (self->owned) {
+        self->owned = 0;
+        free(self);
+    }
 }
 
-/* 打开后端：1 成功 / 0 失败。M0 还没有可用后端，一律 0（诚实失败）。 */
+/* ---- 打开 / 销毁 ---- */
+
+/* 算派生路径 + 建目录 + 开锁文件。失败时调用方负责 free context。 */
+static int!error file_store_init(FileStore *self, Cfg *cfg)
+{
+    Str dir = cfg->dir;
+
+    if (dir.len <= 0 || !dir.data)
+        dir = S(".");
+    if (store_copy(self->dir, (int)sizeof self->dir, dir) < 0)
+        return err(LIMIT, "store: --dir 路径过长");
+    /* <dir> 及所有父目录：0700（CONFIG §3.1）。已存在不算错。 */
+    if (store_mkdirs(self->dir, 0700) != 0)
+        return err(IO, "store: 建目录失败");
+    if (cfg->state_file.len > 0) {
+        if (store_copy(self->state_path, (int)sizeof self->state_path,
+                       cfg->state_file) < 0)
+            return err(LIMIT, "store: --state-file 路径过长");
+    } else if (store_join(store_view(self->dir), S("state.json"),
+                          self->state_path,
+                          (int)sizeof self->state_path) < 0) {
+        return err(LIMIT, "store: state.json 路径过长");
+    }
+    if (store_dirname(self->state_path, self->state_dir,
+                      (int)sizeof self->state_dir) < 0)
+        return err(LIMIT, "store: state 目录名过长");
+    if (store_join(store_view(self->dir), S("state.lock"), self->lock_path,
+                   (int)sizeof self->lock_path) < 0)
+        return err(LIMIT, "store: state.lock 路径过长");
+    if (store_join(store_view(self->dir), S("files"), self->files_dir,
+                   (int)sizeof self->files_dir) < 0)
+        return err(LIMIT, "store: files 路径过长");
+    store_lock_init(&self->lock, self->lock_path);
+    if (self->lock.handle < 0)
+        return err(IO, "store: 打不开 state.lock（目录不可写？）");
+    return 0;
+}
+
+static int store_open_file(Cfg *cfg, Store *out)
+{
+    FileStore *fs = (FileStore *)calloc(1, sizeof(FileStore));
+
+    if (!fs) {
+        air.util.log_emit(0, S("store"), S("calloc FileStore 失败"));
+        return 0;
+    }
+    /* calloc 之后 handle 是 0，而 0 是合法 fd：先钉成 -1，
+     * 否则 file_store_init 失败时 close() 会把 stdin 关掉。 */
+    fs->lock.handle = -1;
+    {
+        int rc = file_store_init(fs, cfg) catch e {
+            air.util.log_emit(0, S("store"), e.msg);
+            free(fs);
+            return 0;
+        };
+        (void)rc;
+    }
+    fs->owned = 1;
+    *out = *fs;            /* 结构体 -> 接口：self 指向这块堆内存 */
+    return 1;
+}
+
+/* 打开后端：1 成功 / 0 失败（原因经 log_emit 记一条 error）。 */
 int store_open(Cfg *cfg, Store *out)
 {
     if (!cfg || !out)
         return 0;
-    /* TODO(M2): 按 cfg->store_kind 建 FileStore 或 RedisStore 并做 *out = fs; */
+    if (cfg->store_kind.len <= 0 || air.util.str_ieq(cfg->store_kind, S("file")))
+        return store_open_file(cfg, out);
+    if (air.util.str_ieq(cfg->store_kind, S("redis"))) {
+        RedisStore *rs = air.store_redis.redis_open(cfg->redis_addr,
+                                                    cfg->redis_pass,
+                                                    cfg->redis_db);
+
+        if (!rs)
+            return 0;
+        *out = *rs;          /* RedisStore 的方法集就是 Store；close 自己 free */
+        return 1;
+    }
+    {
+        const char *m = f"未知 store_kind：{cfg->store_kind}";
+
+        air.util.log_emit(0, S("store"), (Str){ (char *)m, (int)strlen(m) });
+    }
     return 0;
 }
 
+/* 接口分派收尾：context 由各后端自己的 close() 释放（都带 owned 标志），
+ * 所以这里不需要知道具体类型，也不用再 free 一次。 */
 void store_destroy(Store *s)
 {
     if (!s)
         return;
-    /* TODO(M2): 按 kind 释放后端对象（M0 没有堆对象） */
+    s->close();
 }
 
-test "FileStore 实现 Store 接口（转换点即编译期校验）" {
-    FileStore fs = { S("."), S("./state.json"), 0 };
-    Store s = fs;
+/* ---- 自测 ---- */
 
-    if (s.kind() != 0)
-        return err(1, "file kind 应为 0");
+/* 每个 test 一个独立目录：/tmp/airouter-store-test-<pid>/<tag>。
+ * pid 隔离并发跑的多个 -test 进程，tag 隔离同一进程里的多个 test。 */
+static int store_test_setup(char *dir, int cap, const char *tag, Cfg *c,
+                            Store *s)
+{
+    int n = snprintf(dir, (usize)cap, "/tmp/airouter-store-test-%d/%s",
+                     (int)getpid(), tag);
+
+    if (n <= 0 || n >= cap)
+        return 0;
+    memset(c, 0, sizeof *c);
+    c->store_kind = S("file");
+    c->dir = (Str){ dir, (int)strlen(dir) };
+    return store_open(c, s);
 }
 
-test "未实现的后端显式报 UNSUP" {
-    FileStore fs = { S("."), S("./state.json"), 0 };
-    Buf b = { 0, 0, 0 };
-    i64 ver = 7;
+/* 只删本文件写过的名字，不做通用 rm -rf（测试里不引入递归删除这种动作）。 */
+static void store_test_cleanup(const char *dir)
+{
+    unlink(f"{dir}/state.json");
+    unlink(f"{dir}/state.lock");
+    unlink(f"{dir}/files/notes.txt");
+    unlink(f"{dir}/files/nodes/n1.json");
+    rmdir(f"{dir}/files/nodes");
+    rmdir(f"{dir}/files");
+    rmdir(dir);
+}
 
-    try air.util.buf_init(&b, 0);
-    defer air.util.buf_free(&b);
+/* 测试专用的「跑一趟、把错误 id 交回来」壳。C6 的 catch 块必须以 return
+ * 结尾，所以「预期内的失败」不能就地吞掉继续断言，只能这样把 id 带出来；
+ * *err_id = 0 表示成功。 */
+static void store_test_save(Store *s, Str doc, i64 base, i64 *newv,
+                            int *err_id)
+{
+    *err_id = 0;
     {
-        int rc = load(&fs, &b, &ver) catch e {
-            if (e.id != UNSUP)
-                return err(1, "应该是 UNSUP");
-            return 0;
+        int rc = s->save(doc, base, newv) catch e {
+            *err_id = e.id;
+            return;
         };
-
-        if (rc != 0)
-            return err(2, "意外成功");
+        (void)rc;
     }
-    if (ver != 0)
-        return err(3, "失败时版本应归零");
 }
 
-test "store_open 在没有后端时老实返回 0" {
+static void store_test_load(Store *s, Buf *out, i64 *ver, int *err_id)
+{
+    *err_id = 0;
+    {
+        int rc = s->load(out, ver) catch e {
+            *err_id = e.id;
+            return;
+        };
+        (void)rc;
+    }
+}
+
+static void store_test_write(Store *s, Str name, Str data, int *err_id)
+{
+    *err_id = 0;
+    {
+        int rc = s->write_file(name, data) catch e {
+            *err_id = e.id;
+            return;
+        };
+        (void)rc;
+    }
+}
+
+static void store_test_read(Store *s, Str name, Buf *out, int *err_id)
+{
+    *err_id = 0;
+    {
+        int rc = s->read_file(name, out) catch e {
+            *err_id = e.id;
+            return;
+        };
+        (void)rc;
+    }
+}
+
+test "路径：join 去重复斜杠，dirname 给 . 和 / 的边界" {
+    char p[STORE_PATH_MAX] = { 0 };
+    char d[64] = { 0 };
+
+    if (store_join(S("/tmp/a/"), S("files"), p, (int)sizeof p) < 0)
+        return err(1, "join 失败");
+    if (!air.util.str_eq(store_view(p), S("/tmp/a/files")))
+        return err(2, "join 结果不对");
+    if (store_join(S("/"), S("x"), p, (int)sizeof p) < 0
+        || !air.util.str_eq(store_view(p), S("/x")))
+        return err(3, "根目录 join");
+    if (store_join(S("/tmp"), S("name"), p, 8) >= 0)
+        return err(4, "cap 不够应该失败");
+    if (store_dirname("/tmp/a/state.json", d, (int)sizeof d) < 0
+        || !air.util.str_eq(store_view(d), S("/tmp/a")))
+        return err(5, "dirname");
+    if (store_dirname("state.json", d, (int)sizeof d) < 0
+        || !air.util.str_eq(store_view(d), S(".")))
+        return err(6, "无斜杠时 dirname 应该是 .");
+}
+
+test "附件名白名单：穿越、绝对路径、空格、空名全拒绝" {
+    /* 用 char * 数组而不是 Str 数组：char[:] 元素做 foreach 绑定时长度会
+     * 丢（编译器限制，实测 len=0），指针数组没这个问题。 */
+    char *bad[6] = { (char *)"../x", (char *)"/etc/passwd", (char *)"a b",
+                     (char *)"nodes/../../x", (char *)"", (char *)"a//b" };
+    char *good[3] = { (char *)"notes.txt", (char *)"nodes/n1.json",
+                      (char *)"usage/n-1.json" };
+
+    foreach (char *p = bad) {
+        if (store_name_ok((Str){ p, (int)strlen(p) }))
+            return err(1, "非法名被放行");
+    }
+    foreach (char *p = good) {
+        if (!store_name_ok((Str){ p, (int)strlen(p) }))
+            return err(2, "合法名被拒");
+    }
+    if (store_name_ok(S("UPPER.json")))
+        return err(3, "大写不在白名单");
+    if (store_name_ok(S(".hidden")))
+        return err(4, "隐藏名和临时文件会互相踩");
+}
+
+test "FileStore：save/load 回环，版本 +1，权限 0700/0600" {
+    char dir[STORE_PATH_MAX] = { 0 };
+    char doc[64] = { 0 };
+    char sp[STORE_PATH_MAX] = { 0 };
     Cfg c = { 0 };
     Store s = { 0 };
+    Buf out = { 0, 0, 0 };
+    i64 newv = 0;
+    i64 ver = 0;
+    int n = 0;
+    int eid = 0;
 
+    if (!store_test_setup(dir, (int)sizeof dir, "roundtrip", &c, &s))
+        return err(1, "store_open(file) 失败");
+    defer store_test_cleanup(dir);
+    defer s.close();
+    n = snprintf(doc, sizeof doc, "{\"version\":1,\"users\":[]}");
+    store_test_save(&s, (Str){ doc, n }, 0, &newv, &eid);
+    if (eid != 0)
+        return err(2, "第一次 save 应该成功");
+    if (newv != 1)
+        return err(3, "save 应该回填 base_version + 1");
+    try air.util.buf_init(&out, 0);
+    defer air.util.buf_free(&out);
+    store_test_load(&s, &out, &ver, &eid);
+    if (eid != 0)
+        return err(4, "load 应该成功");
+    if (ver != 1)
+        return err(5, "load 的版本应该来自文档");
+    if (!air.util.str_eq(air.util.buf_str(&out), (Str){ doc, n }))
+        return err(6, "load 回来的文档不一致");
+    /* 权限：目录 0700、文档 0600（CONFIG §3.1；umask 帮不上 0600 以外的忙） */
+    n = snprintf(sp, sizeof sp, "%s/state.json", dir);
+    {
+        struct stat st = { 0 };
+
+        if (stat(sp, &st) != 0)
+            return err(7, "stat state.json 失败");
+        if ((st.st_mode & 0777) != 0600)
+            return err(8, "state.json 应该是 0600");
+        if (stat(dir, &st) != 0 || (st.st_mode & 0777) != 0700)
+            return err(9, "目录应该是 0700");
+    }
+}
+
+test "FileStore：同 base_version 再 save 得 CONFLICT 并给出当前版本" {
+    char dir[STORE_PATH_MAX] = { 0 };
+    char doc[64] = { 0 };
+    Cfg c = { 0 };
+    Store s = { 0 };
+    Buf out = { 0, 0, 0 };
+    i64 newv = 0;
+    i64 ver = 0;
+    int n = 0;
+    int eid = 0;
+
+    if (!store_test_setup(dir, (int)sizeof dir, "conflict", &c, &s))
+        return err(1, "store_open(file) 失败");
+    defer store_test_cleanup(dir);
+    defer s.close();
+    n = snprintf(doc, sizeof doc, "{\"version\":1,\"users\":[]}");
+    store_test_save(&s, (Str){ doc, n }, 0, &newv, &eid);
+    if (eid != 0 || newv != 1)
+        return err(2, "第一次 save 应该成功并回填 1");
+    /* 第二个写者还拿着旧的 base（0）：必须冲突，不能覆盖 */
+    n = snprintf(doc, sizeof doc, "{\"version\":1,\"users\":[1]}");
+    store_test_save(&s, (Str){ doc, n }, 0, &newv, &eid);
+    if (eid != CONFLICT)
+        return err(3, "旧的 base 应该报 CONFLICT");
+    if (newv != 1)
+        return err(4, "冲突时 new_version 应该是当前版本");
+    try air.util.buf_init(&out, 0);
+    defer air.util.buf_free(&out);
+    store_test_load(&s, &out, &ver, &eid);
+    if (eid != 0)
+        return err(5, "load 应该成功");
+    if (ver != 1
+        || air.util.str_find_from(air.util.buf_str(&out), S("[1]"), 0) >= 0)
+        return err(6, "冲突的写把文档改坏了");
+}
+
+test "FileStore：read_file/write_file 回环，子目录自动创建" {
+    char dir[STORE_PATH_MAX] = { 0 };
+    Cfg c = { 0 };
+    Store s = { 0 };
+    Buf out = { 0, 0, 0 };
+    int eid = 0;
+
+    if (!store_test_setup(dir, (int)sizeof dir, "files", &c, &s))
+        return err(1, "store_open(file) 失败");
+    defer store_test_cleanup(dir);
+    defer s.close();
+    store_test_write(&s, S("notes.txt"), S("hello"), &eid);
+    if (eid != 0)
+        return err(2, "写附件失败");
+    try air.util.buf_init(&out, 0);
+    defer air.util.buf_free(&out);
+    store_test_read(&s, S("notes.txt"), &out, &eid);
+    if (eid != 0)
+        return err(3, "读附件失败");
+    if (!air.util.str_eq(air.util.buf_str(&out), S("hello")))
+        return err(4, "附件内容不一致");
+    /* nodes/ 这种子目录由 write_file 现场建（心跳会写 nodes/<id>.json） */
+    store_test_write(&s, S("nodes/n1.json"), S("{}"), &eid);
+    if (eid != 0)
+        return err(5, "子目录里的写失败");
+    air.util.buf_reset(&out);
+    store_test_read(&s, S("nodes/n1.json"), &out, &eid);
+    if (eid != 0)
+        return err(6, "子目录里的读失败");
+    if (!air.util.str_eq(air.util.buf_str(&out), S("{}")))
+        return err(7, "子目录里的附件读不回来");
+    store_test_write(&s, S("../x"), S("nope"), &eid);
+    if (eid != INVAL)
+        return err(8, "穿越的写应该报 INVAL");
+}
+
+test "FileStore：不存在的文档与没有 version 的文档" {
+    char dir[STORE_PATH_MAX] = { 0 };
+    Cfg c = { 0 };
+    Store s = { 0 };
+    Buf out = { 0, 0, 0 };
+    i64 ver = 7;
+    int eid = 0;
+
+    if (!store_test_setup(dir, (int)sizeof dir, "missing", &c, &s))
+        return err(1, "store_open(file) 失败");
+    defer store_test_cleanup(dir);
+    defer s.close();
+    try air.util.buf_init(&out, 0);
+    defer air.util.buf_free(&out);
+    store_test_load(&s, &out, &ver, &eid);
+    if (eid != NOTFOUND)
+        return err(2, "空库应该是 NOTFOUND");
+    if (ver != 0)
+        return err(3, "NOTFOUND 时版本要归零");
+    /* 有文档但没 version：PARSE，不是「版本 0」——猜 0 会覆盖别人的文档 */
+    store_test_write(&s, S("notes.txt"), S("{\"users\":[]}"), &eid);
+    if (eid != 0)
+        return err(4, "写附件失败");
+    /* 附件不是 state.json，所以这里再用一次 save 的低层路径：
+     * 直接把坏文档写进 state.json（用 write_file 的原子写不方便造这个态）。 */
+    {
+        char sp[STORE_PATH_MAX] = { 0 };
+        int fd = 0;
+
+        snprintf(sp, sizeof sp, "%s/state.json", dir);
+        fd = open(sp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0)
+            return err(5, "造坏文档失败");
+        if (write(fd, "{\"users\":[]}", 13) != 13) {
+            close(fd);
+            return err(6, "写坏文档失败");
+        }
+        close(fd);
+    }
+    store_test_load(&s, &out, &ver, &eid);
+    if (eid != PARSE)
+        return err(7, "坏文档应该是 PARSE");
+}
+
+test "FileStore：别的进程持锁时 save 超时报错且不写坏文档" {
+    char dir[STORE_PATH_MAX] = { 0 };
+    char doc[64] = { 0 };
+    char lp[STORE_PATH_MAX] = { 0 };
+    Cfg c = { 0 };
+    Store s = { 0 };
+    Buf out = { 0, 0, 0 };
+    i64 newv = 0;
+    i64 ver = 0;
+    int n = 0;
+    int ln = 0;
+    int pfd[2] = { 0, 0 };
+    int eid = 0;
+
+    if (!store_test_setup(dir, (int)sizeof dir, "locked", &c, &s))
+        return err(1, "store_open(file) 失败");
+    defer store_test_cleanup(dir);
+    defer s.close();
+    n = snprintf(doc, sizeof doc, "{\"version\":1}");
+    store_test_save(&s, (Str){ doc, n }, 0, &newv, &eid);
+    if (eid != 0)
+        return err(2, "第一次 save 应该成功");
+    ln = snprintf(lp, sizeof lp, "%s/state.lock", dir);
+    if (ln <= 0 || ln >= (int)sizeof lp)
+        return err(3, "lock 路径太长");
+    if (pipe(pfd) != 0)
+        return err(4, "pipe 失败");
+    {
+        /* fcntl 记录锁按进程合并：同进程里再开一个句柄测不出互斥，
+         * 必须真 fork 一个子进程来持锁（fcntl 锁按进程合并）。 */
+        pid_t pid = fork();
+
+        if (pid == 0) {
+            StoreLock cl = { -1, 0 };
+            char ack = '1';
+
+            close(pfd[0]);
+            store_lock_init(&cl, lp);
+            if (cl.handle < 0 || store_lock_acquire(&cl, 0) != 1)
+                _exit(2);
+            if (write(pfd[1], &ack, 1) != 1)
+                _exit(3);
+            close(pfd[1]);
+            std.os.time.sleep_ms(2600);   /* 比 save 的 2s 等待更长 */
+            store_lock_dispose(&cl);
+            _exit(0);
+        }
+        if (pid < 0)
+            return err(4, "fork 失败");
+        close(pfd[1]);
+        {
+            char ack = 0;
+
+            if (read(pfd[0], &ack, 1) != 1)
+                return err(5, "子进程没拿到锁");
+        }
+        close(pfd[0]);
+        store_test_save(&s, S("{\"version\":2}"), 1, &newv, &eid);
+        {
+            int st = 0;
+
+            waitpid(pid, &st, 0);
+            if (st != 0)
+                return err(6, "子进程没正常退出");
+        }
+    }
+    if (eid != IO && eid != CONFLICT)
+        return err(7, "锁被占时应该是 IO/CONFLICT");
+    /* 关键：失败的那次写不能留下半份文档，也不能把版本改掉 */
+    try air.util.buf_init(&out, 0);
+    defer air.util.buf_free(&out);
+    store_test_load(&s, &out, &ver, &eid);
+    if (eid != 0)
+        return err(8, "load 应该成功");
+    if (ver != 1 || !air.util.str_eq(air.util.buf_str(&out), (Str){ doc, n }))
+        return err(9, "失败的那次写改坏了文档");
+}
+
+test "store_open：file 成功；未知 kind 与连不上的 redis 都返回 0" {
+    char dir[STORE_PATH_MAX] = { 0 };
+    Cfg c = { 0 };
+    Store s = { 0 };
+    i64 t0 = 0;
+    i64 dt = 0;
+
+    if (!store_test_setup(dir, (int)sizeof dir, "open", &c, &s))
+        return err(1, "file 后端打不开");
+    if (s.kind() != 0)
+        return err(2, "kind 应该是 0");
+    defer store_test_cleanup(dir);
+    defer s.close();
+    c.store_kind = S("carrier-pigeon");
     if (store_open(&c, &s) != 0)
-        return err(1, "M0 不该有可用后端");
+        return err(3, "未知 kind 应该返回 0");
+    /* 127.0.0.1:1 必然被拒：要有 0 返回、不崩，而且快（connect 超时 100ms，
+     * 整条路径不该超过 500ms）。这里也顺带验证了「redis 后端真的被内联进来
+     * 了」——没链进来的话连 redis_open 都不可见。 */
+    c.store_kind = S("redis");
+    c.redis_addr = S("127.0.0.1:1");
+    t0 = air.base.air_mono_ms();
+    if (store_open(&c, &s) != 0)
+        return err(4, "连不上的 redis 应该返回 0");
+    dt = air.base.air_mono_ms() - t0;
+    if (dt > 500)
+        return err(5, "store_open 不该挂住超过 500ms");
 }
