@@ -10,10 +10,10 @@
 > `C6C_RT`；`make toolchain` 错配即失败，且是 `debug` / `test` / `release` 的
 > 前置。PATH 里的 c6c 0.6.7 走 v1 运行时（每挂起协程一条 OS 线程），实测
 > 64 连接 69 线程、c=256 仅 1k rps（见 [BENCH.md](BENCH.md) §4）。
-> **release 同样受这条约束，且只能走 native 后端**：c6c 0.7.0 的 C99 后端
-> 未实现 async 帧（直接拒绝发射）；0.6.7 的 C99 后端能发射，但只配 v1 运行时
-> （每协程一线程，高并发塌方）。所以 `make release` 用 native 0.7.0 + `-O2`
-> （仍产出静态 ELF）；原 C99 路径保留为 `make release-c99`，**只作对照**。
+> **双后端同一对工具链**：0.7.0 + v2 下 native 与 C99 后端都支持 async 帧。
+> 默认交付与性能门禁走 `make release`（native 0.7.0 + `-O2`，静态 ELF 约
+> 2.7 MB）；`make release-c99`（C99 后端经 gcc -O2 编译，构建约 4 分钟、产物
+> 约 3.7 MB）作 native 之外的备用/对照路径，两者都写 `build/airouter-release`。
 
 ```sh
 make toolchain                # 先验工具链：TOOLCHAIN: ok c6c 0.7.0 + rt v2 (epoll)
@@ -24,7 +24,7 @@ JOBS=$(nproc) make debug      # → build/airouter
 # release（c6c native 0.7.0 + -O2 → 静态 ELF；交付与性能门禁都用它）
 JOBS=$(nproc) make release    # → build/airouter-release
 
-# 对照用，不作门禁（0.6.7 C99 后端 + v1 运行时）
+# 备用/对照（同一对 0.7.x + v2，C99 后端 + gcc；约 4 分钟，产物约 3.7 MB）
 JOBS=$(nproc) make release-c99
 
 # 判据
