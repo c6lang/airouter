@@ -366,7 +366,7 @@ static async int app_dispatch(int rt, HttpConn *c)
 {
     switch (rt) {
     case APP_RT_HEALTHZ:
-        return await http_reply_json(c, 200, APP_JSON(APP_OK));
+        return await air.cluster.h_health(c);
     case APP_RT_READYZ:
         return await air.cluster.h_ready(c);
     case APP_RT_METRICS:
@@ -415,6 +415,18 @@ static async int app_handle(void *hp)
         (void)await http_reply_error(c, 405, S("method_not_allowed"),
                                      S("method not allowed"));
         return app_keep_alive(c) ? 1 : 0;
+    }
+    /* 排空中：探针与元数据照常回（/readyz 立刻 503 让 LB 摘流量），新数据
+     * 请求直接 503 draining，不进入上游转发。 */
+    if (air.cluster.cluster_is_draining()) {
+        int rt = app_route_of(path);
+
+        if (rt != APP_RT_HEALTHZ && rt != APP_RT_READYZ
+            && rt != APP_RT_METRICS && rt != APP_RT_VERSION) {
+            (void)await http_reply_error(c, 503, S("draining"),
+                                         S("server is draining"));
+            return app_keep_alive(c) ? 1 : 0;
+        }
     }
     rc = await app_dispatch(app_route_of(path), c);
     if (rc < 0) {
@@ -699,11 +711,18 @@ static int app_worker(int idx, Cfg *cfg, int shared_fd)
     return 0;
 }
 
+/* 信号唤醒 watcher 的薄包装：真正逻辑在 air.cluster（避免 app 直接碰信号） */
+static async int app_drain_watch(int rfd)
+{
+    return await air.cluster.cluster_drain_watch(rfd);
+}
+
 int app_run(Cfg *cfg)
 {
     char addr[128] = { 0 };
     int n = 0;
     int share_fd = -1;
+    int sig_rfd = -1;
     int i = 0;
 
     if (!cfg)
@@ -733,6 +752,11 @@ int app_run(Cfg *cfg)
             close(share_fd);
         return 1;
     }
+    /* SIGTERM/SIGINT 处理器把字节写进 socketpair；主线程事件循环里的 watcher
+     * 收到后置 draining 并起排空收尾线程（在飞请求继续由各 worker 跑完） */
+    sig_rfd = air.cluster.cluster_signal_fd();
+    if (sig_rfd >= 0)
+        co app_drain_watch(sig_rfd);
     for (i = 1; i < n; i++)
         spawn app_worker(i, cfg, share_fd);
     printf("airouter %s listening on %s (workers=%d (requested=%d), "

@@ -69,10 +69,11 @@ Environment=AIR_WORKERS=8
 Environment=AIR_STORE=file
 Environment=AIR_DIR=/var/lib/airouter
 Environment=AIR_LOG_LEVEL=info
+Environment=AIR_ROLE=leader
 ExecStart=/usr/local/bin/airouter
 Restart=on-failure
 RestartSec=2
-# 排空靠 SIGTERM（grace_ms 内处理完在飞请求）
+# 排空靠 SIGTERM（grace_ms 内处理完在飞请求；AIR_GRACE_MS 默认 30000）
 KillSignal=SIGTERM
 TimeoutStopSec=45
 LimitNOFILE=1048576
@@ -154,7 +155,12 @@ spec:
 - **SSE 必须关代理缓冲**（`proxy_buffering off`），否则流式响应会被攒包；
 - `proxy-read-timeout` 要 ≥ 上游 `timeout_ms`；
 - 滚动升级：新 pod 先过 `/readyz` 才接流量；旧 pod 收 `SIGTERM` 后
-  `/readyz` 立刻 503、`terminationGracePeriodSeconds` ≥ 排空窗口；
+  `/readyz` 立刻 503、`terminationGracePeriodSeconds` ≥ 排空窗口（默认 30s，
+  可用 `AIR_GRACE_MS` 调，进程在在飞请求跑完或到期后以 0 退出，同时删除
+  `<dir>/files/nodes/<node-id>.json` 心跳）；
+- 节点角色用 `--role`/`AIR_ROLE` 标（默认 `leader`），可在 `/healthz`、
+  `/version` 与心跳文件里看到；共享同一 `<dir>` 的多节点靠不同 `--node-id`
+  区分心跳文件；
 - 共享 Redis：所有节点同一 `--redis`；`--node-id` 用 Pod 名保证唯一；
 - 会话不需要粘滞（JWT 本地验签）；上游连接池是每 pod 的，粘滞只影响
   上游缓存命中率。
