@@ -405,3 +405,28 @@ sub-047+sub-045）；**在飞** admin(M8a) / 多 worker(sub-038+048) / up_http(s
      二是 `file_store_init` 在 C99 + 新运行时下返回错误（疑似 `%fs` 换块与 glibc TCB /
      errno 宏冲突）。修复方向：C99 下不碰 `%fs`（用 glibc 线程安全 errno / 平台 TLS），
      `e.msg` 正确转 `StrS`。
+
+## 17. 2026-12-15 第三轮（集成里程碑）
+
+- **M7 openai + M8a admin + up_http 修复 + 多 worker 全部合并**，e2e 达到
+  `PASS 17 / FAIL 0 / SKIP 2`（SKIP 只剩 `healthz`（/healthz 缺 role/version）与
+  `cluster-two-nodes`（--role 未支持），交 sub-052）。
+- **多 worker 落地**：`c6c/lib/rt.c6` 升级为每线程运行时（c6 仓 `09b26aa`：调度器/
+  epoll/错误槽/errno/临时缓冲挂 `%fs` 块；C99 下 glibc `syscall()` 返回 -1 + TLS errno
+  的校准；原子自旋加 opaque 重载防 `-O2` 提升）。`--workers 4` 实测 6 线程 / 4 个
+  LISTEN socket / `hey -c 100` 27k×200 无错；`make release-c99` 构建 373.6s、
+  4,796,104 字节静态 ELF，C99 下 4 worker 冒烟同样 27,694×200 无错。
+- **C99 崩溃双根因**（sub-048）：
+  1. C99 把 `__builtin_syscall` 降为 glibc `syscall()`（返回 -1、errno 写到 glibc
+     TLS `%fs:-64`），而新 `rt.c6` 换了 `%fs`，旧映射把 -1 当 errno=1（EPERM）而非 17
+     （EEXIST）→ `store_mkdirs` 误判失败 → `file_store_init` 返错；
+  2. `store.c6:561` `log_emit(..., e.msg)` 把 catch 载荷里的 `const char *` 传给
+     `StrS` 形参（16 字节切片）→ C99 发射从错误地址拷 16 字节 → `s_util_log_add` 段错误。
+  另：`while (C6C_AT_LOCK);` 在 C99 `-O2` 下被提升成死循环（volatile 丢失），已用
+  opaque 调用防提升。
+- **c6c build 缓存键缺 rt.c6 内容**（sub-051）：换运行时后 `make debug` 只重编 5 个
+  模块、38 个 cached → 混编二进制 → `chat-nonstream` 502；清 `build/.c6cache` 全量
+  重编恢复正常。**在 c6c 修复前，换 rt.c6 后必须 `rm -rf build/.c6cache build/.c6mod`**。
+- **排查技巧**：`make lint` 的 1200 行上限是真约束，合并两个都改 `opreg.c6` 的分支会
+  溢出（master 1200 + sub-045 读侧 ops），需在合并后裁行；跨模块调 `static` 函数在
+  单 TU `-test` 里能过、CTU `c6c build` 会链到 0（up_http 教训）。
