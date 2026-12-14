@@ -214,3 +214,35 @@ MCP tools/call              '"params":{"name":"api.describe","arguments":{"op":"
 MCP tools/call              '"params":{"name":"api.call","arguments":{"op":"admin.provider.upsert","args":{"id":"openai-main","base_url":"https://api.openai.com","api_key":"sk-..."}}}'
 MCP tools/call              '"params":{"name":"api.call","arguments":{"op":"admin.bind","args":{"model":"gpt-4o","provider":"openai-main","weight":100,"priority":10}}}'
 ```
+
+## 6. 实现状态（v0.1.0）
+
+**已实现**：
+
+- 传输：`POST /mcp`（用户面）、`POST /admin/mcp`（管理面）；请求体必须是
+  JSON-RPC 2.0；`initialize` / `ping` / `tools/list` / `tools/call` /
+  `notifications/*`（204）；4 个元工具（`api.version` / `api.list` /
+  `api.describe` / `api.call`）与静态操作注册表；
+- 鉴权：JWT（HS256）与 `sk-air-` API key；无/坏凭证 → HTTP 401 +
+  `-32001`；角色不足 → HTTP 403 + `-32003`；坏 JSON → `-32700`；参数不合法
+  → `-32602`；业务失败 `result.isError=true` + `"CODE: msg"`；
+- 用户面操作：`user.me`、`user.key.create/list/revoke`；
+- 管理面操作：`admin.user.{create,update,delete,reset_password,list}`、
+  `admin.key.{create,list,revoke}`、`admin.provider.{upsert,delete,list}`、
+  `admin.model.{upsert,delete,list}`、`admin.bind/unbind`、
+  `admin.limits.get/set`、`admin.audit.list`、`admin.state.version`；
+- 审计：写操作在内存环形缓冲（上限 4096）里追加 `{ts,actor,action,target,detail}`，
+  `admin.audit.list` 可读；`api_key` 一律脱敏。
+
+**本版未实现（返回 `UNSUP` 或按文档缺省处理，调用方需知）**：
+
+| 项 | 说明 |
+|---|---|
+| `Mcp-Session-Id` 响应回显 | 请求头可带（被忽略），响应不会回写（`air.http.http_reply` 暂无附加响应头接口） |
+| 429 + `-32029` | MCP 层没有独立限流器；登录限速只在 `POST /auth/login`（HTTP 429） |
+| `admin.stats` / `admin.usage.list` / `admin.cluster.nodes` | 注册表行存在但执行器为 `A_NONE` → 业务 `UNSUP`（cluster 心跳文件已写，读侧未接） |
+| `admin.provider.probe` / `admin.state.reload` | 同上（`UNSUP`） |
+| `user.models` / `user.usage` | 同上（`/v1/models` 已可用） |
+| 审计持久化进 State | 受 `state_json.c6` 行数预算限制，当前是进程内环形；重启后丢失 |
+| `admin.provider.delete --force` | 签名未带 force；有绑定时一律 `CONFLICT` |
+| 用量快照落盘 | `openai_flush_usage` 仍为空实现；`usage/<node>.json` 待接 |
