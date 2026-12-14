@@ -1,0 +1,113 @@
+/* air.store_redis：最小 RESP 客户端 + RedisStore（集群后端）。
+ *
+ * 依赖：air.store（Store 接口）、air.base、air.util（Buf）。
+ * 不做：不做业务、不碰 State 编解码；只管「一份文档 + 版本 + 附件」。
+ *
+ * M0：实现 Store 接口的**签名**（与 FileStore 一致），命令集是 M2 的活：
+ * AUTH / SELECT / PING / GET / SET / DEL / EXPIRE / INCRBY / SET NX PX。
+ * 键布局（冻结）：air:state（文档）、air:version、air:lock、air:file:<name>。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.store_redis;
+import air.base;
+import air.store;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x6104 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+struct RedisStore {
+    Str addr;          /* host:port */
+    Str pass;
+    int db;
+    int fd;            /* M2 起是常驻连接 */
+    int kind_tag;      /* 1 */
+};
+
+/* TODO(M2): RESP 编解码 + 连接；CAS 用 SET air:lock <token> NX PX 5000 */
+int!error load(RedisStore *self, Buf *out, i64 *version)
+{
+    if (!self || !out || !version)
+        return err(INVAL, "redis: null arg");
+    *version = 0;
+    return err(UNSUP, "RedisStore.load: M2");
+}
+
+int!error save(RedisStore *self, Str doc, i64 base_version, i64 *new_version)
+{
+    if (!self || !doc.data || !new_version)
+        return err(INVAL, "redis: null arg");
+    *new_version = base_version;
+    return err(UNSUP, "RedisStore.save: M2");
+}
+
+int!error read_file(RedisStore *self, Str name, Buf *out)
+{
+    if (!self || !out)
+        return err(INVAL, "redis: null arg");
+    return err(UNSUP, "RedisStore.read_file: M2");
+}
+
+int!error write_file(RedisStore *self, Str name, Str data)
+{
+    if (!self || !data.data)
+        return err(INVAL, "redis: null arg");
+    return err(UNSUP, "RedisStore.write_file: M2");
+}
+
+int kind(RedisStore *self)
+{
+    return self ? self->kind_tag : -1;
+}
+
+void close(RedisStore *self)
+{
+    if (self && self->fd >= 0)
+        self->fd = -1;      /* M2 起 close(fd) */
+}
+
+test "RedisStore 也实现 Store 接口，kind = 1" {
+    RedisStore rs = { S("127.0.0.1:6379"), S(""), 0, -1, 1 };
+    Store s = rs;
+
+    if (s.kind() != 1)
+        return err(1, "redis kind 应为 1");
+}
+
+test "RedisStore 未实现时显式报 UNSUP" {
+    RedisStore rs = { S("127.0.0.1:6379"), S(""), 0, -1, 1 };
+    Buf b = { 0, 0, 0 };
+    i64 ver = 0;
+    int rc = 0;
+
+    try air.util.buf_init(&b, 0);
+    defer air.util.buf_free(&b);
+    rc = load(&rs, &b, &ver) catch e {
+        if (e.id != UNSUP)
+            return err(1, "应该是 UNSUP");
+        return 0;
+    };
+    if (rc != 0)
+        return err(2, "意外成功");
+}
+
+test "close 幂等且不崩" {
+    RedisStore rs = { S("127.0.0.1:6379"), S(""), 0, -1, 1 };
+
+    close(&rs);
+    close(&rs);
+    if (rs.fd != -1)
+        return err(1, "fd 应为 -1");
+}

@@ -1,0 +1,17 @@
+# 构建产物
+build/
+*.o
+*.c
+
+# 打包/安装暂存树（c6c package / install 用）
+pkg/
+dist/
+
+# 测试临时目录
+tests/tmp/
+
+# c6c 的运行时锁与缓存
+.c6c.lock
+c6c.lock
+.c6cache/
+.c6mod/

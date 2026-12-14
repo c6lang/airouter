@@ -1,0 +1,167 @@
+/* air.base：角色、身份、时钟、常量、状态码 —— 全仓唯一「不依赖别人」的模块。
+ *
+ * 依赖：std.core.types（定宽整数）、std.os.time（时钟）、
+ *       std.encoding.random（/dev/urandom）。
+ * 不做：网络、State 读写、日志、任何业务分支。
+ *
+ * Str 的唯一定义在这里（其它模块 import air.base 后直接用）：
+ *     typedef char[:] Str;
+ * 它是**视图**，不拥有内存；S("lit") 给出不含结尾 NUL 的长度。用切片别名
+ * 而不是 std.text.str 的 struct Str，是因为 DESIGN §5 的签名一律按值传
+ * `Str email` / `Str *out`：包一层结构体就得处处写 { S("x") }。
+ * 宏不跨 import 稳定传递，所以每个用到 S() 的文件都自己写一遍同名同义宏。
+ */
+#include <string.h>
+
+module air.base;
+import std.core.types;
+import std.os.time;
+import std.encoding.random;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+#define AIR_VERSION "0.1.0"
+#define AIR_MAX_HEAD 16384
+#define AIR_MAX_TMP  4096
+
+typedef char[:] Str;
+
+enum Role {
+    ROLE_ANON = 0,
+    ROLE_USER = 1,
+    ROLE_ADMIN = 2,
+    ROLE_SUPERADMIN = 3
+};
+
+enum IdentKind {
+    IDENT_NONE = 0,
+    IDENT_USER = 1,
+    IDENT_KEY = 2
+};
+
+/* 槽号由仓库根 errbase.def 钉在 0x6100；成员值 = (area<<27)|(slot<<12)|code */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+struct Identity {
+    int kind;        /* IdentKind */
+    int role;        /* Role */
+    Str email;       /* 视图：调用方持有 StateRef 期间有效 */
+    Str key_prefix;
+    i64 key_id;      /* -1 */
+    i64 user_idx;    /* State.users 下标，-1 */
+    i64 exp_ms;      /* JWT 过期；0 = 无 */
+};
+
+/* 角色名 -> Role 码；未知（含 "anon"）返回 -1。
+ * "anon" 不是可以「解析出来」的角色：它只作 Identity.role 的缺省值。 */
+int role_parse(Str s)
+{
+    if (s.len <= 0 || !s.data)
+        return -1;
+    if (s.len == 4 && memcmp(s.data, "user", 4) == 0)
+        return ROLE_USER;
+    if (s.len == 5 && memcmp(s.data, "admin", 5) == 0)
+        return ROLE_ADMIN;
+    if (s.len == 10 && memcmp(s.data, "superadmin", 10) == 0)
+        return ROLE_SUPERADMIN;
+    return -1;
+}
+
+/* 静态串，调用方直接拿去比 / 打日志 */
+Str role_name(int role)
+{
+    switch (role) {
+    case ROLE_USER:
+        return S("user");
+    case ROLE_ADMIN:
+        return S("admin");
+    case ROLE_SUPERADMIN:
+        return S("superadmin");
+    default:
+        return S("anon");
+    }
+}
+
+/* 墙钟毫秒（日志、过期、审计用） */
+i64 air_now_ms(void)
+{
+    return now_unix_ms();
+}
+
+/* 单调毫秒（只用来算间隔，绝对值无意义） */
+i64 air_mono_ms(void)
+{
+    return (i64)now_ms();
+}
+
+/* 从内核随机池取 n 字节；失败时静默清零（M2 的引导会自己校验摘要可用） */
+void air_rand_bytes(void *dst, int n)
+{
+    if (!dst || n <= 0)
+        return;
+    if (rand_bytes(dst, (usize)n) != 1)
+        memset(dst, 0, (usize)n);
+}
+
+/* 8 字节随机数；失败返回 0 */
+u64 air_rand64(void)
+{
+    u64 v = 0;
+
+    if (rand_u64(&v) != 1)
+        return 0;
+    return v;
+}
+
+test "角色解析：三个已知角色 + 未知与 anon 都失败" {
+    if (role_parse(S("user")) != ROLE_USER)
+        return err(1, "user");
+    if (role_parse(S("superadmin")) != ROLE_SUPERADMIN)
+        return err(2, "superadmin");
+    if (role_parse(S("anon")) != -1)
+        return err(3, "anon 不该能解析");
+    if (role_parse(S("root")) != -1)
+        return err(4, "root 不是角色");
+    if (role_parse(S("")) != -1)
+        return err(5, "空串");
+}
+
+test "角色名与码对得上，静态串长度不含 NUL" {
+    if (role_name(ROLE_ADMIN).len != 5)
+        return err(1, "admin 长度");
+    if (role_name(ROLE_ANON).len != 4)
+        return err(2, "anon 长度");
+    if (role_name(99).len != 4)
+        return err(3, "未知角色应退化成 anon");
+}
+
+test "时钟：墙钟在 2020 之后，单调钟不倒退" {
+    i64 wall = air_now_ms();
+    i64 a = air_mono_ms();
+    i64 b = air_mono_ms();
+
+    if (wall < 1600000000000ll)
+        return err(1, "墙钟太早");
+    if (b < a)
+        return err(2, "单调钟倒退");
+}
+
+test "随机数：16 字节不全为零" {
+    u8 buf[16] = { 0 };
+    int i = 0;
+    int nz = 0;
+
+    air_rand_bytes(buf, 16);
+    foreach (u8 b = buf) {
+        nz = nz + (b != 0);
+    }
+    for (i = 0; i < 16; i++)
+        if (buf[i] != 0)
+            nz = 1;
+    if (!nz)
+        return err(1, "随机池读不到");
+}

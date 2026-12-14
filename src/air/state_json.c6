@@ -1,0 +1,119 @@
+/* air.state_json：State 文档的编解码与校验（唯一碰 JSON 文本的地方）。
+ *
+ * 依赖：air.base、air.cfg、air.state（类型）、air.util（Buf）、
+ *       std.data.json（Arena DOM，温/冷路径允许分配）。
+ * 不做：不做 HTTP/MCP、不碰 Store IO、不做快照安装（那是 air.state）。
+ *
+ * M0：签名冻结，实现是 M2 的活（TODO(M2)）。校验规则见 DESIGN §4：
+ * role 白名单、email 唯一、hex 长度、base_url 必须 http(s)、
+ * bindings[].provider 必须存在；未知字段容忍，非法字段值拒绝整份文档。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.state_json;
+import air.base;
+import air.cfg;
+import air.state;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x6106 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* 把 doc 解析进 out；arena_buf 是调用方给的 State Arena 内存 */
+int!error state_decode(Str doc, State *out, u8 *arena_buf, int cap)
+{
+    if (!out || !arena_buf || cap <= 0)
+        return err(INVAL, "state_json: bad arg");
+    if (doc.len <= 0 || !doc.data)
+        return err(PARSE, "state_json: empty doc");
+    return err(UNSUP, "state_decode: M2");
+}
+
+/* 序列化：键序固定，便于 diff 与测试；out 由调用方 buf_free */
+int!error state_encode(State *st, Buf *out)
+{
+    if (!st || !out)
+        return err(INVAL, "state_json: null arg");
+    return err(UNSUP, "state_encode: M2");
+}
+
+/* 整份文档的语义校验；不合法返回 PARSE/INVAL */
+int!error state_validate(State *st)
+{
+    if (!st)
+        return err(INVAL, "state_json: null");
+    return err(UNSUP, "state_validate: M2");
+}
+
+/* 空库引导：建超管用户 + 随机 JWT 密钥，把一次性口令写进 pwd_out */
+State *state_new_boot(Cfg *cfg, const char *pwd_out, int pwd_cap)
+{
+    if (!cfg || !pwd_out || pwd_cap <= 0)
+        return 0;
+    /* TODO(M2): 在 Arena 上建 State，生成 32 字节随机 JWT 密钥与超管口令 */
+    pwd_out[0] = 0;
+    return 0;
+}
+
+test "空文档/坏参数被拒（不做半截解析）" {
+    State st = { 0 };
+    u8 arena[64] = { 0 };
+    int rc = state_decode(S(""), &st, arena, 64) catch e {
+        if (e.id != PARSE)
+            return err(1, "空文档该报 PARSE");
+        return 0;
+    };
+
+    if (rc != 0)
+        return err(2, "意外成功");
+}
+
+test "decode 的 arena 参数必须给" {
+    State st = { 0 };
+    int rc = state_decode(S("{}"), &st, 0, 0) catch e {
+        if (e.id != INVAL)
+            return err(1, "该报 INVAL");
+        return 0;
+    };
+
+    if (rc != 0)
+        return err(2, "意外成功");
+}
+
+test "state_new_boot 在空参数上返回 0 且不写口令" {
+    char pwd[8] = { 'x' };
+
+    if (state_new_boot(0, pwd, 8) != 0)
+        return err(1, "空 cfg 应给 0");
+    if (state_new_boot(0, pwd, 0) != 0)
+        return err(2, "cap=0 应给 0");
+}
+
+test "encode/validate 未实现时显式报 UNSUP" {
+    State st = { 0 };
+    Buf b = { 0, 0, 0 };
+
+    try air.util.buf_init(&b, 0);
+    defer air.util.buf_free(&b);
+    {
+        int rc = state_encode(&st, &b) catch e {
+            if (e.id != UNSUP)
+                return err(1, "该报 UNSUP");
+            return 0;
+        };
+
+        if (rc != 0)
+            return err(2, "意外成功");
+    }
+}

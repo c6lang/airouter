@@ -16,19 +16,30 @@
 
 ## 1. M0 — 骨架与双后端构建（阻塞后续）
 
-- [ ] `Makefile`：`debug`（c6c x86 后端，`-g -O1`）、`release`（c6c c99 后端 +
+- [x] `Makefile`：`debug`（c6c x86 后端，`-g -O1`）、`release`（c6c c99 后端 +
   `gcc -O2 -static -pthread`）、`test`、`lint`、`link-audit`、`e2e`、`bench`、
-  `install`、`clean`
-- [ ] `c6c.yaml`（工程管理清单）+ `errbase.def`（模块错误号段 0x6100+）
-- [ ] `scripts/lint.py`：文件 ≤1200 行、函数 ≤80 行、行宽 ≤88、禁 tab、禁 `__asm__`
-- [ ] `src/main.c6` + `src/air/*.c6` 全部模块的**可编译桩**（签名 = 设计文档 §5）
-- [ ] `src/air/app.c6` 最小可用连接循环 + 路由 switch（调桩 handler）
-- [ ] `make debug` 产出静态 ELF；`make release` 产出静态 ELF（无 NEEDED/INTERP）
-- [ ] `./build/airouter-debug --version` / `--help` 可用
-- [ ] 首个 `test "..."` 块通过，`make test` 绿
+  `install`、`clean`（薄封装，编译规则不手写）
+- [x] `c6c.yaml`（工程管理清单）+ `errbase.def`（模块错误号段 0x6100+）
+- [x] `scripts/lint.py`：文件 ≤1200 行、函数 ≤80 行、行宽 ≤88、禁 tab、禁 `__asm__`
+- [x] `src/main.c6` + `src/air/*.c6` 全部模块的**可编译桩**（签名 = 设计文档 §5）
+- [x] `src/air/app.c6` 最小可用连接循环 + 路由 switch（调桩 handler）
+- [x] `make debug` 产出静态 ELF；`make release` 产出静态 ELF（无 NEEDED/INTERP）
+- [x] `--version` / `--help` / `--check` 可用（两个后端的产物统一叫
+  `build/airouter` 与 `build/airouter-release`）
+- [x] 每个模块 ≥3 个 `test` 块通过，`make test` 绿
+- [x] `c6c init` 生成的清单换成真实内容：`c6c build` / `test` / `check` /
+  `package` / `install` 全部跑通（工程管理本身算进 M0 验收，不再手写编译规则）
+- [x] `scripts/build_c99.sh`：release 走 C99 后端，三段并行（逐 TU 发射 C →
+  逐 `.c` `gcc -O2 -c` → 一次链接），按「`--emit-c` → `--emit-ctu` → 单 TU 合并」
+  降级，打印**实际选中**的配方、并发度与每段耗时
+- [x] 并行编译进 M0 验收：`c6c.yaml` 的 `parallel: 16` + `make debug` 传
+  `-j $(JOBS)`；`make test` 逐模块 `xargs -P $(JOBS)`；`make release` 三段并行；
+  `JOBS` 默认 `min(nproc,16)`，README 写明**不要用 `make -j`** 跑多个构建目标
+- [x] `tests/e2e.py`：起真进程 → `/healthz` 200、`/v1/*` 501、`/nope` 404、干净退出
 
-**验收**：`make debug && make release && make test && make link-audit` 全绿；
-`file build/airouter` 含 `statically linked`。
+**验收**：`make lint && make debug && make check && make test && make release &&
+make link-audit` 全绿；`file build/airouter` 与
+`file build/airouter-release` 都含 `statically linked`。
 
 ## 2. M1 — 基础层（base/util/cfg）
 

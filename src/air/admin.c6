@@ -1,0 +1,249 @@
+/* air.admin：用户/密钥/供应商/模型/绑定的变更 —— State 的唯一写路径。
+ *
+ * 依赖：air.base、air.state（state_mutable/state_commit）、air.auth（口令摘要）、
+ *       air.util（Buf/JSON 转义）、air.store（CAS 背后的后端）。
+ * 不做：不做 JSON-RPC（air.mcp）、不做 HTTP handler（h_mcp 在 air.mcp，
+ *       协议层拥有入口；admin 只导出下面这些变更函数，避免环形 import）。
+ *
+ * 统一流程（DESIGN §6.3）：state_mutable() 克隆 → 改 → state_commit()（CAS）
+ * → 失败按 CONFLICT 上抛（上层重试一次）→ 每个写操作追加一条审计。
+ *
+ * M0：全部是桩，显式返回 UNSUP（TODO(M8)）。参数校验先做「空/越界」这一层，
+ * 因为它不需要 State，M8 会保留。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.admin;
+import air.auth;
+import air.base;
+import air.cfg;
+import air.state;
+import air.store;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x610d */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* 角色白名单：admin 能建 user/admin，superadmin 才能建 superadmin（调用方判定） */
+static int admin_role_ok(Str role)
+{
+    int r = air.base.role_parse(role);
+
+    return r == ROLE_USER || r == ROLE_ADMIN || r == ROLE_SUPERADMIN;
+}
+
+/* 口令策略（DESIGN §7.1）：8..128 字节、非空、不许等于 email */
+static int admin_pwd_ok(Str email, Str pwd)
+{
+    if (pwd.len < 8 || pwd.len > 128)
+        return 0;
+    if (air.util.str_eq(pwd, email))
+        return 0;
+    return 1;
+}
+
+int!error admin_user_create(Str email, Str name, Str pwd, Str role,
+                            i64 quota_micro, i64 *uid)
+{
+    if (email.len <= 0 || !uid)
+        return err(INVAL, "admin: email required");
+    if (!admin_role_ok(role))
+        return err(INVAL, "admin: bad role");
+    if (!admin_pwd_ok(email, pwd))
+        return err(INVAL, "admin: bad password");
+    *uid = 0;
+    return err(UNSUP, "admin_user_create: M8");
+}
+
+int!error admin_user_update(Str email, int enabled, Str role, i64 quota,
+                            Str note)
+{
+    if (email.len <= 0)
+        return err(INVAL, "admin: email required");
+    if (role.len > 0 && !admin_role_ok(role))
+        return err(INVAL, "admin: bad role");
+    if (quota < 0)
+        return err(INVAL, "admin: bad quota");
+    return err(UNSUP, "admin_user_update: M8");
+}
+
+int!error admin_user_delete(Str email)
+{
+    if (email.len <= 0)
+        return err(INVAL, "admin: email required");
+    return err(UNSUP, "admin_user_delete: M8");
+}
+
+int!error admin_user_reset_pwd(Str email, Str pwd)
+{
+    if (email.len <= 0)
+        return err(INVAL, "admin: email required");
+    if (!admin_pwd_ok(email, pwd))
+        return err(INVAL, "admin: bad password");
+    return err(UNSUP, "admin_user_reset_pwd: M8");
+}
+
+int!error admin_key_create(Str email, Str name, Str scopes, i64 expires_ms,
+                           Buf *secret_out, i64 *kid)
+{
+    if (email.len <= 0 || !secret_out || !kid)
+        return err(INVAL, "admin: bad arg");
+    if (expires_ms < 0)
+        return err(INVAL, "admin: bad expires");
+    *kid = 0;
+    return err(UNSUP, "admin_key_create: M8");
+}
+
+int!error admin_key_revoke(i64 kid)
+{
+    if (kid <= 0)
+        return err(INVAL, "admin: bad kid");
+    return err(UNSUP, "admin_key_revoke: M8");
+}
+
+int!error admin_provider_upsert(Str json_record)
+{
+    if (json_record.len <= 0)
+        return err(INVAL, "admin: empty record");
+    return err(UNSUP, "admin_provider_upsert: M8");
+}
+
+int!error admin_provider_delete(Str id)
+{
+    if (id.len <= 0)
+        return err(INVAL, "admin: id required");
+    return err(UNSUP, "admin_provider_delete: M8");
+}
+
+int!error admin_model_upsert(Str json_record)
+{
+    if (json_record.len <= 0)
+        return err(INVAL, "admin: empty record");
+    return err(UNSUP, "admin_model_upsert: M8");
+}
+
+int!error admin_model_delete(Str name)
+{
+    if (name.len <= 0)
+        return err(INVAL, "admin: name required");
+    return err(UNSUP, "admin_model_delete: M8");
+}
+
+int!error admin_bind(Str model, Str provider, int weight, int priority)
+{
+    if (model.len <= 0 || provider.len <= 0)
+        return err(INVAL, "admin: model+provider required");
+    if (weight < 0 || weight > 1000 || priority < 0 || priority > 1000)
+        return err(INVAL, "admin: weight/priority out of range");
+    return err(UNSUP, "admin_bind: M8");
+}
+
+int!error admin_unbind(Str model, Str provider)
+{
+    if (model.len <= 0 || provider.len <= 0)
+        return err(INVAL, "admin: model+provider required");
+    return err(UNSUP, "admin_unbind: M8");
+}
+
+/* 审计：环形上限 4096，随 State 持久化（M8） */
+int!error admin_audit_append(Str actor, Str action, Str target, Str detail)
+{
+    if (action.len <= 0 || target.len <= 0)
+        return err(INVAL, "admin: action+target required");
+    return err(UNSUP, "admin_audit_append: M8");
+}
+
+int!error admin_audit_list(Buf *out, int limit)
+{
+    if (!out || limit < 0)
+        return err(INVAL, "admin: bad arg");
+    return err(UNSUP, "admin_audit_list: M8");
+}
+
+test "校验层先挡住空参数与坏角色（不依赖 State）" {
+    i64 uid = 0;
+    int rc = admin_user_create(S(""), S("x"), S("password1"), S("user"), 0,
+                               &uid) catch e {
+        if (e.id != INVAL)
+            return err(1, "空 email 该报 INVAL");
+        return 0;
+    };
+
+    if (rc != 0)
+        return err(2, "意外成功");
+    rc = admin_user_create(S("a@b"), S("x"), S("password1"), S("root"), 0,
+                           &uid) catch e {
+        if (e.id != INVAL)
+            return err(3, "非法角色该报 INVAL");
+        return 0;
+    };
+    if (rc != 0)
+        return err(4, "意外成功");
+}
+
+test "口令策略：太短/等于 email 都拒绝" {
+    i64 uid = 0;
+    int rc = admin_user_create(S("a@b"), S("x"), S("short"), S("user"), 0,
+                               &uid) catch e {
+        if (e.id != INVAL)
+            return err(1, "太短该报 INVAL");
+        return 0;
+    };
+
+    if (rc != 0)
+        return err(2, "意外成功");
+    rc = admin_user_create(S("a@b"), S("x"), S("password1"), S("user"), 0, 0)
+        catch e {
+        if (e.id != INVAL)
+            return err(3, "空 uid 指针该报 INVAL");
+        return 0;
+    };
+    if (rc != 0)
+        return err(4, "意外成功");
+}
+
+test "绑定权重/优先级范围校验" {
+    int rc = admin_bind(S("gpt-4o"), S("openai-main"), -1, 0) catch e {
+        if (e.id != INVAL)
+            return err(1, "负权重该报 INVAL");
+        return 0;
+    };
+
+    if (rc != 0)
+        return err(2, "意外成功");
+    rc = admin_bind(S("gpt-4o"), S("openai-main"), 100, 0) catch e {
+        if (e.id != UNSUP)
+            return err(3, "合法参数应走到 UNSUP");
+        return 0;
+    };
+    if (rc != 0)
+        return err(4, "M8 之前不该真的绑定");
+}
+
+test "审计参数校验" {
+    Buf b = { 0, 0, 0 };
+
+    try air.util.buf_init(&b, 0);
+    defer air.util.buf_free(&b);
+    {
+        int rc = admin_audit_append(S("root"), S(""), S("x"), S("")) catch e {
+            if (e.id != INVAL)
+                return err(1, "空 action 该报 INVAL");
+            return 0;
+        };
+
+        if (rc != 0)
+            return err(2, "意外成功");
+    }
+}

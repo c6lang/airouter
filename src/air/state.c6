@@ -1,0 +1,289 @@
+/* air.state：State 类型、不可变快照 + 引用计数、查找函数。
+ *
+ * 依赖：air.base（Str/Error）、air.cfg（Cfg）、air.store（Store）、
+ *       air.util（StrMap）、std.core.mem（Arena）、std.core.types。
+ * 不做：不做 HTTP/MCP、不碰 JSON 文本（air.state_json）、不发网络请求。
+ *
+ * 语义（DESIGN §5、§6.3）：State 是**不可变快照**。读者 state_acquire()
+ * 拿一份引用，用完 state_release()；写者 state_mutable() 克隆 → 改 →
+ * state_commit()（Store CAS）→ 原子安装新快照。旧快照引用计数归零才释放。
+ *
+ * M0：只有类型、签名与「诚实失败」。载入/克隆/CAS 是 M2 的活
+ * （TODO(M2)）。所有 Str 字段都将指向 arena 里的内存（同一块 Arena，
+ * reset 即整体释放）。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.state;
+import air.base;
+import air.cfg;
+import air.store;
+import air.util;
+import std.core.mem;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x6105 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+struct User {
+    i64 uid;
+    Str email;
+    Str name;
+    Str role;
+    Str pwd_alt;
+    Str pwd_md5;
+    Str note;
+    int enabled;
+    i64 created_ms;
+    i64 quota_micro;
+};
+
+struct ApiKey {
+    i64 id;
+    Str email;
+    Str name;
+    Str prefix;
+    Str sha256;
+    Str scopes;
+    int enabled;
+    i64 created_ms;
+    i64 expires_ms;
+};
+
+struct Bind {
+    Str provider;
+    int weight;
+    int priority;
+};
+
+struct Provider {
+    Str id;
+    Str kind;
+    Str base_url;
+    Str api_key;
+    Str sni;
+    Str pin_sha256;
+    Str *hdr_name;
+    Str *hdr_val;
+    int nhdr;
+    int tls_verify;
+    int enabled;
+    int max_conns;
+    int weight;
+    int priority;
+    i64 timeout_ms;
+    i64 first_byte_ms;
+    i64 cost_cap_micro;
+};
+
+struct Model {
+    Str name;
+    Str upstream;
+    Str kind;
+    int enabled;
+    Bind *binds;
+    int nbinds;
+};
+
+struct AuthCfg {
+    Str jwt_secret;
+    Str jwt_issuer;
+    Str pwd_alt;
+    i64 jwt_ttl_s;
+};
+
+struct Limits {
+    int per_user_rps;
+    int global_rps;
+    int per_user_inflight;
+    int max_attempts;
+    i64 user_quota_micro;
+    i64 max_request_bytes;
+};
+
+struct State {
+    i64 version;
+    i64 updated_ms;
+    AuthCfg auth;
+    Limits lim;
+    User *users;
+    int nusers;
+    ApiKey *keys;
+    int nkeys;
+    Provider *provs;
+    int nprovs;
+    Model *models;
+    int nmodels;
+    Arena arena;
+    int refs;                      /* 原子（std.core.atomic） */
+    StrMap user_idx;
+    StrMap prov_idx;
+    StrMap model_idx;
+    StrMap key_idx;
+};
+
+struct StateRef {
+    State *st;
+};
+
+/* 当前快照。唯一允许的模块间全局（AGENTS §0.2.6：state 持有者）。 */
+static State *state_cur = 0;
+
+/* TODO(M2): 从 Store 载入；空库时引导超管用户 + 随机 JWT 密钥 */
+int!error state_boot(Store *store, Cfg *cfg)
+{
+    if (!store || !cfg)
+        return err(INVAL, "state: null arg");
+    return err(UNSUP, "state_boot: M2");
+}
+
+StateRef state_acquire(void)
+{
+    StateRef r = { 0 };
+
+    r.st = state_cur;
+    /* TODO(M2): refs++ 原子加 */
+    return r;
+}
+
+void state_release(StateRef r)
+{
+    if (!r.st)
+        return;
+    /* TODO(M2): refs--，归零时 state_free */
+}
+
+/* 版本更新则替换：1 换了 / 0 无变化（TODO(M2)） */
+int!error state_reload(void)
+{
+    return err(UNSUP, "state_reload: M2");
+}
+
+/* 克隆当前快照交给调用方改；调用方必须 state_commit 或 state_free */
+State *state_mutable(void)
+{
+    /* TODO(M2): 深拷贝到新 Arena */
+    return 0;
+}
+
+/* CAS 写 Store + 原子安装；失败 free(next)（TODO(M2)） */
+int!error state_commit(State *next)
+{
+    if (!next)
+        return err(INVAL, "state: null");
+    return err(UNSUP, "state_commit: M2");
+}
+
+void state_free(State *st)
+{
+    if (!st)
+        return;
+    /* TODO(M2): Arena 整体释放 + 索引释放 */
+}
+
+int state_find_user(State *st, Str email)
+{
+    if (!st || email.len <= 0)
+        return -1;
+    /* TODO(M2): strmap 查 user_idx */
+    return -1;
+}
+
+int state_find_provider(State *st, Str id)
+{
+    if (!st || id.len <= 0)
+        return -1;
+    return -1;
+}
+
+int state_find_model(State *st, Str name)
+{
+    if (!st || name.len <= 0)
+        return -1;
+    return -1;
+}
+
+int state_find_key(State *st, Str prefix)
+{
+    if (!st || prefix.len <= 0)
+        return -1;
+    return -1;
+}
+
+User *state_user(State *st, int i)
+{
+    if (!st || i < 0 || i >= st->nusers)
+        return 0;
+    return &st->users[i];
+}
+
+Provider *state_provider(State *st, int i)
+{
+    if (!st || i < 0 || i >= st->nprovs)
+        return 0;
+    return &st->provs[i];
+}
+
+Model *state_model(State *st, int i)
+{
+    if (!st || i < 0 || i >= st->nmodels)
+        return 0;
+    return &st->models[i];
+}
+
+i64 state_version(void)
+{
+    return state_cur ? state_cur->version : 0;
+}
+
+test "结构体布局：切片是两字、State 里索引齐全" {
+    if (sizeof(Str) != 2 * sizeof(void *))
+        return err(1, "Str 应为两个机器字");
+    if (sizeof(StateRef) != sizeof(void *))
+        return err(2, "StateRef 只有一个指针");
+    if (sizeof(struct User) < 8)
+        return err(3, "User 太窄");
+}
+
+test "没有快照时查找一律 -1，取指针一律 0" {
+    if (state_version() != 0)
+        return err(1, "空快照版本应为 0");
+    if (state_find_user(0, S("a@b")) != -1)
+        return err(2, "空 State 查用户");
+    if (state_find_model(0, S("gpt-4o")) != -1)
+        return err(3, "空 State 查模型");
+    if (state_user(0, 0) != 0)
+        return err(4, "空 State 取用户");
+}
+
+test "acquire/release 在空快照上安全" {
+    StateRef r = state_acquire();
+
+    if (r.st != 0)
+        return err(1, "空快照应给 0");
+    state_release(r);
+    state_free(0);
+}
+
+test "写路径未实现时显式报 UNSUP" {
+    Cfg c = { 0 };
+    Store s = { 0 };
+    int rc = state_boot(&s, &c) catch e {
+        if (e.id != UNSUP)
+            return err(1, "应该是 UNSUP");
+        return 0;
+    };
+
+    if (rc != 0)
+        return err(2, "意外成功");
+}

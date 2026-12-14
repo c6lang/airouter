@@ -1,0 +1,148 @@
+/* air.up：上游连接池、异步 TLS 1.3、请求编码、响应头解析、字节读流。
+ *
+ * 依赖：air.base、air.state（StateRef/Provider）、air.cfg、air.util、air.timer、
+ *       std.net.{tcp,quictls,tlsrec,x25519,tlskdf}（TLS 拼装，M6 才接入）。
+ * 不做：不做业务映射（air.openai）、不做选路（air.reg）、不解析 SSE 事件
+ *       （chunked/SSE 一律字节透传）。
+ *
+ * M0：签名冻结。连接池 + TLS + 写入/读头/读体是 M6 的活（TODO(M6)）；
+ * up_connect 显式返回 UNSUP，绝不给调用方一个「能用的」假连接。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.up;
+import air.base;
+import air.cfg;
+import air.state;
+import air.timer;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x610b */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* 上游响应头（零分配：status_line/headers 都是连接缓冲里的视图） */
+struct UpHead {
+    int status;
+    Str status_line;
+    Str headers;
+    int chunked;
+    int keep_alive;
+    i64 content_length;
+};
+
+/* TODO(M6): 连接池命中 → 异步 TLS 1.3 握手（ChaCha20 only）→ *out 句柄 */
+int!error up_connect(StateRef sr, int prov_idx, void **out)
+{
+    if (!out)
+        return err(INVAL, "up: null out");
+    *out = 0;
+    if (!sr.st)
+        return err(INVAL, "up: no state");
+    if (prov_idx < 0)
+        return err(INVAL, "up: bad provider");
+    return err(UNSUP, "up_connect: M6");
+}
+
+/* TODO(M6): 拼请求行/头（去 hop-by-hop、注入 provider key）+ 一次写入 */
+async int up_send(void *u, Str method, Str path, Str headers, Str body)
+{
+    if (!u || method.len <= 0 || path.len <= 0)
+        return -1;
+    return -1;
+}
+
+/* TODO(M6): 读状态行 + 头，填 UpHead；1 = ok */
+async int up_read_head(void *u, UpHead *h)
+{
+    if (!u || !h)
+        return 0;
+    return 0;
+}
+
+/* TODO(M6): TLS 记录解密后的明文块；>0 字节 / 0 EOF / -1 错 */
+async int up_read_some(void *u, char *dst, int cap)
+{
+    if (!u || !dst || cap <= 0)
+        return -1;
+    return -1;
+}
+
+/* 0 conn 1 429 2 5xx 3 timeout（与 air.reg.reg_note_err 的分类一致） */
+int up_error_class(void *u)
+{
+    if (!u)
+        return 0;
+    return 0;
+}
+
+/* 归还连接：reusable = 0 直接关；1 回池（M6） */
+void up_release(void *u, int reusable)
+{
+    if (!u)
+        return;
+}
+
+void up_pool_init(void)
+{
+    /* TODO(M6): 每 worker 每 provider 一个桶 */
+}
+
+void up_pool_close(void)
+{
+    /* TODO(M6): 关掉所有空闲连接 */
+}
+
+test "UpHead：字段宽度与缺省值" {
+    UpHead h = { 0 };
+
+    h.status = 200;
+    h.content_length = -1;
+    if (h.status != 200 || h.content_length != -1)
+        return err(1, "字段赋值");
+    if (sizeof(h.content_length) != 8)
+        return err(2, "content_length 应为 i64");
+}
+
+test "up_connect：空参数/空 State/坏下标都拒绝" {
+    void *u = (void *)1;
+    StateRef empty = { 0 };
+    State st = { 0 };
+    StateRef sr = { &st };
+    int rc = up_connect(sr, 0, &u) catch e {
+        if (e.id != UNSUP)
+            return err(1, "M0 应报 UNSUP");
+        return 0;
+    };
+
+    if (rc != 0)
+        return err(2, "意外成功");
+    if (u != 0)
+        return err(3, "失败时不能留句柄");
+    rc = up_connect(empty, 0, &u) catch e {
+        if (e.id != INVAL)
+            return err(4, "空 State 该报 INVAL");
+        return 0;
+    };
+    if (rc != 0)
+        return err(5, "意外成功");
+}
+
+test "连接池与释放：空句柄安全" {
+    up_pool_init();
+    up_release(0, 0);
+    up_release(0, 1);
+    if (up_error_class(0) != 0)
+        return err(1, "空句柄分类应为 conn");
+    up_pool_close();
+}

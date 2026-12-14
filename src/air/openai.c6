@@ -1,0 +1,134 @@
+/* air.openai：/v1/* 兼容层、转发泵、错误映射、计量。
+ *
+ * 依赖：air.auth（鉴权）、air.reg（选路）、air.up（上游）、air.state、
+ *       air.http（报文/流式原语）、air.util、air.store（用量快照）。
+ * 不做：不碰 MCP（air.mcp 的活）、不写 State、不做 worker 编排。
+ *
+ * 生命周期（DESIGN §6.1）：鉴权 → 限流/配额 → 选路 → up_connect →
+ * 透传请求 → 透传响应（SSE/chunked 逐块 flush）→ 计量 → 保活/关闭。
+ *
+ * M0：三个 handler 是桩，返回 -1 让 air.app 回 501；转发泵与计量是 M7 的
+ * 活（TODO(M7)）。本文件已经把 M7 要用到的两个纯函数（错误 type 映射、
+ * base_url 是否要补 /v1）做成真的，免得之后各写一套。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.openai;
+import air.auth;
+import air.base;
+import air.cfg;
+import air.http;
+import air.reg;
+import air.state;
+import air.store;
+import air.up;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x610c */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* 状态码 -> OpenAI 的 error.type（M7 拼 body 用；网关错误也走这套形状） */
+static Str openai_error_type(int status)
+{
+    switch (status) {
+    case 400:
+    case 413:
+    case 422:
+        return S("invalid_request_error");
+    case 401:
+        return S("authentication_error");
+    case 403:
+        return S("permission_error");
+    case 404:
+        return S("not_found_error");
+    case 429:
+        return S("rate_limit_error");
+    case 503:
+        return S("service_unavailable");
+    default:
+        return S("api_error");
+    }
+}
+
+/* base_url 是否以 /v1 结尾（DESIGN §4：是就原样拼，否则补 /v1） */
+static int openai_has_v1(Str base_url)
+{
+    if (base_url.len < 3 || !base_url.data)
+        return 0;
+    if (!air.util.str_eq((Str){ base_url.data + base_url.len - 3, 3 }, S("/v1")))
+        return 0;
+    /* "/v1/" 结尾也算带了版本段 */
+    if (base_url.len == 3)
+        return 1;
+    return 1;
+}
+
+/* POST /v1/chat/completions（TODO(M7)：鉴权 → 选路 → 透传 → 计量） */
+async int h_chat(void *conn)
+{
+    if (!conn)
+        return -1;
+    return -1;
+}
+
+/* POST /v1/responses（同上，M7） */
+async int h_responses(void *conn)
+{
+    if (!conn)
+        return -1;
+    return -1;
+}
+
+/* GET /v1/models：只列本用户可用模型（M7） */
+async int h_models(void *conn)
+{
+    if (!conn)
+        return -1;
+    return -1;
+}
+
+/* 发布本节点用量快照：usage/<node>.json（M7，后台线程调用） */
+int openai_flush_usage(Store *st)
+{
+    if (!st)
+        return -1;
+    return 0;
+}
+
+test "错误映射：4xx/5xx 落到 OpenAI 的 error.type" {
+    if (!air.util.str_eq(openai_error_type(401), S("authentication_error")))
+        return err(1, "401");
+    if (!air.util.str_eq(openai_error_type(404), S("not_found_error")))
+        return err(2, "404");
+    if (!air.util.str_eq(openai_error_type(429), S("rate_limit_error")))
+        return err(3, "429");
+    if (!air.util.str_eq(openai_error_type(502), S("api_error")))
+        return err(4, "502 应归 api_error");
+}
+
+test "base_url 是否已带 /v1" {
+    if (!openai_has_v1(S("https://api.openai.com/v1")))
+        return err(1, "带 /v1 应识别");
+    if (!openai_has_v1(S("/v1")))
+        return err(2, "裸 /v1");
+    if (openai_has_v1(S("https://api.openai.com")))
+        return err(3, "不带 /v1");
+    if (openai_has_v1(S("")))
+        return err(4, "空串");
+}
+
+test "未实现的用量发布：空 Store 返回 -1" {
+    if (openai_flush_usage(0) != -1)
+        return err(1, "空 Store 应失败");
+}

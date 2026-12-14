@@ -1,0 +1,60 @@
+# airouter 工程清单（c6c 工程管理的单一事实源，手写维护）。
+#
+# 用法：
+#   c6c build            # 开发构建（x86 原生后端，静态 ELF）
+#   c6c build --release  # 原生后端 + -O2（对照用，不是交付物）
+#   c6c check / test / package / install / clean / env / list / doctor
+#
+# 交付物 build/airouter 是 **native 后端**的静态 ELF。真正的 release 走
+# C99 后端（scripts/build_c99.sh → build/airouter-release），因为
+# `c6c build --release` 只换优化参数，不换后端。
+
+name: airouter
+version: 0.1.0
+kind: app
+out: build/airouter
+
+sources:
+  - src/air/base.c6
+  - src/air/util.c6
+  - src/air/cfg.c6
+  - src/air/store.c6
+  - src/air/store_redis.c6
+  - src/air/state.c6
+  - src/air/state_json.c6
+  - src/air/auth.c6
+  - src/air/reg.c6
+  - src/air/http.c6
+  - src/air/timer.c6
+  - src/air/up.c6
+  - src/air/openai.c6
+  - src/air/admin.c6
+  - src/air/mcp.c6
+  - src/air/cluster.c6
+  - src/air/app.c6
+  - src/main.c6
+
+include:
+  - src
+  # C6 标准库按模块路径 std/... 查找，构建机需要 c6 源码树。
+  # 换机器时把这一行改成安装树（或把 C6_ROOT 指过去）。
+  - /home/winger/c6
+
+dev_flags:
+  - -g
+  - -O1
+
+release_flags:
+  - -O2
+
+parallel: 16
+
+pkg_name: airouter
+pkg_desc: OpenAI 兼容推理网关（C6，静态单文件）
+pkg_license: MIT
+destdir: pkg
+prefix: /usr
+pkg_formats:
+  - tgz
+pkg_files:
+  - build/airouter:bin/airouter

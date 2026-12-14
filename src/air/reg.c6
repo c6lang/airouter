@@ -1,0 +1,138 @@
+/* air.reg：模型解析、绑定选择、健康熔断、加权选路、故障转移。
+ *
+ * 依赖：air.base、air.state（State/Model/Provider）、air.util（str_eq）、
+ *       std.core.types。
+ * 不做：不发网络请求（那是 air.up）、不写 State、不做鉴权。
+ *
+ * 选路规则（DESIGN §8）：候选 = 绑定里 provider 存在且 enabled、健康非
+ * OPEN、成本未超上限；priority 大者优先，同档按 weight 加权随机（确定性
+ * 哈希，便于复现）；重试换未试过的候选，最多 limits.max_attempts 次。
+ *
+ * M0：健康表与选路是 M4 的活（TODO(M4)）；reg_resolve 已经能真用，
+ * 其余显式返回「没有候选」，不静默选中一个假 provider。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+module air.reg;
+import air.base;
+import air.state;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 槽号由 errbase.def 钉在 0x6108 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* 健康表条目数（provider.id 的 fnv1a % REG_SLOTS 定位，碰撞看 id 副本） */
+#define REG_SLOTS 4096
+
+/* 模型名 -> models 下标：1 找到 / -1 未知 */
+int reg_resolve(State *st, Str name, int *model_idx)
+{
+    int i = air.state.state_find_model(st, name);
+
+    if (model_idx)
+        *model_idx = i;
+    return i >= 0 ? 1 : -1;
+}
+
+/* 选一个供应商：TODO(M4) 优先级档 + 档内权重随机 + 跳过 tried + 健康/成本剔除 */
+int reg_pick(State *st, Model *m, u64 seed, int attempt, int *prov_idx,
+             u8 *tried, int ntried_max)
+{
+    if (!st || !m || !prov_idx)
+        return 0;
+    *prov_idx = -1;
+    return 0;
+}
+
+/* 成功：清失败计数、记延迟（TODO(M4)） */
+void reg_note_ok(int prov_idx, i64 latency_ms)
+{
+    if (prov_idx < 0)
+        return;
+}
+
+/* 失败分类：0 conn 1 429 2 5xx 3 timeout（TODO(M4)：连续 3 次翻 OPEN） */
+void reg_note_err(int prov_idx, int cls)
+{
+    if (prov_idx < 0 || cls < 0 || cls > 3)
+        return;
+}
+
+/* 0 closed 1 open 2 half-open；M0 一律 closed（没有失败计数就没有熔断） */
+int reg_health(int prov_idx)
+{
+    if (prov_idx < 0)
+        return 0;
+    return 0;
+}
+
+void reg_reset(void)
+{
+    /* TODO(M4): 清健康表（State 重载时不该清——provider 名字不变就不断链） */
+}
+
+/* 这个模型现在有没有可用候选：M0 没有健康数据，按 enabled + 有绑定判定 */
+int reg_available(State *st, Model *m)
+{
+    if (!st || !m || !m->enabled)
+        return 0;
+    return m->nbinds > 0 ? 1 : 0;
+}
+
+test "未知模型 resolve 给 -1，model_idx 被写成 -1" {
+    int idx = 99;
+
+    if (reg_resolve(0, S("nope"), &idx) != -1)
+        return err(1, "空 State 应 -1");
+    if (idx != -1)
+        return err(2, "idx 应回写 -1");
+}
+
+test "没有候选时 pick 返回 0，不伪造 prov_idx" {
+    State st = { 0 };
+    Model m = { 0 };
+    int pi = 7;
+
+    if (reg_pick(&st, &m, 1, 0, &pi, 0, 0) != 0)
+        return err(1, "M0 不该选中供应商");
+    if (pi != -1)
+        return err(2, "prov_idx 应回写 -1");
+}
+
+test "健康表：非法下标一律 closed，且不崩" {
+    if (reg_health(-1) != 0 || reg_health(0) != 0)
+        return err(1, "应为 closed");
+    reg_note_ok(-1, 0);
+    reg_note_err(-1, 0);
+    reg_note_err(3, 99);
+    reg_reset();
+}
+
+test "reg_available 看 enabled 与绑定数" {
+    State st = { 0 };
+    Model m = { 0 };
+    Bind b[1] = { 0 };
+
+    m.enabled = 1;
+    if (reg_available(&st, &m))
+        return err(1, "没有绑定不该可用");
+    b[0].weight = 100;
+    m.binds = b;
+    m.nbinds = 1;
+    if (!reg_available(&st, &m))
+        return err(2, "有绑定应可用");
+    m.enabled = 0;
+    if (reg_available(&st, &m))
+        return err(3, "禁用模型不该可用");
+}
