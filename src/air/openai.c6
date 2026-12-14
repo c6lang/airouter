@@ -1,111 +1,937 @@
 /* air.openai：/v1/* 兼容层、转发泵、错误映射、计量。
- *
- * 依赖：air.auth（鉴权）、air.reg（选路）、air.up（上游）、air.state、
- *       air.http（报文/流式原语）、air.util、air.store（用量快照）。
- * 不做：不碰 MCP（air.mcp 的活）、不写 State、不做 worker 编排。
- *
+ * 依赖 air.auth / air.reg / air.up / air.state / air.http / air.util /
+ * air.store / air.cluster。不做 MCP、不写 State、不做 worker 编排。
  * 生命周期（DESIGN §6.1）：鉴权 → 限流/配额 → 选路 → up_connect →
  * 透传请求 → 透传响应（SSE/chunked 逐块 flush）→ 计量 → 保活/关闭。
- *
- * M0：三个 handler 是桩，返回 -1 让 air.app 回 501；转发泵与计量是 M7 的
- * 活（TODO(M7)）。本文件已经把 M7 要用到的两个纯函数（错误 type 映射、
- * base_url 是否要补 /v1）做成真的，免得之后各写一套。
- */
+ * StateRef 只在同步段持有：prepare 与 attempt_send 内做完 State 相关操作
+ * 就 release，之后才 await 网络 IO，长流式不会钉住旧快照。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
+#include <unistd.h>
 module air.openai;
 import air.auth;
 import air.base;
 import air.cfg;
+import air.cluster;
 import air.http;
 import air.reg;
 import air.state;
 import air.store;
 import air.up;
 import air.util;
+import std.core.atomic;
 import std.core.types;
-
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
-
-typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
-
+typedef char[:] StrS;  /* 不叫 Str：会与 std.text.str 的 struct Str 撞 */
 /* 槽号由 errbase.def 钉在 0x610c */
 enum Error {
     OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
     CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
     EXPIRED = 10, STATE = 11
 };
-
-/* 状态码 -> OpenAI 的 error.type（M7 拼 body 用；网关错误也走这套形状） */
+#define OPENAI_RESP_MAX      (8 << 20)
+#define OPENAI_ERR_BODY_MAX  (64 << 10)
+#define OPENAI_PATH_MAX      1024
+#define OPENAI_CTYPE_MAX     128
+#define OPENAI_RATE_SLOTS    256
+#define OPENAI_TRIED_MAX     512
 static StrS openai_error_type(int status)
 {
     switch (status) {
-    case 400:
-    case 413:
-    case 422:
-        return S("invalid_request_error");
-    case 401:
-        return S("authentication_error");
-    case 403:
-        return S("permission_error");
-    case 404:
-        return S("not_found_error");
-    case 429:
-        return S("rate_limit_error");
-    case 503:
-        return S("service_unavailable");
-    default:
-        return S("api_error");
+    case 400: case 413: case 422: return S("invalid_request_error");
+    case 401: return S("authentication_error");
+    case 403: return S("permission_error");
+    case 404: return S("not_found_error");
+    case 429: return S("rate_limit_error");
+    case 503: return S("service_unavailable");
+    default: return S("api_error");
     }
 }
-
-/* base_url 是否以 /v1 结尾（DESIGN §4：是就原样拼，否则补 /v1） */
+/* 末尾斜杠先去掉：'.../v1/' 与 '.../v1' 等价。 */
 static int openai_has_v1(StrS base_url)
 {
-    if (base_url.len < 3 || !base_url.data)
-        return 0;
-    if (!air.util.str_eq((StrS){ base_url.data + base_url.len - 3, 3 }, S("/v1")))
-        return 0;
-    /* "/v1/" 结尾也算带了版本段 */
-    if (base_url.len == 3)
-        return 1;
-    return 1;
+    int n = 0; if (!base_url.data || base_url.len <= 0) return 0;
+    n = base_url.len; while (n > 0 && base_url.data[n - 1] == '/') n--;
+    if (n < 3) return 0;
+    return air.util.str_eq((StrS){ base_url.data + n - 3, 3 }, S("/v1"));
 }
-
-/* POST /v1/chat/completions（TODO(M7)：鉴权 → 选路 → 透传 → 计量） */
-async int h_chat(void *conn)
+/* up_parse_url 只管 host:port，base_url 的路径前缀由转发层拼回 path。 */
+static StrS openai_base_path(StrS base_url)
 {
-    if (!conn)
-        return -1;
-    return -1;
+    int i = 0, n = 0; StrS p = S("");
+    if (!base_url.data || base_url.len <= 0) return S("");
+    for (i = 0; i + 2 < base_url.len; i++) {
+        if (base_url.data[i] == ':' && base_url.data[i + 1] == '/'
+            && base_url.data[i + 2] == '/') { i += 3; break; }
+    }
+    while (i < base_url.len && base_url.data[i] != '/') i++;
+    if (i >= base_url.len) return S("");
+    p = (StrS){ base_url.data + i, base_url.len - i };
+    n = p.len; while (n > 1 && p.data[n - 1] == '/') n--;
+    return (StrS){ p.data, n };
 }
-
-/* POST /v1/responses（同上，M7） */
-async int h_responses(void *conn)
+static int openai_up_path(StrS base_url, StrS tail, StrS query, char *dst,
+                          int cap)
 {
-    if (!conn)
-        return -1;
-    return -1;
+    StrS bp = S(""); int hasv1 = 0, need = 0, o = 0, i = 0;
+    if (!dst || cap <= 0 || !tail.data || tail.len <= 0) return -1;
+    bp = openai_base_path(base_url); hasv1 = openai_has_v1(bp);
+    need = bp.len + (hasv1 ? 0 : 3) + tail.len;
+    if (query.data && query.len > 0) need += 1 + query.len;
+    if (need + 1 > cap) return -1;
+    for (i = 0; i < bp.len; i++) dst[o++] = bp.data[i];
+    if (!hasv1) { dst[o++] = '/'; dst[o++] = 'v'; dst[o++] = '1'; }
+    for (i = 0; i < tail.len; i++) dst[o++] = tail.data[i];
+    if (query.data && query.len > 0) {
+        dst[o++] = '?';
+        for (i = 0; i < query.len; i++) dst[o++] = query.data[i];
+    }
+    dst[o] = 0; return o;
 }
-
-/* GET /v1/models：只列本用户可用模型（M7） */
-async int h_models(void *conn)
+static int openai_contains_ieq(StrS hay, StrS needle)
 {
-    if (!conn)
-        return -1;
-    return -1;
-}
-
-/* 发布本节点用量快照：usage/<node>.json（M7，后台线程调用） */
-int openai_flush_usage(Store *st)
-{
-    if (!st)
-        return -1;
+    int i = 0, j = 0;
+    if (!hay.data || !needle.data || needle.len <= 0
+        || needle.len > hay.len) return 0;
+    for (i = 0; i + needle.len <= hay.len; i++) {
+        for (j = 0; j < needle.len; j++) {
+            int ca = (int)(unsigned char)hay.data[i + j];
+            int cb = (int)(unsigned char)needle.data[j];
+            if (ca >= 'A' && ca <= 'Z') ca += 32;
+            if (cb >= 'A' && cb <= 'Z') cb += 32; if (ca != cb) break;
+        }
+        if (j == needle.len) return 1;
+    }
     return 0;
 }
-
+static int openai_str_cmp(StrS a, StrS b)
+{
+    int n = a.len < b.len ? a.len : b.len, i = 0;
+    for (i = 0; i < n; i++) {
+        int ca = (int)(unsigned char)a.data[i];
+        int cb = (int)(unsigned char)b.data[i]; if (ca < cb) return -1;
+        if (ca > cb) return 1;
+    }
+    return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+}
+/* JSON 字符串内容转义；外层引号由调用方写。 */
+static int!error openai_put_escaped(Buf *out, StrS s)
+{
+    int i = 0, c = 0;
+    char tmp[8] = { 0 };
+    for (i = 0; i < s.len; i++) {
+        c = (int)(unsigned char)s.data[i];
+        if (c == '"') try air.util.buf_put(out, "\\\"", 2);
+        else if (c == '\\') try air.util.buf_put(out, "\\\\", 2);
+        else if (c == '\n') try air.util.buf_put(out, "\\n", 2);
+        else if (c == '\r') try air.util.buf_put(out, "\\r", 2);
+        else if (c == '\t') try air.util.buf_put(out, "\\t", 2);
+        else if (c < 0x20) {
+            snprintf(tmp, sizeof tmp, "\\u%04x", c);
+            try air.util.buf_put(out, tmp, 6);
+        } else try air.util.buf_putc(out, c);
+    }
+    return 0;
+}
+/* ---- 最小 JSON 顶层扫描：只认顶层对象里的字面量 key ---- */
+static int openai_str_end(StrS b, int i)
+{
+    if (i < 0 || i >= b.len || b.data[i] != '"') return -1;
+    for (i++; i < b.len; i++) {
+        if (b.data[i] == '\\') { i++; continue; }
+        if (b.data[i] == '"') return i + 1;
+    }
+    return -1;
+}
+static int openai_skip_ws(StrS b, int i)
+{
+    while (i >= 0 && i < b.len) {
+        char c = b.data[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break; i++;
+    }
+    return i;
+}
+static int openai_skip_value(StrS b, int i)
+{
+    int depth = 0, start = i; if (i < 0 || i >= b.len) return -1;
+    if (b.data[i] == '"') return openai_str_end(b, i);
+    if (b.data[i] == '{' || b.data[i] == '[') {
+        while (i < b.len) {
+            char c = b.data[i];
+            if (c == '"') {
+                i = openai_str_end(b, i); if (i < 0) return -1;
+                continue;
+            }
+            if (c == '{' || c == '[') depth++;
+            else if (c == '}' || c == ']') {
+                if (--depth <= 0) return i + 1;
+            }
+            i++;
+        }
+        return -1;
+    }
+    while (i < b.len) {
+        char c = b.data[i];
+        if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t'
+            || c == '\r' || c == '\n') break;
+        i++;
+    }
+    return i > start ? i : -1;
+}
+static int openai_top_span(StrS b, StrS key, int *vs, int *ve)
+{
+    int i = 0, ks = 0, ke = 0, end = 0, kl = 0;
+    if (!b.data || b.len <= 0 || !key.data || key.len <= 0) return 0;
+    i = openai_skip_ws(b, 0);
+    if (i >= b.len || b.data[i] != '{') return 0;
+    for (i++; ; ) {
+        i = openai_skip_ws(b, i);
+        if (i >= b.len || b.data[i] == '}') return 0;
+        if (b.data[i] != '"') return 0; ks = i + 1;
+        ke = openai_str_end(b, i); if (ke < 0) return 0;
+        i = openai_skip_ws(b, ke); if (i >= b.len || b.data[i] != ':') return 0;
+        i = openai_skip_ws(b, i + 1); if (i >= b.len) return 0;
+        end = openai_skip_value(b, i); if (end < 0) return 0;
+        kl = ke - 1 - ks;
+        if (kl == key.len
+            && memcmp(b.data + ks, key.data, (usize)kl) == 0) {
+            if (vs) *vs = i; if (ve) *ve = end;
+            return 1;
+        }
+        i = openai_skip_ws(b, end);
+        if (i >= b.len || b.data[i] != ',') return 0; i++;
+    }
+}
+/* 只替换顶层 "model" 的字符串值；相同零拷贝返回 0，异值写 Buf 返回 1。 */
+static int!error openai_rewrite_model(StrS body, StrS upstream, Buf *out,
+                                      StrS *view)
+{
+    int vs = 0, ve = 0; StrS raw = S("");
+    if (!view || !out) return err(INVAL, "openai: null arg"); *view = body;
+    if (!body.data || body.len <= 0 || !upstream.data || upstream.len <= 0)
+        return err(INVAL, "openai: empty body/upstream");
+    if (!openai_top_span(body, S("model"), &vs, &ve))
+        return err(INVAL, "openai: model field missing");
+    if (ve - vs < 2 || body.data[vs] != '"' || body.data[ve - 1] != '"')
+        return err(INVAL, "openai: model is not a string");
+    raw = (StrS){ body.data + vs + 1, ve - vs - 2 };
+    if (air.util.str_eq(raw, upstream)) return 0; air.util.buf_reset(out);
+    try air.util.buf_put(out, body.data, vs);
+    try air.util.buf_put(out, "\"", 1);
+    try openai_put_escaped(out, upstream);
+    try air.util.buf_put(out, "\"", 1);
+    try air.util.buf_put(out, body.data + ve, body.len - ve);
+    *view = air.util.buf_str(out); return 1;
+}
+static int openai_safe_rewrite(StrS body, StrS up, Buf *out, StrS *view)
+{
+    int rc = openai_rewrite_model(body, up, out, view) catch e { return -2; };
+    return rc;
+}
+static int openai_parse_i64(StrS s, i64 *out)
+{
+    int i = 0, neg = 0; i64 n = 0;
+    if (!out) return 0; s = air.util.str_trim(s);
+    if (!s.data || s.len <= 0) return 0;
+    if (s.data[0] == '-') { neg = 1; i = 1; }
+    if (i >= s.len) return 0;
+    for (; i < s.len; i++) {
+        char c = s.data[i]; if (c < '0' || c > '9') return 0;
+        if (n > (9223372036854775807ll - 9) / 10) return 0;
+        n = n * 10 + (i64)(c - '0');
+    }
+    *out = neg ? -n : n; return 1;
+}
+static int openai_json_i64(StrS body, StrS key, i64 *out)
+{
+    int vs = 0, ve = 0;
+    if (!out || !openai_top_span(body, key, &vs, &ve)) return 0;
+    return openai_parse_i64((StrS){ body.data + vs, ve - vs }, out);
+}
+/* 顶层 usage：兼容 chat(prompt/completion) 与 responses(input/output)。 */
+static int openai_usage_extract(StrS body, i64 *in_tok, i64 *out_tok,
+                                i64 *total_tok)
+{
+    int vs = 0, ve = 0; StrS u = S("");
+    i64 v = 0, a = 0, b = 0, t = 0; if (in_tok) *in_tok = 0;
+    if (out_tok) *out_tok = 0; if (total_tok) *total_tok = 0;
+    if (!body.data || body.len <= 0) return 0;
+    if (!openai_top_span(body, S("usage"), &vs, &ve)) return 0;
+    if (ve - vs < 2 || body.data[vs] != '{') return 0;
+    u = (StrS){ body.data + vs, ve - vs };
+    if (openai_json_i64(u, S("prompt_tokens"), &v)) a = v < 0 ? 0 : v;
+    else if (openai_json_i64(u, S("input_tokens"), &v)) a = v < 0 ? 0 : v;
+    if (openai_json_i64(u, S("completion_tokens"), &v)) b = v < 0 ? 0 : v;
+    else if (openai_json_i64(u, S("output_tokens"), &v)) b = v < 0 ? 0 : v;
+    if (openai_json_i64(u, S("total_tokens"), &v)) t = v < 0 ? 0 : v;
+    else t = a + b; if (in_tok) *in_tok = a;
+    if (out_tok) *out_tok = b; if (total_tok) *total_tok = t;
+    return 1;
+}
+/* ---- 请求头过滤与上游头拼装 ---- */
+static int openai_hop_only(StrS n)
+{
+    return air.util.str_ieq(n, S("Connection"))
+        || air.util.str_ieq(n, S("Proxy-Connection"))
+        || air.util.str_ieq(n, S("Keep-Alive"))
+        || air.util.str_ieq(n, S("Proxy-Authenticate"))
+        || air.util.str_ieq(n, S("Proxy-Authorization"))
+        || air.util.str_ieq(n, S("TE"))
+        || air.util.str_ieq(n, S("Trailer"))
+        || air.util.str_ieq(n, S("Transfer-Encoding"))
+        || air.util.str_ieq(n, S("Upgrade"));
+}
+static int openai_hop_hdr(StrS n)
+{
+    return openai_hop_only(n) || air.util.str_ieq(n, S("Host"))
+        || air.util.str_ieq(n, S("Content-Length"))
+        || air.util.str_ieq(n, S("Authorization"))
+        || air.util.str_ieq(n, S("Expect"));
+}
+/* 自定义头不许覆盖 framing 敏感头；Authorization 允许自定义。 */
+static int openai_forbid_custom(StrS n)
+{
+    return openai_hop_only(n) || air.util.str_ieq(n, S("Host"))
+        || air.util.str_ieq(n, S("Content-Length"))
+        || air.util.str_ieq(n, S("Expect"));
+}
+static int openai_hdr_safe(StrS n, StrS v)
+{
+    int i = 0; if (!n.data || n.len <= 0 || !v.data) return 0;
+    for (i = 0; i < n.len; i++) {
+        char c = n.data[i]; if (c == '\r' || c == '\n' || c == ':') return 0;
+    }
+    for (i = 0; i < v.len; i++) {
+        char c = v.data[i]; if (c == '\r' || c == '\n') return 0;
+    }
+    return 1;
+}
+static int openai_conn_token(Request *r, StrS name)
+{
+    int i = 0, j = 0, start = 0; StrS v = S(""), tok = S("");
+    if (!r) return 0;
+    for (i = 0; i < r->nhdrs; i++) {
+        if (!air.util.str_ieq(r->hdrs[i].name, S("Connection"))) continue;
+        v = r->hdrs[i].value; if (!v.data || v.len <= 0) continue;
+        for (start = 0, j = 0; j <= v.len; j++) {
+            if (j < v.len && v.data[j] != ',') continue;
+            tok = air.util.str_trim((StrS){ v.data + start, j - start });
+            if (tok.len > 0 && air.util.str_ieq(tok, name)) return 1;
+            start = j + 1;
+        }
+    }
+    return 0;
+}
+static int openai_prov_has_hdr(Provider *p, StrS name)
+{
+    int i = 0; if (!p || p->nhdr <= 0 || !p->hdr_name || !p->hdr_val) return 0;
+    for (i = 0; i < p->nhdr; i++) {
+        if (air.util.str_ieq(p->hdr_name[i], name)
+            && openai_hdr_safe(p->hdr_name[i], p->hdr_val[i])) return 1;
+    }
+    return 0;
+}
+static int!error openai_put_hdr(Buf *out, StrS name, StrS val)
+{
+    try air.util.buf_put(out, name.data, name.len);
+    try air.util.buf_put(out, ": ", 2);
+    if (val.data && val.len > 0) try air.util.buf_put(out, val.data, val.len);
+    try air.util.buf_put(out, "\r\n", 2);
+    return 0;
+}
+/* 客户端头过滤后加默认 Content-Type、供应商 Bearer 与自定义头；同名头
+ * 让位给安全的自定义头，客户端 api key 绝不外泄。 */
+static int!error openai_build_headers(Buf *out, Request *r, Provider *p)
+{
+    int i = 0, have_ct = 0; StrS n = S(""), v = S("");
+    if (!out || !r || !p) return err(INVAL, "openai: null arg");
+    air.util.buf_reset(out);
+    for (i = 0; i < r->nhdrs; i++) {
+        n = r->hdrs[i].name; v = r->hdrs[i].value;
+        if (!openai_hdr_safe(n, v) || openai_hop_hdr(n)) continue;
+        if (openai_conn_token(r, n) || openai_prov_has_hdr(p, n)) continue;
+        if (air.util.str_ieq(n, S("Content-Type"))) have_ct = 1;
+        try openai_put_hdr(out, n, v);
+    }
+    if (!have_ct && !openai_prov_has_hdr(p, S("Content-Type")))
+        try openai_put_hdr(out, S("Content-Type"), S("application/json"));
+    if (p->api_key.data && p->api_key.len > 0
+        && !openai_prov_has_hdr(p, S("Authorization"))) {
+        try air.util.buf_puts(out, S("Authorization: Bearer "));
+        try air.util.buf_put(out, p->api_key.data, p->api_key.len);
+        try air.util.buf_put(out, "\r\n", 2);
+    }
+    if (p->nhdr > 0 && p->hdr_name && p->hdr_val) {
+        for (i = 0; i < p->nhdr; i++) {
+            n = p->hdr_name[i]; v = p->hdr_val[i];
+            if (!openai_hdr_safe(n, v) || openai_forbid_custom(n)) continue;
+            try openai_put_hdr(out, n, v);
+        }
+    }
+    return 0;
+}
+static int openai_safe_headers(Buf *out, Request *r, Provider *p)
+{
+    int rc = openai_build_headers(out, r, p) catch e { return -1; };
+    return rc < 0 ? -1 : 0;
+}
+/* ---- 上游响应头提取 / SSE 判定 ---- */
+static int openai_header_get(StrS hs, StrS name, StrS *out)
+{
+    int pos = 0, end = 0, lend = 0, i = 0, colon = -1;
+    if (!hs.data || hs.len <= 0 || !name.data || !out) return 0;
+    while (pos < hs.len) {
+        end = pos; while (end < hs.len && hs.data[end] != '\n') end++;
+        lend = (end > pos && hs.data[end - 1] == '\r') ? end - 1 : end;
+        colon = -1;
+        for (i = pos; i < lend; i++) {
+            if (hs.data[i] == ':') { colon = i; break; }
+        }
+        if (colon > pos) {
+            StrS nm = air.util.str_trim((StrS){ hs.data + pos, colon - pos });
+            if (air.util.str_ieq(nm, name)) {
+                *out = air.util.str_trim((StrS){
+                    hs.data + colon + 1, lend - colon - 1 });
+                return 1;
+            }
+        }
+        pos = end < hs.len ? end + 1 : end;
+    }
+    return 0;
+}
+static StrS openai_resp_ctype(UpHead *h)
+{
+    StrS v = S("");
+    if (h && openai_header_get(h->headers, S("Content-Type"), &v)) return v;
+    return S("application/json");
+}
+/* ---- 限流（每 worker 进程内固定窗口 + inflight 闸门） ---- */
+struct OpenaiRateSlot {
+    u64 key; int used, reqs, inflight;
+    i64 win_ms;
+};
+static struct OpenaiRateSlot openai_rates[OPENAI_RATE_SLOTS];
+static SpinLock openai_rate_lock = { 0 };
+static i64 openai_global_win_ms = 0; static int openai_global_reqs = 0;
+static u64 openai_fnv1a(StrS s, u64 seed)
+{
+    u64 h = seed; int i = 0;
+    if (!s.data) return h;
+    for (i = 0; i < s.len; i++) {
+        h ^= (u64)(unsigned char)s.data[i]; h *= 0x100000001b3;
+    }
+    return h;
+}
+static u64 openai_seed(StrS email, u64 req_id)
+{
+    return openai_fnv1a(email, 0xcbf29ce484222325 ^ req_id);
+}
+/* 0 放行 / 1 RPS 超限 / 2 inflight 超限；锁内无 IO/await，每 worker 独立。 */
+static int openai_rate_enter(StrS email, i64 now_ms, struct Limits *lim,
+                             int *slot_out)
+{
+    int si = -1, need_user = 0, g = 0, base = 0, start = 0, idx = 0;
+    struct OpenaiRateSlot *s = 0; u64 key = 0;
+    if (slot_out) *slot_out = -1; if (!lim) return 0;
+    g = lim->global_rps;
+    need_user = lim->per_user_rps > 0 || lim->per_user_inflight > 0;
+    openai_rate_lock.lock(); defer openai_rate_lock.unlock();
+    if (g > 0) {
+        if (now_ms - openai_global_win_ms >= 1000
+            || now_ms < openai_global_win_ms) {
+            openai_global_win_ms = now_ms; openai_global_reqs = 0;
+        }
+        if (openai_global_reqs >= g) return 1;
+    }
+    if (need_user && email.data && email.len > 0) {
+        key = openai_fnv1a(email, 0xcbf29ce484222325);
+        start = (int)(key % (u64)OPENAI_RATE_SLOTS);
+        for (base = 0; base < OPENAI_RATE_SLOTS; base++) {
+            struct OpenaiRateSlot *q = 0;
+            idx = (start + base) % OPENAI_RATE_SLOTS; q = &openai_rates[idx];
+            if (!q->used) {
+                q->used = 1; q->key = key; q->win_ms = 0;
+                q->reqs = 0; q->inflight = 0; si = idx;
+                break;
+            }
+            if (q->key == key) { si = idx; break; }
+        }
+        if (si >= 0) {
+            s = &openai_rates[si];
+            if (lim->per_user_rps > 0) {
+                if (now_ms - s->win_ms >= 1000 || now_ms < s->win_ms) {
+                    s->win_ms = now_ms; s->reqs = 0;
+                }
+                if (s->reqs >= lim->per_user_rps) return 1;
+            }
+            if (lim->per_user_inflight > 0
+                && s->inflight >= lim->per_user_inflight) return 2;
+        }
+    }
+    if (g > 0) openai_global_reqs++;
+    if (s) {
+        s->reqs++; s->inflight++;
+        if (slot_out) *slot_out = si;
+    }
+    return 0;
+}
+static void openai_rate_leave(int idx)
+{
+    if (idx < 0 || idx >= OPENAI_RATE_SLOTS) return; openai_rate_lock.lock();
+    defer openai_rate_lock.unlock();
+    if (openai_rates[idx].used && openai_rates[idx].inflight > 0)
+        openai_rates[idx].inflight--;
+}
+/* ---- 用量累计（原子计数器）+ 落盘快照 ---- */
+#define OT_SEQ 5
+static i64 openai_stat_requests = 0; static i64 openai_stat_prompt = 0;
+static i64 openai_stat_completion = 0; static i64 openai_stat_total = 0;
+static i64 openai_stat_get(i64 *p)
+{
+    i64 v = 0; __atomic_load(p, &v, OT_SEQ);
+    return v;
+}
+static void openai_stat_add(i64 *p, i64 d)
+{
+    i64 v = 0; if (d == 0) return;
+    v = __atomic_add_fetch(p, d, OT_SEQ); (void)v;
+}
+static void openai_account_request(void)
+{
+    openai_stat_add(&openai_stat_requests, 1);
+}
+static void openai_account_usage(i64 in_tok, i64 out_tok, i64 total_tok)
+{
+    if (in_tok > 0) openai_stat_add(&openai_stat_prompt, in_tok);
+    if (out_tok > 0) openai_stat_add(&openai_stat_completion, out_tok);
+    if (total_tok > 0) openai_stat_add(&openai_stat_total, total_tok);
+}
+static int openai_usage_json(char *dst, int cap)
+{
+    int n = 0; if (!dst || cap <= 0) return -1;
+    n = snprintf(dst, (usize)cap,
+        "{\"node_pid\":%d,\"requests\":%lld,\"prompt_tokens\":%lld,"
+        "\"completion_tokens\":%lld,\"total_tokens\":%lld}\n",
+        (int)getpid(), (long long)openai_stat_get(&openai_stat_requests),
+        (long long)openai_stat_get(&openai_stat_prompt),
+        (long long)openai_stat_get(&openai_stat_completion),
+        (long long)openai_stat_get(&openai_stat_total));
+    return (n <= 0 || n >= cap) ? -1 : n;
+}
+/* State 尚未导出 cluster.node_id 的 getter，用 pid 区分节点；目录按
+ * DESIGN §11.4 的 usage/ 约定，写失败返回非 0 不崩。 */
+int openai_flush_usage(Store *st)
+{
+    char body[256] = { 0 };
+    char name[64] = { 0 };
+    int n = 0, nl = 0; if (!st) return -1;
+    n = openai_usage_json(body, (int)sizeof body); if (n <= 0) return -1;
+    nl = snprintf(name, sizeof name, "usage/node-%d.json", (int)getpid());
+    if (nl <= 0 || nl >= (int)sizeof name) return -1;
+    {
+        int rc = st->write_file((StrS){ name, nl }, (StrS){ body, n })
+            catch e { return -1; };
+        return rc == 0 ? 0 : -1;
+    }
+}
+/* ---- /v1/models 列表：过滤 + 按 name 升序 + 转义 ---- */
+static int openai_next_model(State *st, StrS last, int has_last)
+{
+    int best = -1, i = 0;
+    for (i = 0; i < st->nmodels; i++) {
+        Model *m = &st->models[i]; if (!m->enabled) continue;
+        if (has_last && openai_str_cmp(m->name, last) <= 0) continue;
+        if (!air.reg.reg_available(st, m)) continue;
+        if (best < 0 || openai_str_cmp(m->name, st->models[best].name) < 0)
+            best = i;
+    }
+    return best;
+}
+static int!error openai_models_json(State *st, Buf *out)
+{
+    StrS last = S(""); int has_last = 0, first = 1, idx = 0, n = 0;
+    i64 created = 0;
+    char num[128] = { 0 };
+    if (!st || !out) return err(INVAL, "openai: null arg");
+    created = st->updated_ms / 1000; if (created < 0) created = 0;
+    try air.util.buf_puts(out, S("{\"object\":\"list\",\"data\":["));
+    for (;;) {
+        Model *m = 0; idx = openai_next_model(st, last, has_last);
+        if (idx < 0) break; m = &st->models[idx];
+        if (!first) try air.util.buf_put(out, ",", 1); first = 0;
+        try air.util.buf_puts(out, S("{\"id\":\""));
+        try openai_put_escaped(out, m->name);
+        n = snprintf(num, sizeof num,
+            "\",\"object\":\"model\",\"created\":%lld,"
+            "\"owned_by\":\"airrouter\"}", (long long)created);
+        if (n <= 0 || n >= (int)sizeof num)
+            return err(LIMIT, "openai: model json too long");
+        try air.util.buf_put(out, num, n);
+        last = m->name;
+        has_last = 1;
+    }
+    try air.util.buf_puts(out, S("]}"));
+    return 0;
+}
+static int openai_safe_models(State *st, Buf *out)
+{
+    int rc = openai_models_json(st, out) catch e { return -1; };
+    return rc < 0 ? -1 : 0;
+}
+/* ---- HTTP 处理辅助 ---- */
+static async int openai_reply_err(void *conn, int status, StrS code,
+                                  StrS msg)
+{
+    HttpConn *c = (HttpConn *)conn; int rc = 0;
+    if (!c) return -1;
+    rc = await air.http.http_reply_error(c, status, code, msg);
+    if (rc < 0) air.http.hc_mark_close(c); return 0;
+}
+/* 1 完整 / 0 读错 / 2 超 cap / -1 OOM。 */
+static async int openai_read_body(void *up, Buf *out, int cap)
+{
+    char chunk[4096] = { 0 };
+    int n = 0, rc = 0; air.util.buf_reset(out);
+    for (;;) {
+        n = await air.up.up_read_some(up, chunk, (int)sizeof chunk);
+        if (n == 0) return 1; if (n < 0) return 0;
+        if (n > cap - out->len) return 2;
+        rc = air.util.buf_put(out, chunk, n) catch e { return -1; };
+        if (rc != 0) return -1;
+    }
+}
+/* 0 完成 / 1 上游读错 / 2 客户端写失败。 */
+static async int openai_pump_stream(void *conn, void *up, int status,
+                                    StrS ctype)
+{
+    char chunk[4096] = { 0 };
+    int n = 0, rc = 0;
+    rc = await air.http.http_stream_begin(conn, status, ctype);
+    if (rc < 0) return 2;
+    for (;;) {
+        n = await air.up.up_read_some(up, chunk, (int)sizeof chunk);
+        if (n == 0) break;
+        if (n < 0) {
+            (void)await air.http.http_stream_end(conn); return 1;
+        }
+        rc = await air.http.http_stream_write(conn, chunk, n);
+        if (rc < 0) return 2;
+    }
+    rc = await air.http.http_stream_end(conn); return rc < 0 ? 2 : 0;
+}
+/* 0 已投递 / 1 上游读失败可重试 / 2 已回错误或客户端断开。 */
+static async int openai_deliver_buffered(void *conn, void *up, int status,
+    StrS ctype, int keep_alive, int pidx, i64 t0, Buf *rbody)
+{
+    HttpConn *c = (HttpConn *)conn; int rbrc = 0, wrc = 0, cls = 0;
+    i64 lat = 0, in_tok = 0, out_tok = 0, tot_tok = 0;
+    air.util.buf_reset(rbody);
+    rbrc = await openai_read_body(up, rbody, OPENAI_RESP_MAX);
+    if (rbrc == 0) {
+        cls = air.up.up_error_class(up);
+        air.reg.reg_note_err(pidx, cls == 0 ? 2 : cls);
+        air.up.up_release(up, 0); return 1;
+    }
+    if (rbrc != 1) {
+        air.up.up_release(up, 0);
+        if (rbrc == 2)
+            (void)await openai_reply_err(conn, 502, S("upstream_error"),
+                                         S("upstream response too large"));
+        else
+            (void)await openai_reply_err(conn, 500, S("internal_error"),
+                                         S("out of memory"));
+        return 2;
+    }
+    wrc = await air.http.http_reply(conn, status, ctype,
+                                    air.util.buf_str(rbody));
+    if (wrc < 0) {
+        air.http.hc_mark_close(c); air.up.up_release(up, 0);
+        return 2;
+    }
+    lat = air.base.air_mono_ms() - t0; air.reg.reg_note_ok(pidx, lat);
+    openai_account_request();
+    openai_usage_extract(air.util.buf_str(rbody), &in_tok, &out_tok,
+                         &tot_tok);
+    openai_account_usage(in_tok, out_tok, tot_tok);
+    air.cluster.cluster_observe(pidx, status, lat, in_tok, out_tok);
+    air.up.up_release(up, keep_alive ? 1 : 0); return 0;
+}
+/* 0 完成 / 1 可重试 / 2 终止。 */
+static async int openai_handle_upstream(void *conn, void *up, UpHead *h,
+    int pidx, i64 t0, Buf *rbody, Buf *last, int *have_last,
+    int *last_status, char *last_ct, int *last_ct_len)
+{
+    int status = h->status, keep = h->keep_alive, drc = 0, prc = 0, cls = 0;
+    int ctn = 0; StrS ctype = openai_resp_ctype(h);
+    i64 lat = 0;
+    if (status == 429 || status >= 500) {
+        cls = air.up.up_error_class(up);
+        air.reg.reg_note_err(pidx, cls == 0 ? (status == 429 ? 1 : 2) : cls);
+        air.util.buf_reset(last); *have_last = 0;
+        drc = await openai_read_body(up, last, OPENAI_ERR_BODY_MAX);
+        if (drc == 1) {
+            *have_last = 1; *last_status = status;
+            ctn = ctype.len < OPENAI_CTYPE_MAX - 1 ? ctype.len
+                                                   : OPENAI_CTYPE_MAX - 1;
+            if (ctn > 0 && ctype.data)
+                memcpy(last_ct, ctype.data, (usize)ctn);
+            last_ct[ctn] = 0; *last_ct_len = ctn;
+        }
+        air.up.up_release(up, 0); return 1;
+    }
+    if ((air.http.hc_want_stream((HttpConn *)conn) && status >= 200
+         && status < 300)
+        || openai_contains_ieq(ctype, S("text/event-stream"))) {
+        prc = await openai_pump_stream(conn, up, status, ctype);
+        if (prc == 0) {
+            lat = air.base.air_mono_ms() - t0; air.reg.reg_note_ok(pidx, lat);
+            openai_account_request();
+            air.cluster.cluster_observe(pidx, status, lat, 0, 0);
+            air.up.up_release(up, keep ? 1 : 0); return 0;
+        }
+        if (prc == 1)
+            air.reg.reg_note_err(pidx, air.up.up_error_class(up));
+        air.up.up_release(up, 0); air.http.hc_mark_close((HttpConn *)conn);
+        return 2;
+    }
+    return await openai_deliver_buffered(conn, up, status, ctype, keep,
+                                         pidx, t0, rbody);
+}
+/* 单次上游尝试：同步取快照/选路/拼 path 与头/up_connect，release 后才
+ * await。返回 0 读到响应头 / 1 无候选 / 2 可重试失败 / 3 构造失败。 */
+static async int openai_attempt_send(StrS model_name, Request *rq,
+    StrS up_tail, StrS body, u64 seed, int attempt, u8 *tried, int ntried,
+    void **up_out, int *prov_out, UpHead *h_out)
+{
+    StateRef sr = { 0 };
+    Buf hb = { 0, 0, 0 };
+    char path[OPENAI_PATH_MAX] = { 0 };
+    Model *m = 0; Provider *pv = 0;
+    void *up = 0; int pidx = -1, midx = -1, mrc = 0, prc = 0, n = 0, brc = 0;
+    int crc = 0, src = 0, hrc = 0, cls = 0; *up_out = 0;
+    *prov_out = -1; defer air.util.buf_free(&hb);
+    sr = air.state.state_acquire(); if (!sr.st) return 2;
+    mrc = air.reg.reg_resolve(sr.st, model_name, &midx);
+    m = (mrc == 1 && midx >= 0) ? air.state.state_model(sr.st, midx) : 0;
+    if (!m || !m->enabled) { air.state.state_release(sr); return 1; }
+    prc = air.reg.reg_pick(sr.st, m, seed, attempt, &pidx, tried, ntried);
+    if (prc != 1 || pidx < 0) { air.state.state_release(sr); return 1; }
+    *prov_out = pidx; air.reg.reg_tried_set(tried, ntried, pidx);
+    pv = air.state.state_provider(sr.st, pidx);
+    if (!pv) { air.state.state_release(sr); return 2; }
+    n = openai_up_path(pv->base_url, up_tail, rq->query, path,
+                       (int)sizeof path);
+    brc = n < 0 ? -1 : openai_safe_headers(&hb, rq, pv);
+    crc = brc < 0 ? -1 : (air.up.up_connect(sr, pidx, &up) catch e {
+        crc = e.id; return -1;
+    });
+    air.state.state_release(sr);
+    if (n < 0) { air.reg.reg_note_err(pidx, 0); return 2; }
+    if (brc < 0) return 3;
+    if (crc != 0 || !up) {
+        air.reg.reg_note_err(pidx, 0); if (up) air.up.up_release(up, 0);
+        return 2;
+    }
+    src = await air.up.up_send(up, rq->method, (StrS){ path, n },
+                               air.util.buf_str(&hb), body);
+    if (src >= 0) hrc = await air.up.up_read_head(up, h_out);
+    if (src < 0 || hrc != 1) {
+        cls = air.up.up_error_class(up); air.reg.reg_note_err(pidx, cls);
+        air.up.up_release(up, 0); return 2;
+    }
+    *up_out = up; return 0;
+}
+struct OpenaiPlan {
+    int status; StrS code, msg, body, model;
+    int max_attempts, rate_slot; u64 seed;
+};
+static void openai_plan_error(struct OpenaiPlan *p, int status, StrS code,
+                              StrS msg)
+{
+    p->status = status; p->code = code;
+    p->msg = msg;
+}
+/* 同步段：鉴权 → 解析 model → 改写 body → 长度/限流；返回前释放 StateRef。 */
+static void openai_prepare(void *conn, Buf *rewritten,
+                           struct OpenaiPlan *plan)
+{
+    HttpConn *c = (HttpConn *)conn; Request *rq = air.http.hc_req(c);
+    StateRef sr = air.state.state_acquire();
+    Identity id = { 0 };
+    StrS auth = S(""), model = S(""); Model *m = 0;
+    int irc = 0, midx = -1, mrc = 0, chg = 0, rrc = 0;
+    defer air.state.state_release(sr);
+    if (!rq) {
+        openai_plan_error(plan, 400, S("bad_request"), S("bad request"));
+        return;
+    }
+    if (!sr.st) {
+        openai_plan_error(plan, 503, S("service_unavailable"),
+                          S("state not ready"));
+        return;
+    }
+    auth = air.http.hc_header(c, S("authorization"));
+    irc = air.auth.auth_identify(sr.st, auth, &id);
+    if (irc != 1 || id.kind == IDENT_NONE) {
+        if (irc == 0)
+            openai_plan_error(plan, 401, S("missing_token"),
+                              S("missing bearer token"));
+        else
+            openai_plan_error(plan, 401, S("invalid_token"),
+                              S("invalid bearer token"));
+        return;
+    }
+    if (!air.auth.auth_allow(&id, ROLE_USER)) {
+        openai_plan_error(plan, 403, S("forbidden"), S("forbidden")); return;
+    }
+    model = air.http.hc_model(c);
+    if (model.len <= 0) {
+        openai_plan_error(plan, 400, S("missing_model"), S("missing model"));
+        return;
+    }
+    mrc = air.reg.reg_resolve(sr.st, model, &midx);
+    m = (mrc == 1 && midx >= 0) ? air.state.state_model(sr.st, midx) : 0;
+    if (!m || !m->enabled) {
+        openai_plan_error(plan, 404, S("model_not_found"),
+                          S("model not found"));
+        return;
+    }
+    plan->body = rq->body;
+    chg = openai_safe_rewrite(rq->body, m->upstream, rewritten, &plan->body);
+    if (chg < 0) {
+        openai_plan_error(plan, 400, S("bad_json"), S("invalid JSON body"));
+        return;
+    }
+    if ((i64)rq->body.len > sr.st->lim.max_request_bytes) {
+        openai_plan_error(plan, 413, S("payload_too_large"),
+                          S("request body too large"));
+        return;
+    }
+    rrc = openai_rate_enter(id.email, air.base.air_mono_ms(),
+                            &sr.st->lim, &plan->rate_slot);
+    if (rrc != 0) {
+        openai_plan_error(plan, 429, S("too_many_requests"),
+                          S("too many requests"));
+        return;
+    }
+    plan->model = model; plan->max_attempts = sr.st->lim.max_attempts;
+    if (plan->max_attempts < 1) plan->max_attempts = 3;
+    if (plan->max_attempts > 8) plan->max_attempts = 8;
+    plan->seed = openai_seed(id.email, rq->id); plan->status = 0;
+}
+static async int openai_forward(void *conn, struct OpenaiPlan *plan,
+                                StrS up_tail)
+{
+    HttpConn *c = (HttpConn *)conn; Request *rq = air.http.hc_req(c);
+    Buf rbody = { 0, 0, 0 };
+    Buf last = { 0, 0, 0 };
+    char last_ct[OPENAI_CTYPE_MAX] = { 0 };
+    u8 tried[OPENAI_TRIED_MAX] = { 0 };
+    int ntried = (int)sizeof tried, picked = 0, have_last = 0;
+    int last_status = 0, last_ct_len = 0, attempt = 0, rc = 0;
+    i64 t0 = air.base.air_mono_ms(); defer air.util.buf_free(&rbody);
+    defer air.util.buf_free(&last);
+    if (!rq)
+        return await openai_reply_err(c, 400, S("bad_request"),
+                                      S("bad request"));
+    for (attempt = 0; attempt < plan->max_attempts; attempt++) {
+        void *up = 0; int pidx = -1;
+        UpHead h = { 0 };
+        rc = await openai_attempt_send(plan->model, rq, up_tail,
+            plan->body, plan->seed, attempt, tried, ntried,
+            &up, &pidx, &h);
+        if (rc == 1) break; if (pidx >= 0) picked = 1;
+        if (rc == 3)
+            return await openai_reply_err(c, 500, S("internal_error"),
+                                          S("request build failed"));
+        if (rc != 0) continue;
+        rc = await openai_handle_upstream(c, up, &h, pidx, t0, &rbody,
+            &last, &have_last, &last_status, last_ct, &last_ct_len);
+        if (rc == 0 || rc == 2) return 0;
+    }
+    if (have_last) {
+        rc = await air.http.http_reply(c, last_status,
+            (StrS){ last_ct, last_ct_len }, air.util.buf_str(&last));
+        if (rc < 0) air.http.hc_mark_close(c); return 0;
+    }
+    if (!picked)
+        return await openai_reply_err(c, 503, S("no_provider"),
+                                      S("no available provider"));
+    return await openai_reply_err(c, 502, S("upstream_unreachable"),
+                                  S("all upstream attempts failed"));
+}
+static async int openai_proxy(void *conn, StrS up_tail)
+{
+    HttpConn *c = (HttpConn *)conn;
+    Buf rewritten = { 0, 0, 0 };
+    struct OpenaiPlan plan = { 0 };
+    int rc = 0; if (!c) return -1;
+    plan.rate_slot = -1; openai_prepare(conn, &rewritten, &plan);
+    defer air.util.buf_free(&rewritten);
+    if (plan.status != 0)
+        return await openai_reply_err(conn, plan.status, plan.code,
+                                      plan.msg);
+    rc = await openai_forward(c, &plan, up_tail);
+    openai_rate_leave(plan.rate_slot); return rc;
+}
+async int h_chat(void *conn)
+{
+    if (!conn) return -1;
+    return await openai_proxy(conn, S("/chat/completions"));
+}
+async int h_responses(void *conn)
+{
+    if (!conn) return -1; return await openai_proxy(conn, S("/responses"));
+}
+async int h_models(void *conn)
+{
+    HttpConn *c = (HttpConn *)conn;
+    StateRef sr = { 0 };
+    Identity id = { 0 };
+    Buf out = { 0, 0, 0 };
+    StrS auth = S(""); int irc = 0, rc = 0;
+    if (!c) return -1; sr = air.state.state_acquire();
+    if (!sr.st) {
+        air.state.state_release(sr);
+        return await openai_reply_err(conn, 503, S("service_unavailable"),
+                                      S("state not ready"));
+    }
+    auth = air.http.hc_header(c, S("authorization"));
+    irc = air.auth.auth_identify(sr.st, auth, &id);
+    if (irc != 1 || id.kind == IDENT_NONE) {
+        air.state.state_release(sr);
+        if (irc == 0)
+            return await openai_reply_err(conn, 401, S("missing_token"),
+                                          S("missing bearer token"));
+        return await openai_reply_err(conn, 401, S("invalid_token"),
+                                      S("invalid bearer token"));
+    }
+    if (!air.auth.auth_allow(&id, ROLE_USER)) {
+        air.state.state_release(sr);
+        return await openai_reply_err(conn, 403, S("forbidden"),
+                                      S("forbidden"));
+    }
+    rc = openai_safe_models(sr.st, &out); air.state.state_release(sr);
+    if (rc < 0) {
+        air.util.buf_free(&out);
+        return await openai_reply_err(conn, 500, S("internal_error"),
+                                      S("failed to list models"));
+    }
+    rc = await air.http.http_reply_json(c, 200, air.util.buf_str(&out));
+    air.util.buf_free(&out); if (rc < 0) air.http.hc_mark_close(c);
+    return 0;
+}
+/* ====================================================================
+ * 测试（助手统一 openai_t_ / ot_ 前缀，避免 import 文本内联撞名）
+ * ==================================================================== */
+#define OT_CHK(cond, n, msg) do { if (!(cond)) return err(n, msg); } while (0)
+static void openai_rate_reset(void)
+{
+    openai_rate_lock.lock(); memset(openai_rates, 0, sizeof openai_rates);
+    openai_global_win_ms = 0; openai_global_reqs = 0;
+    openai_rate_lock.unlock();
+}
 test "错误映射：4xx/5xx 落到 OpenAI 的 error.type" {
     if (!air.util.str_eq(openai_error_type(401), S("authentication_error")))
         return err(1, "401");
@@ -116,19 +942,259 @@ test "错误映射：4xx/5xx 落到 OpenAI 的 error.type" {
     if (!air.util.str_eq(openai_error_type(502), S("api_error")))
         return err(4, "502 应归 api_error");
 }
-
 test "base_url 是否已带 /v1" {
     if (!openai_has_v1(S("https://api.openai.com/v1")))
         return err(1, "带 /v1 应识别");
-    if (!openai_has_v1(S("/v1")))
-        return err(2, "裸 /v1");
-    if (openai_has_v1(S("https://api.openai.com")))
-        return err(3, "不带 /v1");
-    if (openai_has_v1(S("")))
-        return err(4, "空串");
+    if (!openai_has_v1(S("/v1"))) return err(2, "裸 /v1");
+    if (!openai_has_v1(S("https://api.openai.com/v1/")))
+        return err(3, "末尾斜杠 /v1/ 也算");
+    if (openai_has_v1(S("https://api.openai.com"))) return err(4, "不带 /v1");
+    if (openai_has_v1(S("https://api.openai.com/v1beta")))
+        return err(5, "/v1beta 不是 /v1");
+    if (openai_has_v1(S(""))) return err(6, "空串");
 }
-
 test "未实现的用量发布：空 Store 返回 -1" {
-    if (openai_flush_usage(0) != -1)
-        return err(1, "空 Store 应失败");
+    if (openai_flush_usage(0) != -1) return err(1, "空 Store 应失败");
+}
+test "上游路径拼装：裸 host / /v1 / 前缀 / 尾斜杠 / 查询串" {
+    char p[256] = { 0 };
+    char *want[6] = { (char *)"/v1/chat/completions",
+        (char *)"/v1/chat/completions", (char *)"/v1/responses",
+        (char *)"/base/v1/chat/completions", (char *)"/base/v1/responses",
+        (char *)"/v1/chat/completions?a=1&b=2" };
+    char *base[6] = { (char *)"http://127.0.0.1:9000", (char *)"http://h:p/v1",
+        (char *)"http://h:p/v1/", (char *)"http://h:p/base",
+        (char *)"http://h:p/base/v1/", (char *)"http://h:p" };
+    char *tail[6] = { (char *)"/chat/completions", (char *)"/chat/completions",
+        (char *)"/responses", (char *)"/chat/completions",
+        (char *)"/responses", (char *)"/chat/completions" };
+    char *q[6] = { (char *)"", (char *)"", (char *)"", (char *)"",
+        (char *)"", (char *)"a=1&b=2" };
+    int i = 0;
+    for (i = 0; i < 6; i++) {
+        StrS bs = { base[i], (int)strlen(base[i]) };
+        StrS ts = { tail[i], (int)strlen(tail[i]) };
+        StrS qs = { q[i], (int)strlen(q[i]) };
+        OT_CHK(openai_up_path(bs, ts, qs, p, (int)sizeof p) > 0
+            && air.util.str_eq((StrS){ p, (int)strlen(p) },
+                               (StrS){ want[i], (int)strlen(want[i]) }),
+            i + 1, "路径拼装不对");
+    }
+    OT_CHK(openai_up_path(S("http://h:p"), S("/chat/completions"),
+        S(""), p, 8) < 0, 7, "容量不足应失败");
+}
+test "顶层 model 重写：同值零拷贝 / 异值 / 嵌套与转义" {
+    Buf out = { 0, 0, 0 };
+    StrS view = S("");
+    StrS body = S("{\"model\":\"gpt-4o\",\"messages\":["
+                  "{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}");
+    int rc = 0; defer air.util.buf_free(&out);
+    rc = openai_safe_rewrite(body, S("gpt-4o"), &out, &view);
+    OT_CHK(rc == 0 && out.p == 0 && air.util.str_eq(view, body),
+        1, "同值应零拷贝");
+    rc = openai_safe_rewrite(body, S("gpt-4o-2024-11-20"), &out, &view);
+    OT_CHK(rc == 1 && air.util.str_eq(view, S(
+        "{\"model\":\"gpt-4o-2024-11-20\",\"messages\":["
+        "{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}")),
+        2, "异值只替换 model");
+    body = S("{\"messages\":[{\"model\":\"inner\"}],"
+             "\"model\" : \"a\" ,\"x\":1}");
+    rc = openai_safe_rewrite(body, S("b"), &out, &view);
+    OT_CHK(rc == 1 && air.util.str_eq(view,
+        S("{\"messages\":[{\"model\":\"inner\"}],"
+          "\"model\" : \"b\" ,\"x\":1}")), 3, "嵌套同名/空白保留");
+    body = S("{\"model\":\"a\",\"x\":1}");
+    rc = openai_safe_rewrite(body, S("u\"x\\y"), &out, &view);
+    OT_CHK(rc == 1 && air.util.str_eq(view,
+        S("{\"model\":\"u\\\"x\\\\y\",\"x\":1}")), 4, "upstream 转义");
+    rc = openai_safe_rewrite(S("{\"x\":1}"), S("b"), &out, &view);
+    OT_CHK(rc < 0, 5, "缺 model 应报错");
+}
+test "请求头构造：去逐跳 / 防注入 / Bearer / 自定义头覆盖" {
+    Request rq = { 0 };
+    Provider pv = { 0 };
+    StrS hn[3] = { S(""), S(""), S("") };
+    StrS hv[3] = { S(""), S(""), S("") };
+    Buf out = { 0, 0, 0 };
+    defer air.util.buf_free(&out);
+    rq.nhdrs = 8;
+    rq.hdrs[0].name = S("Host"); rq.hdrs[0].value = S("client.example");
+    rq.hdrs[1].name = S("Authorization");
+    rq.hdrs[1].value = S("Bearer sk-air-leak");
+    rq.hdrs[2].name = S("Content-Length"); rq.hdrs[2].value = S("12");
+    rq.hdrs[3].name = S("Connection");
+    rq.hdrs[3].value = S("keep-alive, X-Drop");
+    rq.hdrs[4].name = S("X-Drop"); rq.hdrs[4].value = S("gone");
+    rq.hdrs[5].name = S("X-Keep"); rq.hdrs[5].value = S("yes");
+    rq.hdrs[6].name = S("Content-Type");
+    rq.hdrs[6].value = S("application/json; charset=utf-8");
+    rq.hdrs[7].name = S("User-Agent"); rq.hdrs[7].value = S("test");
+    pv.api_key = S("sk-up");
+    hn[0] = S("OpenAI-Beta"); hv[0] = S("responses=v1");
+    hn[1] = S("X-Keep"); hv[1] = S("override");
+    hn[2] = S("X-Bad"); hv[2] = S("a\r\nInjected: 1");
+    pv.hdr_name = hn; pv.hdr_val = hv; pv.nhdr = 3;
+    OT_CHK(openai_safe_headers(&out, &rq, &pv) == 0
+        && air.util.str_eq(air.util.buf_str(&out), S(
+        "Content-Type: application/json; charset=utf-8\r\n"
+        "User-Agent: test\r\nAuthorization: Bearer sk-up\r\n"
+        "OpenAI-Beta: responses=v1\r\nX-Keep: override\r\n")),
+        1, "头块内容/顺序不对");
+    OT_CHK(!openai_contains_ieq(air.util.buf_str(&out),
+                                S("sk-air-leak")), 2, "不能泄露客户端 key");
+    air.util.buf_reset(&out); rq.nhdrs = 1;
+    rq.hdrs[0].name = S("X-A"); rq.hdrs[0].value = S("1");
+    pv.api_key = S(""); pv.nhdr = 0;
+    OT_CHK(openai_safe_headers(&out, &rq, &pv) == 0
+        && air.util.str_eq(air.util.buf_str(&out), S(
+        "X-A: 1\r\nContent-Type: application/json\r\n")), 3, "默认 CT");
+    OT_CHK(!openai_contains_ieq(air.util.buf_str(&out), S("Authorization")),
+        4, "空 key 不加 Authorization");
+}
+test "头过滤：CR/LF 注入头与坏自定义头都被丢弃" {
+    Request rq = { 0 };
+    Provider pv = { 0 };
+    StrS hn[2] = { S(""), S("") };
+    StrS hv[2] = { S(""), S("") };
+    Buf out = { 0, 0, 0 };
+    defer air.util.buf_free(&out);
+    rq.nhdrs = 4;
+    rq.hdrs[0].name = S("X-Good"); rq.hdrs[0].value = S("ok");
+    rq.hdrs[1].name = S("X-Crlf"); rq.hdrs[1].value = S("bad\r\nInjected: 1");
+    rq.hdrs[2].name = S("X-Lf"); rq.hdrs[2].value = S("bad\nX: 1");
+    rq.hdrs[3].name = S("Connection"); rq.hdrs[3].value = S("X-Close");
+    hn[0] = S("X-Ok"); hv[0] = S("1"); hn[1] = S("X-Bad"); hv[1] = S("a\rb");
+    pv.hdr_name = hn; pv.hdr_val = hv; pv.nhdr = 2;
+    OT_CHK(openai_safe_headers(&out, &rq, &pv) == 0
+        && air.util.str_eq(air.util.buf_str(&out), S(
+        "X-Good: ok\r\nContent-Type: application/json\r\nX-Ok: 1\r\n")),
+        1, "坏头必须被丢掉");
+    OT_CHK(!openai_contains_ieq(air.util.buf_str(&out), S("Injected")),
+        2, "注入内容泄漏");
+}
+test "响应头与 usage：CT 回退 / SSE / chat 与 responses 字段" {
+    UpHead h = { 0 };
+    StrS v = S(""); i64 a = 0, b = 0, t = 0;
+    OT_CHK(openai_header_get(S("server: x\r\nContent-TYPE:  "
+        "text/event-stream; charset=utf-8 \r\nX: y\r\n"),
+        S("content-type"), &v) == 1
+        && air.util.str_eq(v, S("text/event-stream; charset=utf-8")),
+        1, "CT 大小写/trim");
+    OT_CHK(openai_contains_ieq(v, S("text/event-stream")) == 1, 2, "SSE");
+    h.headers = S("content-type: Application/JSON\r\n");
+    OT_CHK(air.util.str_eq(openai_resp_ctype(&h), S("Application/JSON")),
+        3, "回传上游 CT");
+    h.headers = S("x: y\r\n");
+    OT_CHK(air.util.str_eq(openai_resp_ctype(&h), S("application/json")),
+        4, "缺 CT 回退 JSON");
+    OT_CHK(openai_usage_extract(S("{\"usage\":{\"prompt_tokens\":11,"
+        "\"completion_tokens\":7,\"total_tokens\":18}}"), &a, &b, &t) == 1
+        && a == 11 && b == 7 && t == 18, 5, "chat usage");
+    OT_CHK(openai_usage_extract(S("{\"usage\":{\"input_tokens\":5,"
+        "\"output_tokens\":6}}"), &a, &b, &t) == 1
+        && a == 5 && b == 6 && t == 11, 6, "responses 且缺 total");
+    OT_CHK(openai_usage_extract(S("{\"id\":\"x\"}"), &a, &b, &t) == 0
+        && a == 0 && b == 0 && t == 0, 7, "无 usage");
+    OT_CHK(openai_usage_extract(
+        S("{\"data\":{\"usage\":{\"prompt_tokens\":1}}}"),
+        &a, &b, &t) == 0 && a == 0, 8, "嵌套 usage 不算");
+    OT_CHK(openai_usage_extract(S("{\"usage\":{\"prompt_tokens\":\"9\","
+        "\"completion_tokens\":2}}"), &a, &b, &t) == 1
+        && a == 0 && b == 2 && t == 2, 9, "字符串字段当 0");
+}
+test "/v1/models：过滤 / 升序 / 转义 / created 秒" {
+    State st = { 0 };
+    Provider pv[2] = { 0 };
+    Model md[5] = { 0 };
+    Bind bp0 = { 0 }, bp1 = { 0 };
+    StrS mkey[5] = { S(""), S(""), S(""), S(""), S("") };
+    StrS pkey[2] = { S(""), S("") };
+    Buf out = { 0, 0, 0 };
+    char *names[5] = { (char *)"zeta", (char *)"alpha",
+        (char *)"disabled", (char *)"orphan", (char *)"a\"b\\c" };
+    int i = 0; defer air.util.buf_free(&out);
+    reg_reset(); pv[0].id = S("mp0"); pv[0].enabled = 1; pv[0].weight = 100;
+    pv[1].id = S("mp1"); pv[1].enabled = 0; pv[1].weight = 100;
+    st.provs = pv; st.nprovs = 2; st.updated_ms = 1700000000999;
+    bp0.provider = S("mp0"); bp0.weight = 100;
+    bp1.provider = S("mp1"); bp1.weight = 100;
+    for (i = 0; i < 5; i++) {
+        md[i].name = (StrS){ names[i], (int)strlen(names[i]) };
+        md[i].upstream = S("u"); md[i].kind = S("chat");
+        md[i].binds = &bp0; md[i].nbinds = 1; md[i].enabled = 1;
+        mkey[i] = md[i].name;
+    }
+    md[2].enabled = 0; md[3].binds = &bp1;
+    st.models = md; st.nmodels = 5; pkey[0] = pv[0].id; pkey[1] = pv[1].id;
+    try air.util.strmap_build(&st.prov_idx, pkey, 2);
+    defer air.util.strmap_free(&st.prov_idx);
+    try air.util.strmap_build(&st.model_idx, mkey, 5);
+    defer air.util.strmap_free(&st.model_idx);
+    OT_CHK(openai_safe_models(&st, &out) == 0
+        && air.util.str_eq(air.util.buf_str(&out), S(
+        "{\"object\":\"list\",\"data\":["
+        "{\"id\":\"a\\\"b\\\\c\",\"object\":\"model\","
+        "\"created\":1700000000,\"owned_by\":\"airrouter\"},"
+        "{\"id\":\"alpha\",\"object\":\"model\","
+        "\"created\":1700000000,\"owned_by\":\"airrouter\"},"
+        "{\"id\":\"zeta\",\"object\":\"model\","
+        "\"created\":1700000000,\"owned_by\":\"airrouter\"}]}")),
+        1, "过滤/排序/转义/created 不对");
+    for (i = 0; i < 5; i++) md[i].enabled = 0; air.util.buf_reset(&out);
+    OT_CHK(openai_safe_models(&st, &out) == 0
+        && air.util.str_eq(air.util.buf_str(&out),
+                           S("{\"object\":\"list\",\"data\":[]}")),
+        2, "空列表");
+}
+test "限流：每用户 RPS / 全局 / inflight / 窗口重置" {
+    struct Limits lim = { 0 };
+    int slot = -1, held = -1; openai_rate_reset();
+    lim.per_user_rps = 2; lim.per_user_inflight = 2;
+    OT_CHK(openai_rate_enter(S("a@x"), 1000, &lim, &slot) == 0
+        && slot >= 0, 1, "第 1 次放行");
+    OT_CHK(openai_rate_enter(S("a@x"), 1001, &lim, &slot) == 0,
+        2, "第 2 次放行");
+    OT_CHK(openai_rate_enter(S("a@x"), 1002, &lim, &slot) == 1,
+        3, "第 3 次应 RPS 拒绝");
+    OT_CHK(openai_rate_enter(S("b@x"), 1002, &lim, &slot) == 0,
+        4, "另一个用户单独计数");
+    lim.per_user_inflight = 0;
+    OT_CHK(openai_rate_enter(S("a@x"), 2000, &lim, &slot) == 0,
+        5, "窗口过后重置");
+    openai_rate_reset(); lim.per_user_rps = 0; lim.per_user_inflight = 1;
+    OT_CHK(openai_rate_enter(S("a@x"), 10, &lim, &slot) == 0,
+        6, "inflight 第 1 个");
+    held = slot;
+    OT_CHK(openai_rate_enter(S("a@x"), 11, &lim, &slot) == 2,
+        7, "inflight 超限");
+    openai_rate_leave(held);
+    OT_CHK(openai_rate_enter(S("a@x"), 12, &lim, &slot) == 0,
+        8, "释放后应放行");
+    openai_rate_reset(); lim.per_user_inflight = 0; lim.global_rps = 1;
+    OT_CHK(openai_rate_enter(S("a@x"), 20, &lim, &slot) == 0,
+        9, "全局第 1 次");
+    OT_CHK(openai_rate_enter(S("b@x"), 21, &lim, &slot) == 1,
+        10, "全局超限");
+}
+test "用量累计与快照 JSON，以及选路 seed 的确定性" {
+    char buf[256] = { 0 };
+    int n = 0; u64 a = openai_seed(S("a@x"), 42);
+    u64 b = openai_seed(S("a@x"), 42); openai_stat_requests = 0;
+    openai_stat_prompt = 0; openai_stat_completion = 0;
+    openai_stat_total = 0; openai_account_request();
+    openai_account_usage(3, 4, 7); n = openai_usage_json(buf, (int)sizeof buf);
+    OT_CHK(n > 0 && n < (int)sizeof buf, 1, "快照长度");
+    OT_CHK(openai_contains_ieq((StrS){ buf, n }, S("\"requests\":1")),
+        2, "requests");
+    OT_CHK(openai_contains_ieq((StrS){ buf, n }, S("\"prompt_tokens\":3")),
+        3, "prompt_tokens");
+    OT_CHK(openai_contains_ieq((StrS){ buf, n },
+                               S("\"completion_tokens\":4")), 4, "completion");
+    OT_CHK(openai_contains_ieq((StrS){ buf, n }, S("\"total_tokens\":7")),
+        5, "total");
+    OT_CHK(openai_usage_json(buf, 8) == -1, 6, "小缓冲应失败");
+    OT_CHK(a == b && a != openai_seed(S("b@x"), 42)
+        && a != openai_seed(S("a@x"), 43), 7, "seed 稳定性");
+    openai_stat_requests = 0; openai_stat_prompt = 0;
+    openai_stat_completion = 0; openai_stat_total = 0;
 }
