@@ -34,39 +34,39 @@ struct WebAsset {
 
 static struct WebAsset web_tab[] = {
     { "/ui/vendor/bootstrap.min.css", 28,
-      "text/css; charset=utf-8", 23, 0, 0, 31 },
+      "text/css; charset=utf-8", 23, 0, 0, 232803 },
     { "/ui/vendor/bootstrap.bundle.min.js", 34,
-      "text/javascript; charset=utf-8", 30, 0, 1, 24 },
+      "text/javascript; charset=utf-8", 30, 0, 1, 80721 },
     { "/ui/", 4,
-      "text/html; charset=utf-8", 24, 1, 2, 62 },
+      "text/html; charset=utf-8", 24, 1, 2, 2146 },
     { "/ui/css/app.css", 15,
-      "text/css; charset=utf-8", 23, 1, 3, 17 },
+      "text/css; charset=utf-8", 23, 1, 3, 55485 },
     { "/ui/js/dom.js", 13,
-      "text/javascript; charset=utf-8", 30, 1, 4, 16 },
+      "text/javascript; charset=utf-8", 30, 1, 4, 48657 },
     { "/ui/js/api.js", 13,
-      "text/javascript; charset=utf-8", 30, 1, 5, 16 },
+      "text/javascript; charset=utf-8", 30, 1, 5, 38205 },
     { "/ui/js/app.js", 13,
-      "text/javascript; charset=utf-8", 30, 1, 6, 16 },
+      "text/javascript; charset=utf-8", 30, 1, 6, 24014 },
     { "/ui/css/user.css", 16,
-      "text/css; charset=utf-8", 23, 2, 7, 18 },
+      "text/css; charset=utf-8", 23, 4, 7, 9727 },
     { "/ui/css/playground.css", 22,
-      "text/css; charset=utf-8", 23, 3, 8, 24 },
+      "text/css; charset=utf-8", 23, 3, 8, 13190 },
     { "/ui/css/admin.css", 17,
-      "text/css; charset=utf-8", 23, 4, 9, 19 },
+      "text/css; charset=utf-8", 23, 2, 9, 6374 },
     { "/ui/css/explorer.css", 20,
-      "text/css; charset=utf-8", 23, 2, 10, 22 },
+      "text/css; charset=utf-8", 23, 4, 10, 18590 },
     { "/ui/js/views-auth.js", 20,
-      "text/javascript; charset=utf-8", 30, 3, 11, 23 },
+      "text/javascript; charset=utf-8", 30, 2, 11, 13702 },
     { "/ui/js/views-dashboard.js", 25,
-      "text/javascript; charset=utf-8", 30, 4, 12, 28 },
+      "text/javascript; charset=utf-8", 30, 3, 12, 31768 },
     { "/ui/js/views-user.js", 20,
-      "text/javascript; charset=utf-8", 30, 2, 13, 23 },
+      "text/javascript; charset=utf-8", 30, 4, 13, 39565 },
     { "/ui/js/views-playground.js", 26,
-      "text/javascript; charset=utf-8", 30, 3, 14, 29 },
+      "text/javascript; charset=utf-8", 30, 4, 14, 44344 },
     { "/ui/js/views-admin.js", 21,
-      "text/javascript; charset=utf-8", 30, 4, 15, 24 },
+      "text/javascript; charset=utf-8", 30, 2, 15, 119417 },
     { "/ui/js/views-explorer.js", 24,
-      "text/javascript; charset=utf-8", 30, 2, 16, 27 },
+      "text/javascript; charset=utf-8", 30, 3, 16, 86901 },
 };
 
 int web_assets_n(void)
@@ -99,16 +99,16 @@ static int web_chunk_count(int id)
     case 4: return air.web_asset_core.core_count(id);
     case 5: return air.web_asset_core.core_count(id);
     case 6: return air.web_asset_core.core_count(id);
-    case 7: return air.web_asset_views1.views1_count(id);
+    case 7: return air.web_asset_views3.views3_count(id);
     case 8: return air.web_asset_views2.views2_count(id);
-    case 9: return air.web_asset_views3.views3_count(id);
-    case 10: return air.web_asset_views1.views1_count(id);
-    case 11: return air.web_asset_views2.views2_count(id);
-    case 12: return air.web_asset_views3.views3_count(id);
-    case 13: return air.web_asset_views1.views1_count(id);
-    case 14: return air.web_asset_views2.views2_count(id);
-    case 15: return air.web_asset_views3.views3_count(id);
-    case 16: return air.web_asset_views1.views1_count(id);
+    case 9: return air.web_asset_views1.views1_count(id);
+    case 10: return air.web_asset_views3.views3_count(id);
+    case 11: return air.web_asset_views1.views1_count(id);
+    case 12: return air.web_asset_views2.views2_count(id);
+    case 13: return air.web_asset_views3.views3_count(id);
+    case 14: return air.web_asset_views3.views3_count(id);
+    case 15: return air.web_asset_views1.views1_count(id);
+    case 16: return air.web_asset_views2.views2_count(id);
     default: return 0;
     }
 }
@@ -123,16 +123,16 @@ static char[:] web_chunk(int id, int i)
     case 4: return air.web_asset_core.core_chunk(id, i);
     case 5: return air.web_asset_core.core_chunk(id, i);
     case 6: return air.web_asset_core.core_chunk(id, i);
-    case 7: return air.web_asset_views1.views1_chunk(id, i);
+    case 7: return air.web_asset_views3.views3_chunk(id, i);
     case 8: return air.web_asset_views2.views2_chunk(id, i);
-    case 9: return air.web_asset_views3.views3_chunk(id, i);
-    case 10: return air.web_asset_views1.views1_chunk(id, i);
-    case 11: return air.web_asset_views2.views2_chunk(id, i);
-    case 12: return air.web_asset_views3.views3_chunk(id, i);
-    case 13: return air.web_asset_views1.views1_chunk(id, i);
-    case 14: return air.web_asset_views2.views2_chunk(id, i);
-    case 15: return air.web_asset_views3.views3_chunk(id, i);
-    case 16: return air.web_asset_views1.views1_chunk(id, i);
+    case 9: return air.web_asset_views1.views1_chunk(id, i);
+    case 10: return air.web_asset_views3.views3_chunk(id, i);
+    case 11: return air.web_asset_views1.views1_chunk(id, i);
+    case 12: return air.web_asset_views2.views2_chunk(id, i);
+    case 13: return air.web_asset_views3.views3_chunk(id, i);
+    case 14: return air.web_asset_views3.views3_chunk(id, i);
+    case 15: return air.web_asset_views1.views1_chunk(id, i);
+    case 16: return air.web_asset_views2.views2_chunk(id, i);
     default: return (char[:]){ (char *)0, 0 };
     }
 }
