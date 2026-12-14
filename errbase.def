@@ -20,3 +20,5 @@ air.admin       0x610d
 air.mcp         0x610e
 air.cluster     0x610f
 air.app         0x6110
+# 0x6111 归 air.up_http（master 上已占），0x6112/0x6113 未用，这里接着往下排
+air.opreg       0x6112

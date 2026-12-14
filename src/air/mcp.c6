@@ -1,109 +1,683 @@
-/* air.mcp：MCP 协议、JSON-RPC、工具表、参数校验、两个 HTTP 入口。
+/* air.mcp：MCP 传输层 —— JSON-RPC 2.0 信封 + 四个元工具的分派。
  *
- * 依赖：air.admin（唯一写 State 的路径）、air.auth（鉴权/RBAC）、air.base、
- *       air.util（Buf/JSON 转义）、std.data.json（Arena DOM 解析参数）。
- * 不做：不直接改 State（一律走 admin）、不做 HTTP 报文解析（air.http）。
+ * 本模块只管协议：报文解析、id 原样回显、错误码（-32700/-32600/-32601/-32602）、
+ * initialize / ping / tools/list / tools/call 的路由，以及把结果包成
+ * result.content[0].text。**操作表的增删不在这里**——那是 air.opreg 的事（表 +
+ * 参数/出参 + 落到 air.admin 的实现），两个文件各自够不着 1200 行上限，也能各测
+ * 各的。
  *
- * 协议（DESIGN §6.2）：JSON-RPC 2.0 单请求、Content-Type: application/json；
- * 方法 initialize / notifications/* / tools/list / tools/call / ping。
- * 错误分层：协议错误走 JSON-RPC error；业务错误走 result.isError=true +
- * content[{type:"text",text:"<code>: <msg>"}]（agent 能读懂）。
+ * 四个元工具恒定（docs/MCP.md §1.1）：tools/list 永远回 api.version / api.list /
+ * api.describe / api.call，定义体积不随操作数增长（agent 的 context 成本恒定），
+ * 代价是渐进披露：先 list/describe 再 call。加一个 API 只是往 OPS 表加一行。
  *
- * 工具表见 docs/MCP.md；用户面 /mcp，超管面 /admin/mcp（§7.4 授权矩阵）。
+ * 错误分层（e2e 有硬断言）：坏报文 / 坏请求 / 未知方法 → JSON-RPC error；操作不
+ * 存在、args 类型不对 → -32602；只有「操作存在、但业务上查不到或被拒」才是
+ * result.isError=true，正文是 "CODE: msg"。
  *
- * M0：两个入口是桩，返回 -1 让 air.app 回 501；协议与工具表是 M8 的活
- * （TODO(M8)）。h_mcp / h_admin_mcp 定义在这里而不是 air.admin —— 入口属于
- * 协议层，admin 只导出变更函数（见 admin.c6 顶部注释）。
+ * 为什么不用 std.data.json：c6c 的工程级 `c6c test` 把一个工程的所有源码并成一个
+ * TU，air.base 的 `typedef char[:] Str` 先落地、std.text.str 的 `struct Str` 后
+ * 到，同名 → str.c6 整篇按切片编，直接编译失败。所以 JSON 只读用 air.opreg 的
+ * jsk_*（零分配、只给 span），写出用下面的 mw_*。
+ *
+ * 本模块的 test 块在 stock c6c 下会撞单进程 512 块上限（import 闭包里的 std /
+ * air.admin 先占坑），`make test` 会按模块逐个点名，别把「消失」当通过。
+ *
+ * M9：h_mcp / h_admin_mcp 仍是薄桩，用 air.http 接上后：读请求体 → mcp_dispatch
+ * → 按返回值写 200（有体）/ 204（通知）/ 400（-1）。本层入口是纯函数
+ * mcp_dispatch，测试直接打它，不碰网络。
  */
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
 module air.mcp;
-import air.admin;
-import air.auth;
 import air.base;
+import air.opreg;
 import air.util;
 import std.core.types;
 
+#ifndef S
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+#endif
 
 typedef char[:] Str;
 
-/* 槽号由 errbase.def 钉在 0x610e */
-enum Error {
-    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
-    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
-    EXPIRED = 10, STATE = 11
-};
-
-/* JSON-RPC 2.0 标准错误码（协议层，M8 用） */
+/* JSON-RPC 2.0 标准错误码（协议层；业务错误走 air.opreg 的 CODE 字符串） */
 enum RpcError {
-    RPC_PARSE = -32700,
-    RPC_INVALID_REQUEST = -32600,
-    RPC_METHOD_NOT_FOUND = -32601,
-    RPC_INVALID_PARAMS = -32602,
+    RPC_PARSE = -32700, RPC_INVALID_REQUEST = -32600,
+    RPC_METHOD_NOT_FOUND = -32601, RPC_INVALID_PARAMS = -32602,
     RPC_INTERNAL = -32603
 };
 
-/* 工具名是否属于超管面（只读工具 admin 也能调，写工具仅 superadmin，§7.4） */
-static int mcp_tool_is_admin(Str name)
-{
-    Str admin_only[3] = { S("admin.user."), S("admin.key."),
-                          S("admin.provider.") };
+/* 与 air.base 的 AIR_VERSION / air.opreg 的 OPREG_VERSION 同步：宏不跨 import，
+ * 只能各写一份 */
+#define MCP_VERSION "0.1.0"
+/* 转义用的栈缓冲与分块：控制面的字符串能有几 KB（api.list 一整页），不能整段塞
+ * 进栈缓冲；分块按字节切，转义逐字节做，切在 UTF-8 序列中间也不影响结果。 */
+#define MCP_ESC 2048
+#define MCP_CHUNK 256
 
-    if (air.util.str_prefix(name, admin_only[0]))
+/* ---- JSON 写出器 ---------------------------------------------------- */
+
+/* 为什么复制一份 air.opreg 的写出器：c6c 把「首参是结构体指针」的函数按方法编
+ * 符号名（area__模块__Struct_fn），跨模块调用时前缀取的是**调用方**的模块。工程
+ * 级 `c6c test` 把全部源码并成一个 TU 时，这里调 air.opreg.jb_put 会编成
+ * air__mcp__JBuf_jb_put，链接不上。复制这 30 行比在构建里特判便宜。
+ *
+ * 返回值统一是 bad 标记（c6c 的模块接口不导出 void 函数，调用方多半忽略）。
+ */
+struct Mw {
+    Buf *b;
+    int bad;
+};
+
+static int mw_putn(struct Mw *w, const char *p, int n)
+{
+    if (!w) return 1;
+    if (w->bad || n <= 0 || !p) return w->bad;
+    air.util.buf_put(w->b, p, n) catch e {
+        w->bad = 1;
         return 1;
-    if (air.util.str_prefix(name, admin_only[1]))
-        return 1;
-    if (air.util.str_prefix(name, admin_only[2]))
-        return 1;
+    };
+    return w->bad;
+}
+
+static int mw_put(struct Mw *w, Str s)
+{
+    return mw_putn(w, s.data, s.len);
+}
+
+static int mw_putc(struct Mw *w, int ch)
+{
+    char c = (char)(ch & 0xff);
+    return mw_putn(w, &c, 1);
+}
+
+/* 信封里的整数只有 id 的回退路径和几个计数，f-string 比手写 itoa 省事 */
+static int mw_puti(struct Mw *w, i64 v)
+{
+    return mw_put(w, air.opreg.jb_z2s(f"{v}"));
+}
+
+/* JSON 字符串（带引号）。转义规则复用 air.util.json_escape_into */
+static int mw_putj(struct Mw *w, Str s)
+{
+    char esc[MCP_ESC] = { 0 };
+    int i = 0;
+    mw_putc(w, '"');
+    while (i < s.len && (!w || !w->bad)) {
+        int chunk = s.len - i;
+        int n = 0;
+        if (chunk > MCP_CHUNK) chunk = MCP_CHUNK;
+        n = air.util.json_escape_into((Str){ s.data + i, chunk }, esc,
+                                      (int)sizeof esc);
+        if (n < 0) {
+            if (w) w->bad = 1;
+            break;
+        }
+        mw_putn(w, esc, n);
+        i += chunk;
+    }
+    mw_putc(w, '"');
+    return w ? w->bad : 1;
+}
+
+/* ---- JSON-RPC 信封 ------------------------------------------------- */
+
+/* id 原样回显：数字、字符串、null 都照抄原文（9007199254740993 不会变成 …992）；
+ * 缺 id 按协议回 null（通知不写响应，走不到这里）。 */
+static int!error mcp_emit_err(Buf *out, Str idraw, int code, Str msg)
+{
+    struct Mw w = { out, 0 };
+    mw_put(&w, S("{\"jsonrpc\":\"2.0\",\"id\":"));
+    mw_put(&w, idraw.len > 0 ? idraw : S("null"));
+    mw_put(&w, S(",\"error\":{\"code\":")); mw_puti(&w, code);
+    mw_put(&w, S(",\"message\":")); mw_putj(&w, msg);
+    mw_put(&w, S("}}"));
+    if (w.bad) return err(NOMEM, "mcp: out of memory");
     return 0;
 }
 
-/* POST /mcp：普通用户面（user.me / user.models / user.usage / user.key.*） */
+/* result 是常量 JSON（initialize / ping / tools/list）或操作表的输出 */
+static int!error mcp_emit_result(Buf *out, Str idraw, Str json)
+{
+    struct Mw w = { out, 0 };
+    mw_put(&w, S("{\"jsonrpc\":\"2.0\",\"id\":"));
+    mw_put(&w, idraw.len > 0 ? idraw : S("null"));
+    mw_put(&w, S(",\"result\":")); mw_put(&w, json);
+    mw_put(&w, S("}"));
+    if (w.bad) return err(NOMEM, "mcp: out of memory");
+    return 0;
+}
+
+/* tools/call 的 result：content[0].text 是紧凑 JSON，业务错误时是 "CODE: msg" */
+static int!error mcp_emit_content(Buf *out, Str idraw, Str text, int is_err)
+{
+    struct Mw w = { out, 0 };
+    mw_put(&w, S("{\"jsonrpc\":\"2.0\",\"id\":"));
+    mw_put(&w, idraw.len > 0 ? idraw : S("null"));
+    mw_put(&w, S(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":"));
+    mw_putj(&w, text);
+    mw_put(&w, is_err ? S("}],\"isError\":true}") : S("}],\"isError\":false}"));
+    if (w.bad) return err(NOMEM, "mcp: out of memory");
+    return 0;
+}
+
+/* ---- tools/call ---------------------------------------------------- */
+
+/* 业务错误正文 "CODE: msg"：写进临时 Buf，省掉定长拼接与截断 */
+static int!error mcp_biz_text(Buf *b, int code, Str msg)
+{
+    struct Mw w = { b, 0 };
+    mw_put(&w, air.opreg.op_code_name(code));
+    mw_put(&w, S(": "));
+    mw_put(&w, msg);
+    if (w.bad) return err(NOMEM, "mcp: out of memory");
+    return 0;
+}
+
+/* 1 = 成功已写，0 = 业务错误已写（isError:true），-1 = 协议错误（-32602） */
+static int!error mcp_tools_call(Buf *out, Str params, Str idraw,
+                                const Ident *id, int admin_side)
+{
+    char name[40] = { 0 };
+    Buf inner = { 0, 0, 0 };
+    Buf text = { 0, 0, 0 };
+    OpFail fl = { 0, 0, { 0 } };
+    Str nm = S("");
+    Str args = S("");
+    int n = 0;
+    int rc = 0;
+    if (params.len <= 0) return -1;
+    if ((n = air.opreg.jsk_str(params, S("name"), name, (int)sizeof name)) <= 0)
+        return -1;
+    nm = (Str){ name, n };
+    /* arguments 必须是对象（e2e 对这条也是 -32602） */
+    if (air.opreg.jsk_span(params, S("arguments"), &args)) {
+        if (args.len < 2 || args.data[0] != '{') return -1;
+    }
+    try air.util.buf_init(&inner, 0);
+    defer air.util.buf_free(&inner);
+    if (air.util.str_eq(nm, S("api.version")))
+        rc = air.opreg.opreg_version(&inner, id, admin_side);
+    else if (air.util.str_eq(nm, S("api.list")))
+        rc = air.opreg.opreg_list(&inner, args, id, admin_side);
+    else if (air.util.str_eq(nm, S("api.describe")))
+        rc = air.opreg.opreg_describe(&inner, args, id, admin_side, &fl);
+    else if (air.util.str_eq(nm, S("api.call")))
+        rc = air.opreg.opreg_call(&inner, args, id, admin_side, &fl);
+    else return -1;
+    if (rc == -1) return -1;
+    if (fl.code != 0) {
+        try air.util.buf_init(&text, 0);
+        defer air.util.buf_free(&text);
+        try mcp_biz_text(&text, fl.code, (Str){ fl.msg, fl.n });
+        try mcp_emit_content(out, idraw, air.util.buf_str(&text), 1);
+        return 0;
+    }
+    try mcp_emit_content(out, idraw, air.util.buf_str(&inner), 0);
+    return 1;
+}
+
+/* ---- 方法与常量 ---------------------------------------------------- */
+
+static Str MCP_INIT_RESULT = S(
+    "{\"protocolVersion\":\"2025-06-18\","
+    "\"capabilities\":{\"tools\":{\"listChanged\":false}},"
+    "\"serverInfo\":{\"name\":\"airouter\",\"version\":\"" MCP_VERSION "\"}}");
+
+/* tools/list 恒定的 4 个元工具：形状固定，所以只列定义、不引用 OPS——加操作不
+ * 需要动这里。 */
+static Str MCP_TOOLS_RESULT = S(
+    "{\"tools\":["
+    "{\"name\":\"api.version\","
+    "\"description\":\"服务与操作表版本：ops_total/ops_visible/state_version\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"api.list\","
+    "\"description\":\"列出当前身份可见的操作（不含 schema）\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{"
+    "\"query\":{\"type\":\"string\"},"
+    "\"namespace\":{\"type\":\"string\",\"enum\":[\"user\",\"admin\"]},"
+    "\"mutating\":{\"type\":\"boolean\"},"
+    "\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"}}}},"
+    "{\"name\":\"api.describe\","
+    "\"description\":\"取单个操作的完整定义与 input_schema\","
+    "\"inputSchema\":{\"type\":\"object\",\"required\":[\"op\"],"
+    "\"properties\":{\"op\":{\"type\":\"string\"}}}},"
+    "{\"name\":\"api.call\","
+    "\"description\":\"调用一个已 describe 的操作，args 即该操作的入参对象\","
+    "\"inputSchema\":{\"type\":\"object\",\"required\":[\"op\"],"
+    "\"properties\":{\"op\":{\"type\":\"string\"},"
+    "\"args\":{\"type\":\"object\"}}}}"
+    "]}");
+
+/* 1 = 有响应体已写；0 = 通知类（调用方回 204） */
+static int!error mcp_route(Str method, Str params, Str idraw, const Ident *id,
+                           int admin_side, Buf *out)
+{
+    int rc = 0;
+    if (air.util.str_prefix(method, S("notifications/"))) return 0;
+    if (air.util.str_eq(method, S("initialize"))) {
+        try mcp_emit_result(out, idraw, MCP_INIT_RESULT);
+        return 1;
+    }
+    if (air.util.str_eq(method, S("ping"))) {
+        try mcp_emit_result(out, idraw, S("{}"));
+        return 1;
+    }
+    if (air.util.str_eq(method, S("tools/list"))) {
+        try mcp_emit_result(out, idraw, MCP_TOOLS_RESULT);
+        return 1;
+    }
+    if (air.util.str_eq(method, S("tools/call"))) {
+        rc = try mcp_tools_call(out, params, idraw, id, admin_side);
+        if (rc == -1)
+            try mcp_emit_err(out, idraw, RPC_INVALID_PARAMS,
+                             S("unknown tool or bad params"));
+        return 1;
+    }
+    try mcp_emit_err(out, idraw, RPC_METHOD_NOT_FOUND, S("method not found"));
+    return 1;
+}
+
+/* 1 = 有响应体已写；0 = 通知类；-1 = 无法处理 */
+static int!error mcp_run(Str req, const Ident *id, int admin_side, Buf *out)
+{
+    char mb[48] = { 0 };
+    Str idraw = S("");
+    Str params = S("");
+    Str tmp = S("");
+    int n = 0;
+    if (!air.opreg.jsk_valid(req)) {
+        try mcp_emit_err(out, S(""), RPC_PARSE, S("parse error"));
+        return 1;
+    }
+    if (air.opreg.jsk_span(req, S("id"), &tmp)) idraw = tmp;
+    /* 这里兼做「顶层必须是对象」的检查：数组/标量取不到 jsonrpc，回 -32600 */
+    if ((n = air.opreg.jsk_str(req, S("jsonrpc"), mb, (int)sizeof mb)) <= 0
+        || !air.util.str_eq((Str){ mb, n }, S("2.0"))) {
+        try mcp_emit_err(out, idraw, RPC_INVALID_REQUEST,
+                         S("jsonrpc must be 2.0"));
+        return 1;
+    }
+    if ((n = air.opreg.jsk_str(req, S("method"), mb, (int)sizeof mb)) <= 0) {
+        try mcp_emit_err(out, idraw, RPC_INVALID_REQUEST, S("method required"));
+        return 1;
+    }
+    air.opreg.jsk_span(req, S("params"), &params);
+    /* 通知（无 id）不写响应：rc=0 让调用方回 204 */
+    if (idraw.len <= 0) return 0;
+    return (try mcp_route((Str){ mb, n }, params, idraw, id, admin_side != 0, out));
+}
+
+/* 控制面唯一入口（纯函数、不碰网络）：air.http 接上后由 h_mcp 调用。id 为 0 或
+ * out 为 0 属于调用方错误，直接 -1（400）；其余都有响应体。 */
+int mcp_dispatch(Str req, const Ident *id, int admin_side, Buf *out)
+{
+    if (!out || !id || !req.data || req.len <= 0) return -1;
+    return mcp_run(req, id, admin_side, out) catch e {
+        return -1;
+    };
+}
+
+/* POST /mcp：普通用户面（M9 用 air.http 接上：收请求体 → mcp_dispatch → 回包） */
 async int h_mcp(void *conn)
 {
-    if (!conn)
-        return -1;
+    if (!conn) return -1;
     return -1;
 }
 
-/* POST /admin/mcp：超管面（要求 role=superadmin 或 key 的 scopes 含 admin） */
+/* POST /admin/mcp：管理面（同上；角色门禁在 air.http/app 的入口处做） */
 async int h_admin_mcp(void *conn)
 {
-    if (!conn)
-        return -1;
+    if (!conn) return -1;
     return -1;
 }
 
-test "JSON-RPC 错误码符合 2.0 规范" {
-    if (RPC_METHOD_NOT_FOUND != -32601)
-        return err(1, "method not found");
-    if (RPC_INVALID_PARAMS != -32602)
-        return err(2, "invalid params");
-    if (RPC_PARSE != -32700)
-        return err(3, "parse error");
+/* ---- 测试 ---------------------------------------------------------- */
+
+/* 注意：c6c 的 import 是文本内联，**不同模块里同名的 static 会互相串**（后内联
+ * 的那份调用会绑到先内联的定义上），所以本文件的测试助手一律 mt_ 前缀。 */
+#ifndef CHK
+#define CHK(cond, n, msg) do { if (!(cond)) return err(n, msg); } while (0)
+#endif
+
+struct McpT {
+    Buf out;
+    /* 内层文本要放得下 api.list 的整页（25 行 × 约 130 字节），512 不够 */
+    char inner[4096];
+    char tb[160];
+    Str in;
+    Ident id;
+    int rc;
+};
+
+static struct McpT T;
+
+static void mt_begin(int role)
+{
+    if (!T.out.p) air.util.buf_init(&T.out, 0) catch e { return; };
+    else air.util.buf_reset(&T.out);
+    T.id.kind = IDENT_USER;
+    T.id.role = role;
+    T.id.email = S("t@example.com");
+    T.id.key_id = -1;
+    T.id.user_idx = -1;
+    T.in = S("");
+    T.rc = 0;
 }
 
-test "工具归属：admin.* 前缀属于超管面" {
-    if (!mcp_tool_is_admin(S("admin.user.create")))
-        return err(1, "admin.user.create");
-    if (!mcp_tool_is_admin(S("admin.provider.upsert")))
-        return err(2, "admin.provider.upsert");
-    if (mcp_tool_is_admin(S("user.me")))
-        return err(3, "user.me 不该被当成超管工具");
-    if (mcp_tool_is_admin(S("")))
-        return err(4, "空工具名");
+/* 发一次请求；rc==1 时 out 里是响应体 */
+static int!error mt_run(Str req, int side)
+{
+    /* 每个请求从空缓冲开始：同一块里连发几次时不能读到上一条响应 */
+    air.util.buf_reset(&T.out);
+    T.rc = mcp_dispatch(req, &T.id, side, &T.out);
+    return 0;
 }
 
-test "写操作只能走 air.admin：校验失败在 admin 侧返回错误" {
-    i64 uid = 0;
-    int rc = air.admin.admin_user_create(S(""), S("n"), S("password1"),
-                                         S("user"), 0, &uid) catch e {
-        return 0;
-    };
+/* 发一次 tools/call（arguments 是原始 JSON 文本） */
+static int!error mt_tc(Str tool, Str args, int side)
+{
+    Buf req = { 0, 0, 0 };
+    struct Mw w = { &req, 0 };
+    try air.util.buf_init(&req, 0);
+    defer air.util.buf_free(&req);
+    mw_put(&w, S("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":"));
+    mw_putj(&w, tool);
+    mw_put(&w, S(",\"arguments\":")); mw_put(&w, args);
+    mw_put(&w, S("}}"));
+    if (w.bad) return err(NOMEM, "req build");
+    return (try mt_run(air.util.buf_str(&req), side));
+}
 
-    if (rc != 0)
-        return err(1, "空 email 必须失败");
+static Str mt_body(void)
+{
+    return air.util.buf_str(&T.out);
+}
+
+/* 整个响应体里有没有这段子串（信封断言用；结构化断言走下面几个） */
+static int mt_has(Str needle)
+{
+    return air.util.str_find_from(mt_body(), needle, 0) >= 0;
+}
+
+/* JSON-RPC error.code；没有 error 回 0 */
+static int mt_err(void)
+{
+    Str e = S("");
+    i64 v = 0;
+    if (!air.opreg.jsk_span(mt_body(), S("error"), &e)) return 0;
+    return air.opreg.jsk_int(e, S("code"), &v) ? (int)v : -1;
+}
+
+static Str mt_result(void)
+{
+    Str r = S("");
+    air.opreg.jsk_span(mt_body(), S("result"), &r);
+    return r;
+}
+
+static int mt_iserr(void)
+{
+    i64 v = 0;
+    return air.opreg.jsk_int(mt_result(), S("isError"), &v) ? (int)v : 0;
+}
+
+/* content[0].text 解码进 T.inner；T.in 指向它（不校验是不是 JSON：业务错误的
+ * 正文是 "CODE: msg"） */
+static Str mt_text(void)
+{
+    Str con = S("");
+    Str c0 = S("");
+    int n = 0;
+    T.in = S("");
+    if (!air.opreg.jsk_span(mt_result(), S("content"), &con)) return S("");
+    if (!air.opreg.jsk_at(con, 0, &c0)) return S("");
+    n = air.opreg.jsk_str(c0, S("text"), T.inner, (int)sizeof T.inner);
+    if (n < 0) return S("");
+    T.in = (Str){ T.inner, n };
+    return T.in;
+}
+
+/* 解出内层 JSON 并校验（成功路径用） */
+static int!error mt_inner(void)
+{
+    if (mt_text().len <= 0) return err(1, "没有 content[0].text");
+    if (!air.opreg.jsk_valid(T.in)) return err(2, "内层文本不是合法 JSON");
+    return 0;
+}
+
+/* 内层顶层 key 的字符串值（解码进 T.tb） */
+static Str mt_get(char *key)
+{
+    int n = air.opreg.jsk_str(T.in, air.opreg.jb_z2s(key), T.tb,
+                              (int)sizeof T.tb);
+    return n < 0 ? S("") : (Str){ T.tb, n };
+}
+
+static int mt_num(char *key, int want)
+{
+    i64 v = 0;
+    if (!air.opreg.jsk_int(T.in, air.opreg.jb_z2s(key), &v)) return 0;
+    return (int)v == want;
+}
+
+/* 内层顶层数组的元素个数 */
+static int mt_cnt(char *key)
+{
+    Str a = S("");
+    if (!air.opreg.jsk_span(T.in, air.opreg.jb_z2s(key), &a)) return -1;
+    return air.opreg.jsk_at(a, -1, 0);
+}
+
+/* 内层 ops[i] 里某个字段的字符串值（用 T.tb，一行里别调两次） */
+static Str mt_row(int i, char *key)
+{
+    Str a = S("");
+    Str r = S("");
+    int n = 0;
+    if (!air.opreg.jsk_span(T.in, S("ops"), &a)) return S("");
+    if (!air.opreg.jsk_at(a, i, &r)) return S("");
+    n = air.opreg.jsk_str(r, air.opreg.jb_z2s(key), T.tb, (int)sizeof T.tb);
+    return n < 0 ? S("") : (Str){ T.tb, n };
+}
+
+/* 内层顶层 key 的原始 span（input_schema 这种嵌套结构用） */
+static Str mt_span(Str key)
+{
+    Str v = S("");
+    air.opreg.jsk_span(T.in, key, &v);
+    return v;
+}
+
+test "initialize：protocolVersion / capabilities / serverInfo / 信封" {
+    mt_begin(ROLE_USER);
+    try mt_run(S("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"), 0);
+    CHK(T.rc == 1, 1, "initialize 应该有响应体");
+    CHK(mt_has(S("\"jsonrpc\":\"2.0\",\"id\":1,")), 2, "信封与 id 要原样");
+    CHK(mt_has(S("\"protocolVersion\":\"2025-06-18\"")), 3, "协议版本");
+    CHK(mt_has(S("\"serverInfo\":{\"name\":\"airouter\"")), 4, "serverInfo");
+    CHK(mt_has(S("\"listChanged\":false")), 5, "listChanged 必须是 false");
+}
+
+test "ping 回 {}，通知回 0 且不写体" {
+    mt_begin(ROLE_USER);
+    try mt_run(S("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"), 0);
+    CHK(T.rc == 1 && mt_has(S("\"result\":{}")), 1, "ping 应回空对象");
+    air.util.buf_reset(&T.out);
+    T.rc = mcp_dispatch(S("{\"jsonrpc\":\"2.0\",\"method\":"
+                          "\"notifications/initialized\"}"), &T.id, 0, &T.out);
+    CHK(T.rc == 0, 2, "通知回 0（调用方回 204）");
+    CHK(T.out.len == 0, 3, "通知不该写 body");
+}
+
+test "协议错误：坏 JSON / 缺 method / 错 jsonrpc / 未知方法" {
+    mt_begin(ROLE_ADMIN);
+    try mt_run(S("{\"jsonrpc\":"), 1);
+    CHK(mt_err() == RPC_PARSE, 1, "坏 JSON 该回 -32700");
+    try mt_run(S("{\"jsonrpc\":\"2.0\",\"id\":1}"), 1);
+    CHK(mt_err() == RPC_INVALID_REQUEST, 2, "缺 method 该回 -32600");
+    try mt_run(S("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}"), 1);
+    CHK(mt_err() == RPC_INVALID_REQUEST, 3, "jsonrpc 版本该回 -32600");
+    try mt_run(S("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\"}"), 1);
+    CHK(mt_err() == RPC_METHOD_NOT_FOUND, 4, "未知方法该回 -32601");
+    try mt_run(S("[]"), 1);
+    CHK(mt_err() == RPC_INVALID_REQUEST, 5, "顶层不是对象该回 -32600");
+}
+
+test "id 原样回显：数字 / 字符串 / null / 大整数" {
+    mt_begin(ROLE_USER);
+    try mt_run(S("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}"), 0);
+    CHK(mt_has(S("\"id\":7,")), 1, "数字 id");
+    try mt_run(S("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"ping\"}"), 0);
+    CHK(mt_has(S("\"id\":\"abc\",")), 2, "字符串 id");
+    try mt_run(S("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}"), 0);
+    CHK(mt_has(S("\"id\":null,")), 3, "null id");
+    try mt_run(S("{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,"
+                 "\"method\":\"ping\"}"), 0);
+    CHK(mt_has(S("\"id\":9007199254740993,")), 4, "大整数按原文回显");
+}
+
+test "tools/list：恰好 4 个元工具，api.call 有 op/args schema" {
+    Str ti = S("");
+    mt_begin(ROLE_SUPERADMIN);
+    try mt_run(S("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"), 1);
+    CHK(T.rc == 1, 1, "tools/list 应该有响应体");
+    air.opreg.jsk_span(mt_result(), S("tools"), &ti);
+    CHK(air.opreg.jsk_at(ti, -1, 0) == 4, 2, "恰好 4 个工具");
+    CHK(mt_has(S("\"name\":\"api.version\"")), 3, "缺 api.version");
+    CHK(mt_has(S("\"name\":\"api.list\"")), 4, "缺 api.list");
+    CHK(mt_has(S("\"name\":\"api.describe\"")), 5, "缺 api.describe");
+    CHK(mt_has(S("\"name\":\"api.call\"")), 6, "缺 api.call");
+    CHK(mt_has(S("\"properties\":{\"op\":{\"type\":\"string\"},"
+                "\"args\":{\"type\":\"object\"}}")), 7, "api.call schema");
+}
+
+/* e2e 的硬边界：未知工具 / 未知 op / args 类型不对都是 -32602，不是 isError */
+test "tools/call：未知工具 / arguments 非对象 / 未知 op 都是 -32602" {
+    mt_begin(ROLE_SUPERADMIN);
+    try mt_tc(S("nope"), S("{}"), 1);
+    CHK(mt_err() == RPC_INVALID_PARAMS, 1, "未知工具该回 -32602");
+    try mt_tc(S("api.call"), S("[]"), 1);
+    CHK(mt_err() == RPC_INVALID_PARAMS, 2, "arguments 非对象该回 -32602");
+    try mt_tc(S("api.call"), S("{\"op\":\"nope.nope\",\"args\":{}}"), 1);
+    CHK(mt_err() == RPC_INVALID_PARAMS, 3, "未知 op 该回 -32602");
+    CHK(mt_iserr() == 0, 4, "未知 op 不能是 isError");
+}
+
+test "api.call：越权是 isError + DENIED；成功时结果在 content[0].text" {
+    mt_begin(ROLE_USER);
+    try mt_tc(S("api.call"), S("{\"op\":\"admin.user.create\",\"args\":{}}"), 1);
+    CHK(T.rc == 1 && mt_iserr() == 1, 1, "越权必须是 isError");
+    CHK(air.util.str_prefix(mt_text(), S("DENIED")), 2, "正文以 DENIED 开头");
+    try mt_tc(S("api.call"), S("{\"op\":\"user.me\",\"args\":{}}"), 0);
+    CHK(mt_iserr() == 0, 3, "user.me 应该成功");
+    if ((try mt_inner()) != 0) return err(4, "内层文本不是合法 JSON");
+    CHK(air.util.str_eq(mt_get("op"), S("user.me")), 5, "内层回 op");
+}
+
+test "api.version：ops_total 恒定、ops_visible 随角色与端点" {
+    mt_begin(ROLE_USER);
+    try mt_tc(S("api.version"), S("{}"), 0);
+    if ((try mt_inner()) != 0) return err(1, "api.version 输出不是合法 JSON");
+    CHK(mt_num("ops_total", 31), 2, "ops_total 是整张表");
+    CHK(mt_num("ops_visible", 6), 3, "user 在用户面只见 6 个 user.*");
+    try mt_tc(S("api.version"), S("{}"), 1);
+    if ((try mt_inner()) != 0) return err(4, "api.version 输出不是合法 JSON");
+    CHK(mt_num("ops_visible", 0), 5, "user 在管理面看不到任何操作");
+    mt_begin(ROLE_ADMIN);
+    try mt_tc(S("api.version"), S("{}"), 1);
+    if ((try mt_inner()) != 0) return err(6, "api.version 输出不是合法 JSON");
+    CHK(mt_num("ops_visible", 17), 7, "admin 看不到 superadmin 的写操作");
+    mt_begin(ROLE_SUPERADMIN);
+    try mt_tc(S("api.version"), S("{}"), 1);
+    if ((try mt_inner()) != 0) return err(8, "api.version 输出不是合法 JSON");
+    CHK(mt_num("ops_visible", 25), 9, "superadmin 看得到全部 admin.*");
+}
+
+test "api.list：limit/offset/has_more 与 query/namespace/mutating 过滤" {
+    mt_begin(ROLE_SUPERADMIN);
+    try mt_tc(S("api.list"), S("{\"limit\":2}"), 1);
+    if ((try mt_inner()) != 0) return err(1, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 25), 2, "total 是过滤后的总数，与 limit 无关");
+    CHK(mt_cnt("ops") == 2, 3, "limit=2 只该回 2 行");
+    CHK(mt_num("has_more", 1), 4, "还有剩余时 has_more=true");
+    try mt_tc(S("api.list"), S("{\"limit\":0}"), 1);
+    if ((try mt_inner()) != 0) return err(5, "api.list 输出不是合法 JSON");
+    CHK(mt_cnt("ops") == 1, 6, "limit 下限夹到 1");
+    try mt_tc(S("api.list"), S("{\"query\":\"bind\"}"), 1);
+    if ((try mt_inner()) != 0) return err(7, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 2), 8, "bind 只匹配 admin.bind/admin.unbind");
+    CHK(air.util.str_eq(mt_row(0, "op"), S("admin.bind")), 9, "首行是 bind");
+    try mt_tc(S("api.list"), S("{\"query\":\"BIND\"}"), 1);
+    if ((try mt_inner()) != 0) return err(10, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 2), 11, "query 大小写不敏感");
+    try mt_tc(S("api.list"), S("{\"namespace\":\"user\"}"), 0);
+    if ((try mt_inner()) != 0) return err(12, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 6), 13, "user 命名空间共 6 个");
+    try mt_tc(S("api.list"), S("{\"namespace\":\"nope\"}"), 0);
+    if ((try mt_inner()) != 0) return err(14, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 0), 15, "未知 namespace 过滤掉全部");
+    try mt_tc(S("api.list"), S("{\"mutating\":true}"), 1);
+    if ((try mt_inner()) != 0) return err(16, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 14), 17, "管理面写操作 14 个");
+}
+
+test "可见性：端点对 + 角色两道门" {
+    mt_begin(ROLE_USER);
+    try mt_tc(S("api.list"), S("{\"query\":\"user.create\"}"), 1);
+    if ((try mt_inner()) != 0) return err(1, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 0), 2, "user 在管理面看不到管理操作");
+    mt_begin(ROLE_ADMIN);
+    try mt_tc(S("api.list"), S("{\"query\":\"user.create\"}"), 1);
+    if ((try mt_inner()) != 0) return err(3, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 1), 4, "admin 看得到 admin.user.create");
+    try mt_tc(S("api.list"), S("{\"query\":\"provider.upsert\"}"), 1);
+    if ((try mt_inner()) != 0) return err(5, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 0), 6, "admin 看不到 superadmin 的写操作");
+    try mt_tc(S("api.list"), S("{\"query\":\"user.\"}"), 0);
+    if ((try mt_inner()) != 0) return err(7, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 6), 8, "admin 在用户面什么都看不到");
+    mt_begin(ROLE_SUPERADMIN);
+    try mt_tc(S("api.list"), S("{\"query\":\"provider.upsert\"}"), 1);
+    if ((try mt_inner()) != 0) return err(9, "api.list 输出不是合法 JSON");
+    CHK(mt_num("total", 1), 10, "superadmin 看得到 provider.upsert");
+}
+
+test "api.describe：形状齐全；未知/缺 op/不可见都回 NOTFOUND" {
+    Str in = S("");
+    Str ps = S("");
+    Str arr = S("");
+    mt_begin(ROLE_SUPERADMIN);
+    try mt_tc(S("api.describe"), S("{\"op\":\"admin.bind\"}"), 1);
+    CHK(mt_iserr() == 0, 1, "describe 应该成功");
+    if ((try mt_inner()) != 0) return err(2, "describe 输出不是合法 JSON");
+    CHK(air.util.str_eq(mt_get("op"), S("admin.bind")), 3, "op 要回原样");
+    CHK(air.util.str_eq(mt_get("scope"), S("superadmin")), 4, "scope");
+    CHK(mt_num("mutating", 1), 5, "mutating 应是 true");
+    in = mt_span(S("input_schema"));
+    CHK(in.len > 2, 6, "缺 input_schema");
+    CHK(air.opreg.jsk_str(in, S("type"), T.tb, (int)sizeof T.tb) == 6
+        && air.util.str_eq((Str){ T.tb, 6 }, S("object")), 7, "schema.type");
+    air.opreg.jsk_span(in, S("required"), &arr);
+    CHK(air.opreg.jsk_at(arr, -1, 0) == 2, 8, "bind 有 2 个必填");
+    air.opreg.jsk_span(in, S("properties"), &ps);
+    CHK(air.opreg.jsk_span(ps, S("model"), &arr), 9, "缺 model");
+    mt_begin(ROLE_ADMIN);
+    try mt_tc(S("api.describe"), S("{\"op\":\"admin.provider.upsert\"}"), 1);
+    CHK(mt_iserr() == 1, 10, "不可见操作是业务错误");
+    CHK(mt_has(S("\"isError\":true")), 11, "不可见是 isError");
+    try mt_tc(S("api.describe"), S("{\"op\":\"nope.nope\"}"), 1);
+    CHK(mt_iserr() == 1 && mt_has(S("NOTFOUND")), 12, "未知操作回 NOTFOUND");
+    try mt_tc(S("api.describe"), S("{}"), 1);
+    CHK(mt_iserr() == 1 && mt_has(S("NOTFOUND")), 13, "缺 op 回 NOTFOUND");
+}
+
+test "mcp_dispatch：空请求 / 空身份 / 空 out 回 -1（调用方回 400）" {
+    Ident id = { 0 };
+    mt_begin(ROLE_USER);
+    id.kind = IDENT_USER;
+    id.role = ROLE_USER;
+    CHK(mcp_dispatch(S(""), &id, 0, &T.out) == -1, 1, "空请求");
+    CHK(mcp_dispatch(S("{}"), 0, 0, &T.out) == -1, 2, "没有身份");
+    CHK(mcp_dispatch(S("{}"), &id, 0, 0) == -1, 3, "没有 out");
+    CHK(mcp_dispatch(S("{}"), &id, 0, &T.out) == 1, 4, "缺 jsonrpc 要有响应");
 }
