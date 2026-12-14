@@ -430,3 +430,32 @@ sub-047+sub-045）；**在飞** admin(M8a) / 多 worker(sub-038+048) / up_http(s
 - **排查技巧**：`make lint` 的 1200 行上限是真约束，合并两个都改 `opreg.c6` 的分支会
   溢出（master 1200 + sub-045 读侧 ops），需在合并后裁行；跨模块调 `static` 函数在
   单 TU `-test` 里能过、CTU `c6c build` 会链到 0（up_http 教训）。
+
+## 18. 2026-12-15 第四轮（e2e 全绿 + 发现 await 临时子任务泄漏）
+
+- **e2e `PASS 19 / FAIL 0 / SKIP 0`**（sub-052 合并后）：新增 `--role NAME`
+  （默认 `leader`，env `AIR_ROLE`，`--help` 列出）、`/healthz` 带
+  `role/version/node_id/state_version/draining`、`/version` 带 `role`；
+  SIGTERM/SIGINT 优雅排空（socketpair 自唤醒 + `sigaction`，空闲时 0.007s 退出码 0；
+  慢上游在飞请求期间 `/readyz` 503 且新数据请求 503 `draining`，请求完成后再退）；
+  每 5s 原子写 `<dir>/files/nodes/<node_id>.json` 心跳，退出时删除。
+  cfg.c6 压到 1194 行、cluster.c6 正好 1200 行。
+- **发现每请求 43 KB 泄漏（编译器 bug，sub-053 修）**：
+  `await f(...)`（对 async 调用的**直接 await**，不是 `task t = f(); await t;`）
+  在 c6c 的 await lowering 里**不生成 `__c6_co_destroy`**，临时子任务块永不回收。
+  最小复现 `async int mid(int x){ int y = await leaf(x); return y; }` 的 `--emit-c`
+  产物里只有 `__c6_co_new2`/`__c6_co_launch2` 调用、零 destroy 调用。
+  真进程后果：airouter release `hey -z 1s -c 64 /healthz` → VmRSS 2.4 MB → 658 MB，
+  单 worker 只有 5.4k rps；chat 路径涨到 1.2 GB、bench ratio 0.09。
+  命名句柄（`task t = ...`）有 `task_defer_push` 作用域清理，不受影响；
+  修法：await 操作数为直接调用表达式且结果标量/void 时，在 wait+load val 后补
+  `__c6_co_destroy(av)`（agg 返回值保守不 destroy，避免悬空地址）。
+- **c6c build 缓存键已含 rt.c6 内容哈希**（c6 仓 `93be675`，sub-051）：换运行时
+  不再复用旧 `.o`。实测：默认 rt 43 compiled → 再跑 0 compiled/43 cached → 换成
+  改 1 字节的 rt 43 compiled → 换回默认 43 compiled；pm-tests 88/0、run-tests
+  139/0 + 78/2/0。
+- **性能风险提示**（M10c 要面对）：除泄漏外，热路径 `await` 嵌套过深
+  （app_handle → app_dispatch → handler → http_reply_json → http_reply → hc_write_all）
+  每层都建子任务；bench 目标 `proxy/direct ≥ 0.95`（direct 是零分配预生成响应的
+  fake_upstream，c=64 约 73k rps）目前差得远，需要泄漏修复后实测再决定优化
+  （减少热路径 await 层数 / 直写快路径 / 多 worker 对比口径）。
