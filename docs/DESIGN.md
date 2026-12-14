@@ -532,8 +532,9 @@ async int h_web(void *conn);         /* GET-only；未知/越界 404；POST → 
    web_assets_load(id, &buf, &len)：启动期 base64 + gzip 解压，malloc 只在启动期 */
 ```
 
-- 生成物 `src/air/web_assets.c6`、`src/air/web_asset_{boot,core,views}.c6`
-  由 `scripts/gen_web_assets.py` 从 `web/` 生成，**禁止手改**；改前端后跑
+- 生成物 `src/air/web_assets.c6`、`src/air/web_asset_{boot,core,views1,views2,views3}.c6`
+  由 `scripts/gen_web_assets.py` 从 `web/` 生成（views 按行数均衡拆 3 个模块，
+  保证每个生成文件 ≤1200 行），**禁止手改**；改前端后跑
   `make web-assets`（`--check` 对应 `make web-assets-check`）；
 - `air.app` 新增 `APP_RT_WEB` 路由：`/`、`/ui`、`/ui/*` 为 GET-only，
   排空期间仍可访问；不新增 REST 管理端点，前端只调用现有 MCP 与数据面
@@ -918,9 +919,10 @@ K8s：Deployment（3+ 副本，`/readyz` 探针）、Service、Ingress 终止 TL
    （`make toolchain` 错配即失败），切换编译器/`rt.c6` 时模块缓存按内容哈希
    自动失效重编。C99 后端的 async 帧缺口已由 c6c 提交 `7099dcb` 补齐，
    所以 `make release-c99` 与 `make release` 用**同一对工具链**；默认交付
-   与性能门禁仍走 native（约 5,363,848 字节、缓存热构建约 0.55 s），C99
-   路径（约 454 s、5,512,664 字节）作备用/对照。两种产物都是
-   静态 ELF；`tests/e2e.py` 共 20 项用例（含 Web 控制台 `web-ui`）。
+   与性能门禁仍走 native（Web 控制台合入后约 5,724,896 字节、缓存热构建约
+   0.5 s），C99 路径（约 454 s、5,512,664 字节，为 Web 控制台合入前基线）作
+   备用/对照。两种产物都是静态 ELF；`tests/e2e.py` 共 21 项用例（含 Web 控制台
+   `web-ui` 与 `web-ui-browser`）。
 10. **性能口径与高并发 CPU 上限**：真实 RTT 门禁的精确判据是
     `proxy_rps / direct_rps >= 0.95`（4v4 假上游默认阻塞延迟、c=64/128/256、
     L=5/10 ms、全部 200；实测 ratio 0.9986–1.0064，PASS）。loopback CPU

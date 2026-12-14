@@ -135,7 +135,7 @@ C6 的强项是**语言级**的：错误传播、清理、容器、协程、模�
 
 Web 控制台：前端源文件在 `web/`（`index.html`、`css/`、`js/`、`vendor/`，
 Bootstrap 5.3.3 内嵌，无 CDN）；`scripts/gen_web_assets.py` 从 `web/` 生成
-`src/air/web_assets.c6` 与 `src/air/web_asset_{boot,core,views}.c6`。
+`src/air/web_assets.c6` 与 `src/air/web_asset_{boot,core,views1,views2,views3}.c6`。
 **这些生成物禁止手改**，改 `web/` 后运行 `make web-assets`（`make test` 用
 `make web-assets-check` 校验一致）。`web/` 前端文件不受 C6 lint 的行数/函数
 限制，但必须保持无内联脚本与内联事件处理器（`index.html` 的 CSP 为
@@ -251,8 +251,8 @@ v1 运行时，**不许**用来构建或跑性能数字。Makefile 已把这对�
 worker 是 `workers + 3` 个线程，不随连接数涨）。
 
 **release 默认 native 0.7.0 + `-O2`**：交付与性能门禁走 `make release`
-（`c6c build --release`，仍静态 ELF，产物 **5,363,848 字节**，缓存热构建约
-0.55 s）。C99 后端在 0.7.0 + v2 这一对下**已支持任务帧 async**，
+（`c6c build --release`，仍静态 ELF，Web 控制台合入后产物 **5,724,896 字节**，
+缓存热构建约 0.5 s）。C99 后端在 0.7.0 + v2 这一对下**已支持任务帧 async**，
 `make release-c99`（同一套 `C6C` / `C6C_RT`，经 `scripts/build_c99.sh` 调
 `gcc -O2 -static`）可作 native 之外的备用/对照路径（构建约 454 s、
 产物 5,512,664 字节）。性能门禁仍一律在 `make release` 产物上测。

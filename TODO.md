@@ -524,7 +524,8 @@ sub-047+sub-045）；**在飞** admin(M8a) / 多 worker(sub-038+048) / up_http(s
   - 入口 `GET /`、`/ui`、`/ui/` → 同一份 `index.html`；静态资源 `/ui/css/*`、
     `/ui/js/*`、`/ui/vendor/*`（17 项，Bootstrap 5.3.3 vendored，无 CDN）；
   - 后端只新增静态资源路由与启动期解压（`air.web` + 生成物 `air.web_assets` /
-    `air.web_asset_{boot,core,views}`），**不新增 REST 管理端点**：控制台是
+    `air.web_asset_{boot,core,views1,views2,views3}`；views 资源按行数均衡自动
+    拆成 3 个数据模块以守住单文件 ≤1200 行），**不新增 REST 管理端点**：控制台是
     现有 MCP（`/mcp`、`/admin/mcp`）与数据面（`/auth/login`、`/v1/*`、探针）的
     浏览器客户端，权限/审计/错误语义与 MCP 一致；
   - 科技风深色主题；覆盖登录、总览、Playground（chat / responses / 流式）、
@@ -537,8 +538,11 @@ sub-047+sub-045）；**在飞** admin(M8a) / 多 worker(sub-038+048) / up_http(s
   - 资源管线：`web/` 源文件 → `scripts/gen_web_assets.py`（gzip -9 + base64，
     `--check` 只比对）→ 提交生成物；`make debug` / `make release` 自动生成/
     校验，`make test` 先跑 `make web-assets-check`；
-  - 测试与验收（以实际运行结果为准）：`make lint`、`make check`、`make test`
-    （`air.web` ≥3 个 test 块 + `app` 路由/方法门测试）、`make debug`、
-    `make release`、`make web-assets-check`、`make e2e`（新增 `web-ui` 用例，
-    e2e 共 20 项）；可选浏览器冒烟：headless Chromium 打开 `/ui/` 确认登录页
-    渲染且无 JS 致命错误。
+  - 测试与验收（已实测通过）：`make lint`（29 文件）、`make check`、`make test`
+    （28 模块 / 工程级 385 test / 0 failure；`air.web` 80 test + `app` 路由/
+    方法门测试）、`make debug`、`make release`（5,724,896 字节）、
+    `make web-assets-check`、`make e2e`（**21 项全过**，含 `web-ui` 与
+    `web-ui-browser`）；另用 headless Chromium + CDP 做了深度浏览器冒烟：
+    登录、15 个视图渲染、新建 Key 一次性 secret、Playground 流式对话、
+    Explorer 执行 `user.me`、新建用户、限额表单全部通过，无 console error /
+    JS 异常 / 网络失败。

@@ -29,8 +29,8 @@ API 见 [docs/API.md](docs/API.md)，Web 控制台见 [docs/WEB.md](docs/WEB.md)
   优雅排空（SIGTERM → readyz 503 → 在飞完成/grace 退出）、心跳与节点视图、
   file/Redis 共享 Store、State 快照热重载、月度成本配额近似；
 - 上游 TLS 1.3（ChaCha20-Poly1305）+ 可选 `pin_sha256`（签名验证限制见
-  DESIGN §13）；测试：模块单测（`make test`）+ 20 项端到端 e2e（`make e2e`，
-  含 Web 控制台 `web-ui` 用例）。
+  DESIGN §13）；测试：模块单测（`make test`）+ 21 项端到端 e2e（`make e2e`，
+  含 Web 控制台 `web-ui` / `web-ui-browser` 用例）。
 
 ## 快速开始
 
@@ -41,7 +41,7 @@ make toolchain                     # 必须打印 TOOLCHAIN: ok c6c 0.7.0 + rt v
 make debug                         # c6c build → build/airouter（原生后端，静态 ELF）
 make release                       # native + -O2 → build/airouter-release（默认交付）
 make test                          # lint + 逐模块 -test（并行）+ web-assets-check
-make e2e                           # 真进程端到端 20 项（含 web-ui）
+make e2e                           # 真进程端到端 21 项（含 web-ui / web-ui-browser）
 make web-assets                    # 改 web/ 后重新生成内嵌资源（生成物已提交）
 make web-assets-check              # 只校验生成物与 web/ 一致，不写文件
 make release-c99                   # C99 后端 + gcc -static（备用/对照）
@@ -149,28 +149,30 @@ metrics）。科技风深色主题，Bootstrap 5.3.3 与全部前端资源内嵌
 `make test` 的逐模块并行是安全的：`c6c -test <file>` 是当编译器用，不读工程
 清单、不拿工程锁。
 
-实测（44 核，`JOBS=16`，当前 21 个模块 + main）：
+实测（44 核，`JOBS=16`，当前 28 个模块 + main）：
 
 | 命令 | 耗时 | 说明 |
 | --- | --- | --- |
 | `make toolchain` | < 0.1 s | `TOOLCHAIN: ok c6c 0.7.0 + rt v2 (epoll)` |
-| `make lint` | 0.1 s | 22 个 `.c6` 文件硬指标全过 |
-| `make debug`（清缓存首编） | 约 0.5 s | 43 个模块，16 并发 |
+| `make lint` | 0.1 s | 29 个 `.c6` 文件硬指标全过 |
+| `make debug`（清缓存首编） | 约 0.5 s | 53 个模块（含 std），16 并发 |
 | `make check` | 约 2 s | 前端检查 |
-| `make test` / `scripts/test_parallel.sh` | 约 5.6 s（并行段） | 21 个模块，0 失败 |
-| `make release` | 约 0.55 s（缓存热） | native 静态 ELF，**5,363,848 字节** |
-| `make release-c99` | 约 454 s | C99 单 TU 退路 `gcc -O2 -c`，**5,512,664 字节** |
-| `make e2e` | 约 1 s | `tests/e2e.py` **20 项**（含 `web-ui`） |
+| `make test` / `scripts/test_parallel.sh` | 约 5.9 s（并行段） | 28 个模块，0 失败（工程级 385 test） |
+| `make release` | 约 0.5 s（缓存热） | native 静态 ELF，**5,724,896 字节**（含内嵌 Web 资源） |
+| `make release-c99` | 约 454 s | C99 单 TU 退路 `gcc -O2 -c`，**5,512,664 字节**（Web 控制台合入前基线，未重跑） |
+| `make e2e` | 约 2 s | `tests/e2e.py` **21 项**（含 `web-ui` / `web-ui-browser`），0 失败 |
 | `make link-audit` | 0.03 s | 两个产物都静态、无 NEEDED/INTERP |
 
-注：上表为 Web 控制台合入前的实测基线；合入后新增 `air.web` / `air.web_assets`
-与 3 个生成资源模块及内嵌静态资源，产物体积、lint 文件数与测试计数请以实际
-运行输出为准（`make web-assets-check` 校验生成物一致）。
+注：Web 控制台合入后新增 `air.web` / `air.web_assets` 与 5 个生成资源模块
+（`web_asset_{boot,core,views1,views2,views3}`，共 17 个内嵌资源），native
+release 体积由 5,363,848 增至 5,724,896 字节；C99 备用路径数字未重跑，仍为
+合入前基线。
 
 C99 路径慢在 `gcc -O2`：c6c 的 C 后端把整个程序（含它自带的 libc）发射成**一个**
 大 C 文件，这一段只能整个编，所以第二段的并行度在这里退化成 1（单 TU 退路）。
-相同工具链（0.7.0 + v2）下 native release 产物 **5,363,848 字节**，C99
-release 产物 **5,512,664 字节**；默认交付与性能门禁仍走 native。
+相同工具链（0.7.0 + v2）下 native release 产物 **5,724,896 字节**（Web 控制台
+合入前为 5,363,848 字节），C99 release 产物 **5,512,664 字节**；默认交付与
+性能门禁仍走 native。
 
 ## 常用目标
 
@@ -186,7 +188,7 @@ release 产物 **5,512,664 字节**；默认交付与性能门禁仍走 native�
 | `make release-c99` | `scripts/build_c99.sh`：C99 后端 `--emit-c` → `gcc -O2 -static -pthread`，备用/对照，写同一个 `build/airouter-release` |
 | `make release-native` | 与 `make release` 等价（保留旧名字） |
 | `make link-audit` | 审计两个产物的静态性与 `NEEDED`/`INTERP` |
-| `make e2e` | `tests/e2e.py`：起真进程 + 假上游打 HTTP，20 项（版本/探针/登录/MCP/chat/流式/故障转移/负例/双节点/Web UI） |
+| `make e2e` | `tests/e2e.py`：起真进程 + 假上游打 HTTP，21 项（版本/探针/登录/MCP/chat/流式/故障转移/负例/双节点/Web UI 静态与浏览器 DOM） |
 | `make bench` | `bench/run_bench.sh`：默认 `--spawn-fake --direct-only` 自测直连真实输出；给 `BENCH_TARGET` 做真实 RTT ratio≥0.95 门禁（可覆盖 `BENCH_DIRECT`/`BENCH_KEY`/`BENCH_C`/`BENCH_ROUNDS` 等） |
 | `make package` | `c6c package`，按 `c6c.yaml` 的 `pkg_*` 出 tgz |
 | `make install` | 先 `link-audit`，再 `c6c install`（装到 `pkg/` 暂存树，不碰 `/usr`） |
@@ -201,7 +203,7 @@ async 帧在两个后端都支持：
 
 - **native（默认）= `make debug` / `make release`**：c6c 自己发射 x86-64 机器码
   并静态链接自带运行时；debug 带 DWARF 适合日常迭代，release 加 `-O2`、产物
-  约 5.36 MB，是交付与性能门禁的路径。
+  约 5.72 MB（含内嵌 Web 控制台资源），是交付与性能门禁的路径。
 - **C99（备用/对照）= `make release-c99`**：先 `c6c --emit-c` 得到可移植 C，再用
   `gcc -O2 -static -pthread` 链接；产物能被普通工具链审阅、复现、重新优化，
   但构建约 454 s、产物约 5.51 MB。两者都写 `build/airouter-release`，
@@ -224,7 +226,7 @@ web/                  Web 控制台前端源文件：index.html、css/、js/、v
 scripts/lint.py       硬指标检查
 scripts/gen_web_assets.py  web/ → src/air/web_asset_*.c6 / web_assets.c6 生成器（gzip+base64，--check）
 scripts/build_c99.sh  C99 后端的 release-c99 配方（三级降级 + 静态性自检）
-tests/e2e.py          端到端 20 项（含 web-ui）：起进程 + 假上游 → HTTP → 干净退出
+tests/e2e.py          端到端 21 项（含 web-ui / web-ui-browser）：起进程 + 假上游 → HTTP → 干净退出
 tests/fake_upstream.py 正确性/故障注入假上游（与 bench 吞吐靶子分开）
 bench/fake_upstream.c6 吞吐靶子（keep-alive + 预生成响应，支持 --latency-ms）
 bench/run_bench.sh    基准 runner（direct/proxy、ratio 门禁、非 200 拒绝）
@@ -258,7 +260,7 @@ src/air/mcp.c6        MCP JSON-RPC 与元工具（/mcp、/admin/mcp）
 src/air/cluster.c6    多 worker、心跳、指标、排空、监听
 src/air/web.c6        Web 控制台静态资源路由（/、/ui/*）与启动期解压
 src/air/web_assets.c6 生成物：内嵌资源表与解压加载器（勿手改）
-src/air/web_asset_*.c6 生成物：boot/core/views 三组压缩资源数据（勿手改）
+src/air/web_asset_*.c6 生成物：boot/core/views1-3 五组压缩资源数据（勿手改）
 src/air/app.c6        组装根：连接循环 + 路由 switch
 ```
 
