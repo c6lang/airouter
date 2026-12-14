@@ -326,15 +326,15 @@ static int up_dns_lookup(UpPool *p, const char *host, int port,
 
 /* base_url 只取 host:port；路径拼接是 air.openai 的事（DESIGN §4）。
  * 1 / 0 坏 / -1 https（刻意留给 M6b）。 */
-static int up_parse_url(Str url, char *host, int hostcap, int *port)
+static int up_parse_url(StrS url, char *host, int hostcap, int *port)
 {
     int hs = 7, he = 7, pe = 0, p = UP_DEF_PORT;
 
     if (!url.data || !host || hostcap < 2 || !port) return 0;
     if (url.len >= 8
-        && air.util.str_ieq((Str){ url.data, 8 }, S("https://"))) return -1;
+        && air.util.str_ieq((StrS){ url.data, 8 }, S("https://"))) return -1;
     if (url.len < 7
-        || !air.util.str_ieq((Str){ url.data, 7 }, S("http://"))) return 0;
+        || !air.util.str_ieq((StrS){ url.data, 7 }, S("http://"))) return 0;
     while (he < url.len && url.data[he] != '/' && url.data[he] != ':') he++;
     if (he - hs <= 0 || he - hs >= hostcap) return 0;
     memcpy(host, url.data + hs, (usize)(he - hs));
@@ -343,7 +343,7 @@ static int up_parse_url(Str url, char *host, int hostcap, int *port)
         int ok = 0;
 
         for (pe = he + 1; pe < url.len && url.data[pe] != '/'; pe++) {}
-        p = (int)air.util.str_to_i64((Str){ url.data + he + 1,
+        p = (int)air.util.str_to_i64((StrS){ url.data + he + 1,
                                             pe - he - 1 }, &ok);
         if (!ok || p <= 0 || p > 65535) return 0;
     }
@@ -490,7 +490,7 @@ static async int up_write_all(void *u)
     return 0;
 }
 
-async int up_send(void *u, Str method, Str path, Str headers, Str body)
+async int up_send(void *u, StrS method, StrS path, StrS headers, StrS body)
 {
     UpConn *c = (UpConn *)u;
     i64 now = 0;
@@ -828,7 +828,7 @@ static int up_test_read(void *u, char *dst, int cap)
     return __c6_co_wait(t) != 0 ? -1 : t->val;
 }
 
-static int up_test_write(void *u, Str m, Str p, Str hd, Str b)
+static int up_test_write(void *u, StrS m, StrS p, StrS hd, StrS b)
 {
     task t = up_send(u, m, p, hd, b);
 
@@ -991,7 +991,7 @@ test "up_connect：https / 坏 URL / 空 State / 坏下标都失败" {
     void *u = (void *)1;
 
     pv[0].enabled = 1;
-    pv[0].base_url = (Str){ url, (int)strlen(url) };
+    pv[0].base_url = (StrS){ url, (int)strlen(url) };
     st.provs = pv;
     st.nprovs = 1;
     up_connect(sr, 0, &u) catch e {

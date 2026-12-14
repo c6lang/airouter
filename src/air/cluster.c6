@@ -28,7 +28,7 @@ import std.core.types;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x610f */
 enum Error {

@@ -13,6 +13,8 @@
 | `--listen ADDR` | `AIR_LISTEN` | `0.0.0.0:8787` | 监听地址（IPv4/IPv6 字面量或 `localhost`） |
 | `--workers N` | `AIR_WORKERS` | `min(cpu,8)`，上限 16 | 事件循环线程数；每线程一个 `SO_REUSEPORT` 监听 |
 | `--backlog N` | `AIR_BACKLOG` | `1024` | `listen(2)` backlog |
+| `--max-conns N` | `AIR_MAX_CONNS` | `10000` | 进程级并发连接上限（16..1000000）；同时决定定时器槽数（取 `min(max_conns, fd预算/2)`）。与 State 里 per-provider 的同名字段无关 |
+| `--nofile N` | `AIR_NOFILE` | `0`＝自动 | fd 软限目标；`0` 时按 `max_conns*2+256`（下限 4096）折算，启动期 `setrlimit` 抬软限（受硬限约束），抬不到只告警不退出 |
 | `--no-reuseport` | `AIR_NO_REUSEPORT` | 开 | 关掉 `SO_REUSEPORT`（调试单监听时用） |
 | `--store file\|redis` | `AIR_STORE` | `file` | 共享状态后端 |
 | `--dir PATH` | `AIR_DIR` | `/var/lib/airouter`（容器内 `/data`） | 文件后端目录 |

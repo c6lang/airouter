@@ -29,7 +29,7 @@ import std.core.types;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x610c */
 enum Error {
@@ -39,7 +39,7 @@ enum Error {
 };
 
 /* 状态码 -> OpenAI 的 error.type（M7 拼 body 用；网关错误也走这套形状） */
-static Str openai_error_type(int status)
+static StrS openai_error_type(int status)
 {
     switch (status) {
     case 400:
@@ -62,11 +62,11 @@ static Str openai_error_type(int status)
 }
 
 /* base_url 是否以 /v1 结尾（DESIGN §4：是就原样拼，否则补 /v1） */
-static int openai_has_v1(Str base_url)
+static int openai_has_v1(StrS base_url)
 {
     if (base_url.len < 3 || !base_url.data)
         return 0;
-    if (!air.util.str_eq((Str){ base_url.data + base_url.len - 3, 3 }, S("/v1")))
+    if (!air.util.str_eq((StrS){ base_url.data + base_url.len - 3, 3 }, S("/v1")))
         return 0;
     /* "/v1/" 结尾也算带了版本段 */
     if (base_url.len == 3)

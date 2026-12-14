@@ -62,6 +62,15 @@
 #define ECONNABORTED 103
 #endif
 
+/* 协程原语（`await c6_io` / `__c6_co_run`）由编译器后端连同自带运行时提供；
+ * C99 后端只在**入口 TU** 里发它们的声明，所以单文件发射时得自己声明一份
+ * （scripts/rt_abi.h 就是同一份垫片，给模块级 TU 用）。原生后端把它们当内建，
+ * 重复声明是同一原型，无害。值口径同 docs/reference/grammar.md：读 1 / 写 2。 */
+int c6_io(int fd, int ev);
+long __c6_co_run(void);
+#define C6_CO_EV_READ 1
+#define C6_CO_EV_WRITE 2
+
 /* ---- 常量 ---- */
 
 #define FU_IN_MAX      8192     /* 每连接输入缓冲：请求头 + 小 body */

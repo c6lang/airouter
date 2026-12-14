@@ -252,19 +252,29 @@ monitor 验收后才合并（worker 从不跑 git）。
 | 标签 | 范围 | 文件（互不重叠） | 状态 |
 |---|---|---|---|
 | `[sub-001]` | M0 骨架 + 双后端构建 + 并行编译 | Makefile、c6c.yaml、scripts/、src/air/*（桩） | ✅ 已合并 |
-| `[sub-002]` | M1a base / cfg | src/air/base.c6、cfg.c6 | ✅ 已合并（31+90 test） |
-| `[sub-003]` | M1b util（strmap/JSON 快扫/日志） | src/air/util.c6 | ✅ 已合并（50 test） |
+| `[sub-002]` | M1a base / cfg | src/air/base.c6、cfg.c6 | ✅ 已合并（31+90；sub-016 扩到 35+112） |
+| `[sub-003]` | M1b util（strmap/JSON 快扫/日志） | src/air/util.c6 | ✅ 已合并（50 test，1200 行顶格） |
 | `[sub-004]` | M2b store / store_redis | src/air/store.c6、store_redis.c6 | ✅ 已合并（272+100 test） |
 | `[sub-005]` | M10a 基准（第一版） | bench/ | ❌ 已丢弃（qwen 1.5h 只留 13 行 README） |
-| `[sub-006]` | M2a state / state_json | src/air/state.c6、state_json.c6 | 🚧 进行中 |
+| `[sub-006]` | M2a state / state_json | src/air/state.c6、state_json.c6 | ⏸ 门禁绿（17 模块 0 失败）但**依赖对 `std/data/json.c6` 的非法补丁**（已回滚，见 §14）；待 `Str→StrS` 改名后改造适配再并 |
 | `[sub-007]` | M5 http 解析/写出 | src/air/http.c6 | ✅ 已合并（104 test，1200 行顶格） |
-| `[sub-008]` | M9a timer 超时线程 | src/air/timer.c6 | ✅ 已合并（98 test） |
-| `[sub-009]` | M8b MCP 协议 + 操作注册表 | src/air/mcp.c6 | 🚧 进行中 |
+| `[sub-008]` | M9a timer 超时线程 | src/air/timer.c6 | ✅ 已合并（98 test；sub-016 扩为 111） |
+| `[sub-009]` | M8b MCP 协议 + 操作注册表 | src/air/mcp.c6、opreg.c6 | ✅ 已合并（31 操作，4 元工具恒定） |
 | `[sub-010]` | M10b e2e 框架 + python 假上游 | tests/ | ❌ 已丢弃（qwen 单并发被占，1h 零产出） |
-| `[sub-012]` | M6a up 上游 HTTP 客户端 + 连接池（明文） | src/air/up.c6 | 🚧 进行中 |
-| `[sub-013]` | M6b 异步 TLS（新模块 air.tlsa） | src/air/tlsa.c6、c6c.yaml、errbase.def | 🚧 进行中 |
-| `[sub-014]` | M10b e2e 框架 + python 假上游（重派） | tests/e2e.py、tests/fake_upstream.py | 🚧 进行中（默认模型） |
-| `[sub-015]` | M10a 基准（重派）：C6 吞吐靶子 + hey 脚本 | bench/ | 🚧 进行中（默认 profile = deepseek-v4.1-flash） |
+| `[sub-011]` | ds-flash 供应商配置 | ~/.dsh/settings.yaml | ✅ 已写入（重启后生效） |
+| `[sub-012]` | M6a up 上游 HTTP 客户端 + 连接池（明文） | src/air/up.c6、up_http.c6 | ✅ 已合并（418+10 test） |
+| `[sub-013]` | M6b 异步 TLS（新模块 air.tlsa） | src/air/tlsa.c6、tlsa_rec.c6 | 🚧 续派为 sub-019 |
+| `[sub-014]` | M10b e2e 框架 + python 假上游（重派） | tests/e2e.py、fake_upstream.py | ✅ 已合并（PASS 4 / SKIP 15） |
+| `[sub-015]` | M10a 基准（重派）：C6 吞吐靶子 + hey 脚本 | bench/ | ✅ 已合并（fake_upstream 1102 行 + run_bench.sh） |
+| `[sub-016]` | M9c 规模参数：fd 上限 / timer 容量 / 连接预算 | base/cfg/timer/main.c6 | ✅ 已合并（cfg 112 / timer 111 / base 35） |
+| `[sub-017]` | release 路径 epoll 验证 + bench 双后端可编 | bench/fake_upstream.c6、README | ✅ 已合并（归因：装了 v1 运行时） |
+| `[sub-018]` | 修 c6c 原生后端协程 | /home/winger/c6 | ✅ 只读验收：**根因是编译器/运行时版本配对**，未改工具链 |
+| `[sub-019]` | M6b TLS 收尾（握手已通） | src/air/tlsa.c6、tlsa_rec.c6 | 🚧 进行中 |
+| `[sub-020]` | 每连接缓冲降到 2 KiB + 头部按需增长 | src/air/http.c6、up.c6、up_http.c6 | 🚧 进行中 |
+| `[sub-021]` | 工程类型 `Str` → `StrS`（拆全局命名冲突） | src/air/*.c6、main.c6 | 🚧 进行中 |
+| `[sub-022]` | 钉死工具链 0.7.0 + v2 运行时 + `make toolchain` | Makefile、scripts/、docs/BENCH.md | 🚧 进行中 |
+| `[sub-023]` | timer 测试隔离（6 条顺序耦合失败）+ 0.7.0 注册表上限 | src/air/timer.c6 | 🚧 进行中 |
+| `[sub-024]` | 调研：c6c 0.7.0 C99 后端 async 缺口 | 只读 /home/winger/c6 | 🚧 进行中 |
 
 依赖链（下一批派工顺序）：`sub-006` → M3(auth)/M4(reg)/M6(up) 并行 →
 M8a(admin，需 M3) → M7(openai，需 M5+M6+M4) → M9b(cluster/app 接线) → M10c(门禁)。
@@ -286,3 +296,32 @@ M8a(admin，需 M3) → M7(openai，需 M5+M6+M4) → M9b(cluster/app 接线) �
 - `ds-flash` worker profile 未在**运行期**注册（运行期只认 `self` / `qwen4-35b`），
   改 `~/.dsh/settings.yaml` 要重启才生效；monitor 模式不能写非文档文件，
   配置补丁见 docs/CONFIG.md 之外的会话记录 / 由 build 模式落地。
+
+## 14. 本轮新增结论（2026-12-14）
+
+1. **每协程一线程的根因 = 工具链装错版本**，不是编译器代码 bug：
+   - `~/.local/lib/c6/rt.c6`（180519B，11-30）= **v1**（`CLONE_THREAD` 每协程一线程 +
+     futex 令牌 + poll）；PATH 的 `c6c` 是 **0.6.7**，配 v1。
+   - `/home/winger/c6/c6c/lib/rt.c6`（214430B，12-07）= **v2**（单线程 epoll 状态机）；
+     只能配 `/home/winger/c6/c6c/build/c6c`（**0.7.0**，12-09）：0.6.7 配 v2 链接报
+     `未定义的符号 '__c6_co_publish'`；0.7.0 配 v1 也会错配。
+   - 实测（同一份 `bench/fake_upstream.c6`）：v1 空载 5 → 64 连接 **69 线程**，
+     hey c=8/64/256 = 63k/20k/**1.4k**；v2 空载 2 → 64 连接 **2 线程**，
+     c=8/64/256 = 71k/**74k**/59k。
+   - **不能**把 v2 覆盖进 `~/.local/lib/c6/rt.c6`（会弄坏 0.6.7）。工程里钉死：
+     `C6C=/home/winger/c6/c6c/build/c6c` + `C6C_RT=/home/winger/c6/c6c/lib/rt.c6`。
+2. **`-test` 512 截断导致 timer 的用例从来没被项目级跑过**：0.6.7 `c6c test` 打
+   `512 test(s), 0 failure(s)` = 截断；0.7.0 会跑到 `air.timer` 里 6 条**顺序耦合**的
+   失败（前序用例在全局 deadline 表留了残留 fd）。逐模块跑 111/0 全过。
+   → 测试块必须自己 `tmr_test_reset()`（sub-023）。
+3. **C99 后端与 async 的关系（release 的硬约束）**：
+   - **0.7.0 的 C99 后端不支持 async**：最小文件即报
+     `async 帧在任务里，该后端未实现；请用 native x64`（`c6c/src/parse_toplevel.c6:290`）。
+   - 0.6.7 的 C99 后端能发射 async 代码，但运行时是 v1（高并发塌方），且不能换 v2。
+   - 结论：`make release` 改为 **native 0.7.0 -O2**（仍是静态 ELF）；原 C99 流程
+     保留为 `release-c99` 仅供对照；是否补上 0.7.0 C99 的 async 帧见 sub-024 调研。
+4. **`Str` 与 `std.text.str` 的 `struct Str` 撞名**（已写进 AGENTS §0.2.11）：
+   import 是文本包含、声明向后泄漏；工程切片别名改成 `StrS`。踩坑三次：
+   `std/net/tlsrec`、`std/net/quictls`、`std/data/json`。后者有 worker 直接把
+   `std/data/json.c6` 改成切片版，但那份补丁在 c6 仓库里连 `json.c6` 自己都编不过，
+   已回滚（`git checkout -- std/data/json.c6`，回归 82/0）。
