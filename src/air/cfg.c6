@@ -1,17 +1,25 @@
 /* air.cfg：启动配置（env 缺省 + argv 覆盖）。
  *
- * 依赖：air.base（Str）、air.util.str_to_i64、<stdlib.h> 的 getenv。
- * 不做：不读 State、不碰 Store/网络、不做业务校验。
+ * 依赖：air.base（Str）、air.util.str_to_i64 / str_eq / str_ieq、<stdlib.h>
+ *       的 getenv、<unistd.h> 的 getpid、<sys/utsname.h> 的 uname（取
+ *       hostname 当 node-id 前缀）。
+ * 不做：不读 State、不碰 Store/网络、不做 DNS 解析、不校验邮箱口令语义；
+ *       --listen 只做 host:port 的**语法**检查（IPv4/IPv6 字面量、域名、空
+ *       host 都放过），能不能连上是运行期的事。
  *
- * M0：默认值 + 本项目验收用到的开关已经能用（--listen/--workers/--store/
- * --dir/--state-file/--redis/--node-id/--log-level/--admin-email/
- * --admin-password/--version/--help/--check）。完整 env 矩阵与 i64 范围
- * 校验是 M1 的活（TODO(M1)）。Str 字段指向 argv 或静态字面量，
- * 生命周期 = 进程，不需要释放。
+ * 优先级：argv > env > 内置默认值（docs/CONFIG.md §1）。做法是「默认值 →
+ * env → argv」顺序覆盖，argv 天然压过 env，不需要额外的「谁设过」标记。
+ *
+ * 生命周期：Str 字段全都指向 argv、environ 或本文件的静态缓冲，本模块不
+ * 分配堆内存、也不释放任何东西。state_file / node_id 的默认值是拼出来的，
+ * 只能落在 static 缓冲里 —— 所以 cfg_parse 只支持进程内调用一次（main 是
+ * 唯一调用方）；第二次调用会覆盖第一次留下的视图。
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/utsname.h>
 
 module air.cfg;
 import air.base;
@@ -19,6 +27,11 @@ import air.util;
 import std.core.types;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+/* 宏不跨 import 稳定传递，给个同值兜底（值与 src/air/base.c6 一致） */
+#ifndef AIR_VERSION
+#define AIR_VERSION "0.1.0"
+#endif
 
 typedef char[:] Str;
 
@@ -52,6 +65,52 @@ struct Cfg {
     int check_only;
 };
 
+/* ---- 边界（docs/CONFIG.md §1/§2） ---- */
+
+#define CFG_OPTS        16      /* 参数表容量，必须等于 cfg_bind 的条目数 */
+#define CFG_PATH_MAX    1024    /* state_file / node_id 拼接缓冲 */
+#define CFG_MSG_MAX     160     /* 带参数原文的错误消息 */
+
+#define CFG_WORKERS_MAX   16
+#define CFG_BACKLOG_MAX   65535         /* listen(2) 的 socklen 上界 */
+#define CFG_REDIS_DB_MAX  15
+#define CFG_BODY_MIN      1024ll
+#define CFG_BODY_MAX      268435456ll   /* 256 MiB，CONFIG §2.2 上界 */
+#define CFG_MS_MIN        100ll
+/* 轮询/落盘间隔 CONFIG 没钉边界，取 100ms..1h：比这更密是忙等，更疏是
+ * 已经算「配置改了要重启」的场景。 */
+#define CFG_MS_MAX        3600000ll
+
+/* air.util.str_to_i64 把结果压成 int（截断会让 4294967296 变成 0 混过范围
+ * 检查）。本表所有数值参数的上界都 ≤ 268435456（9 位），所以「10 位以上一律
+ * 判非法」既能挡住截断陷阱，又不用另写一份 i64 溢出检查。 */
+#define CFG_NUM_DIGITS    9
+
+enum CfgKind {
+    CFG_STR = 0,
+    CFG_INT = 1,
+    CFG_I64 = 2
+};
+
+struct CfgOpt {
+    char *name;     /* argv 里写 --name（不含前缀） */
+    char *env;      /* 对应的 env 名 */
+    int kind;       /* CfgKind */
+    void *dst;      /* 指向 Cfg 的字段 */
+    i64 lo;
+    i64 hi;
+    char *msg;      /* 解析失败/越界时的消息，必须带参数名 */
+};
+
+/* state_file 的默认值 = <dir>/state.json；node_id 的默认值 = <host>-<pid>。
+ * Str 是视图，本模块不拥有堆内存，拼出来的值只能放静态缓冲。 */
+static char cfg_state_path[CFG_PATH_MAX];
+static char cfg_node_buf[CFG_PATH_MAX];
+
+/* 未知参数/缺值的消息要带原文，而 err() 只收 char*，只能借静态缓冲。
+ * 一次解析最多报一个错，所以单块缓冲够用。 */
+static char cfg_msgbuf[CFG_MSG_MAX];
+
 /* argv / env 的 C 串 -> Str（长度只算一次，之后零分配） */
 static Str cfg_s(const char *z)
 {
@@ -60,309 +119,948 @@ static Str cfg_s(const char *z)
     return (Str){ (char *)z, (int)strlen(z) };
 }
 
-static void cfg_env_str(const char *name, Str *dst)
+/* 十进制整数：可选 +/- 加数字。成功 1 并写 *out。 */
+static int cfg_num(Str v, i64 *out)
 {
-    const char *v = getenv(name);
+    int start = 0;
+    int digits = 0;
+    int ok = 0;
+    int i = 0;
+    i64 n = 0;
 
-    if (v && v[0])
-        *dst = cfg_s(v);
+    if (v.len <= 0 || !v.data)
+        return 0;
+    start = (v.data[0] == '+' || v.data[0] == '-') ? 1 : 0;
+    for (i = start; i < v.len; i++) {
+        if (v.data[i] < '0' || v.data[i] > '9')
+            return 0;
+        digits++;
+    }
+    if (digits <= 0 || digits > CFG_NUM_DIGITS)
+        return 0;
+    n = (i64)air.util.str_to_i64(v, &ok);
+    if (!ok)
+        return 0;
+    *out = n;
+    return 1;
 }
 
-static void cfg_env_int(const char *name, int *dst)
+/* 往参数表里写一行；返回下一格下标。dst 用 void* 是为了让同一个表同时装
+ * Str / int / i64 三种字段，读回时按 kind 强转。 */
+static int cfg_opt(struct CfgOpt *t, int i, char *name, char *env, int kind,
+                   void *dst, i64 lo, i64 hi, char *msg)
 {
-    const char *v = getenv(name);
-    int ok = 0;
-    int n = 0;
+    t[i].name = name;
+    t[i].env = env;
+    t[i].kind = kind;
+    t[i].dst = dst;
+    t[i].lo = lo;
+    t[i].hi = hi;
+    t[i].msg = msg;
+    return i + 1;
+}
 
-    if (!v || !v[0])
-        return;
-    n = air.util.str_to_i64(cfg_s(v), &ok);
-    if (ok)
-        *dst = n;
+/* 参数表：argv 与 env 走同一份，省得两边各写一遍名字/默认/边界。
+ * CFG_STR 的 lo 是「是否要求非空」（0 允许空串，1 不允许）。 */
+static int cfg_bind(struct CfgOpt *t, Cfg *c)
+{
+    int i = 0;
+
+    i = cfg_opt(t, i, (char *)"listen", (char *)"AIR_LISTEN", CFG_STR,
+                &c->listen, 1, 0, (char *)"--listen 需要 host:port");
+    i = cfg_opt(t, i, (char *)"workers", (char *)"AIR_WORKERS", CFG_INT,
+                &c->workers, 0, CFG_WORKERS_MAX,
+                (char *)"--workers 需要 0..16 的整数（0 = auto）");
+    i = cfg_opt(t, i, (char *)"backlog", (char *)"AIR_BACKLOG", CFG_INT,
+                &c->backlog, 1, CFG_BACKLOG_MAX,
+                (char *)"--backlog 需要 1..65535 的整数");
+    i = cfg_opt(t, i, (char *)"store", (char *)"AIR_STORE", CFG_STR,
+                &c->store_kind, 1, 0, (char *)"--store 只能是 file 或 redis");
+    i = cfg_opt(t, i, (char *)"dir", (char *)"AIR_DIR", CFG_STR, &c->dir,
+                1, 0, (char *)"--dir 不能为空");
+    i = cfg_opt(t, i, (char *)"state-file", (char *)"AIR_STATE_FILE", CFG_STR,
+                &c->state_file, 1, 0, (char *)"--state-file 不能为空");
+    i = cfg_opt(t, i, (char *)"redis", (char *)"AIR_REDIS", CFG_STR,
+                &c->redis_addr, 1, 0, (char *)"--redis 需要 host:port");
+    i = cfg_opt(t, i, (char *)"redis-pass", (char *)"AIR_REDIS_PASS", CFG_STR,
+                &c->redis_pass, 0, 0, (char *)"--redis-pass 的值不合法");
+    i = cfg_opt(t, i, (char *)"redis-db", (char *)"AIR_REDIS_DB", CFG_INT,
+                &c->redis_db, 0, CFG_REDIS_DB_MAX,
+                (char *)"--redis-db 需要 0..15 的整数");
+    i = cfg_opt(t, i, (char *)"node-id", (char *)"AIR_NODE_ID", CFG_STR,
+                &c->node_id, 1, 0, (char *)"--node-id 不能为空");
+    i = cfg_opt(t, i, (char *)"log-level", (char *)"AIR_LOG_LEVEL", CFG_STR,
+                &c->log_level, 1, 0,
+                (char *)"--log-level 只能是 error/warn/info/debug");
+    i = cfg_opt(t, i, (char *)"max-request-bytes", (char *)"AIR_MAX_REQUEST_BYTES",
+                CFG_I64, &c->max_request_bytes, CFG_BODY_MIN, CFG_BODY_MAX,
+                (char *)"--max-request-bytes 需要 1024..268435456");
+    i = cfg_opt(t, i, (char *)"state-poll-ms", (char *)"AIR_STATE_POLL_MS",
+                CFG_I64, &c->state_poll_ms, CFG_MS_MIN, CFG_MS_MAX,
+                (char *)"--state-poll-ms 需要 100..3600000");
+    i = cfg_opt(t, i, (char *)"usage-flush-ms", (char *)"AIR_USAGE_FLUSH_MS",
+                CFG_I64, &c->usage_flush_ms, CFG_MS_MIN, CFG_MS_MAX,
+                (char *)"--usage-flush-ms 需要 100..3600000");
+    i = cfg_opt(t, i, (char *)"admin-email", (char *)"AIR_BOOT_EMAIL", CFG_STR,
+                &c->boot_email, 1, 0, (char *)"--admin-email 不能为空");
+    i = cfg_opt(t, i, (char *)"admin-password", (char *)"AIR_BOOT_PWD",
+                CFG_STR, &c->boot_password, 0, 0,
+                (char *)"--admin-password 的值不合法");
+    return i;
 }
 
 static void cfg_defaults(Cfg *c)
 {
     c->listen = S("0.0.0.0:8787");
-    c->workers = 0;
-    c->backlog = 512;
+    c->workers = 0;           /* 0 = auto：cluster 取 min(cpu,8)，上限 16 */
+    c->backlog = 1024;
     c->reuseport = 1;
     c->store_kind = S("file");
-    c->dir = S(".");
-    c->state_file = S("");
+    c->dir = S("/var/lib/airouter");
+    c->state_file = S("");    /* 由 cfg_finish 补成 <dir>/state.json */
     c->redis_addr = S("127.0.0.1:6379");
     c->redis_pass = S("");
     c->redis_db = 0;
-    c->node_id = S("");
+    c->node_id = S("");       /* 由 cfg_finish 补成 <host>-<pid> */
     c->log_level = S("info");
     c->max_request_bytes = 16777216ll;
     c->state_poll_ms = 2000ll;
     c->usage_flush_ms = 10000ll;
-    c->boot_email = S("");
-    c->boot_password = S("");
+    c->boot_email = S("admin@local");
+    c->boot_password = S(""); /* 空 = 引导时随机生成并只打印一次 */
     c->show_help = 0;
     c->show_version = 0;
     c->check_only = 0;
-    cfg_env_str("AIR_LISTEN", &c->listen);
-    cfg_env_str("AIR_STORE", &c->store_kind);
-    cfg_env_str("AIR_DIR", &c->dir);
-    cfg_env_str("AIR_REDIS", &c->redis_addr);
-    cfg_env_str("AIR_NODE_ID", &c->node_id);
-    cfg_env_str("AIR_LOG_LEVEL", &c->log_level);
-    cfg_env_int("AIR_WORKERS", &c->workers);
-    cfg_env_int("AIR_BACKLOG", &c->backlog);
 }
 
-/* "--name value" 或 "--name=value"：吃掉返回 1，不认识 0，缺值 -1 */
-static int cfg_take_str(int argc, char **argv, int *i, const char *name,
-                        Str *out)
+/* 一个参数值的落地：按 kind 解析 + 查边界。错误消息带参数名。 */
+static int!error cfg_apply(struct CfgOpt *o, Str v)
 {
-    const char *a = argv[*i];
-    size_t n = strlen(name);
+    i64 n = 0;
 
-    if (a[0] != '-' || a[1] != '-')
+    if (o->kind == CFG_STR) {
+        if (o->lo != 0 && (v.len <= 0 || !v.data))
+            return err(INVAL, o->msg);
+        *(Str *)o->dst = v;
         return 0;
-    if (strncmp(a + 2, name, n) != 0)
-        return 0;
-    if (a[2 + n] == '=') {
-        *out = cfg_s(a + 3 + n);
+    }
+    if (!cfg_num(v, &n) || n < o->lo || n > o->hi)
+        return err(INVAL, o->msg);
+    if (o->kind == CFG_INT)
+        *(int *)o->dst = (int)n;
+    else
+        *(i64 *)o->dst = n;
+    return 0;
+}
+
+/* env 里的布尔：认 1/true/yes/on 与 0/false/no/off，大小写不敏感。
+ * 其余值不猜（猜错方向就是把安全开关关掉），返回 0 让调用方报 INVAL。 */
+static int cfg_bool(Str v, int *out)
+{
+    if (str_ieq(v, S("1")) || str_ieq(v, S("true")) || str_ieq(v, S("yes"))
+        || str_ieq(v, S("on"))) {
+        *out = 1;
         return 1;
     }
-    if (a[2 + n] != 0)
-        return 0;
-    if (*i + 1 >= argc)
-        return -1;
-    *i += 1;
-    *out = cfg_s(argv[*i]);
-    return 1;
-}
-
-static int cfg_take_int(int argc, char **argv, int *i, const char *name,
-                        int *out)
-{
-    Str v = S("");
-    int ok = 0;
-    int n = 0;
-    int r = cfg_take_str(argc, argv, i, name, &v);
-
-    if (r <= 0)
-        return r;
-    n = air.util.str_to_i64(v, &ok);
-    if (!ok)
-        return -1;
-    *out = n;
-    return 1;
-}
-
-/* 字符串型开关（一次覆盖全部，省掉在 cfg_parse 里堆 50 行） */
-static int cfg_take_strs(int argc, char **argv, int *i, Cfg *c)
-{
-    int r = 0;
-
-    r = cfg_take_str(argc, argv, i, "listen", &c->listen);
-    if (r != 0)
-        return r;
-    r = cfg_take_str(argc, argv, i, "store", &c->store_kind);
-    if (r != 0)
-        return r;
-    r = cfg_take_str(argc, argv, i, "dir", &c->dir);
-    if (r != 0)
-        return r;
-    r = cfg_take_str(argc, argv, i, "state-file", &c->state_file);
-    if (r != 0)
-        return r;
-    r = cfg_take_str(argc, argv, i, "redis", &c->redis_addr);
-    if (r != 0)
-        return r;
-    r = cfg_take_str(argc, argv, i, "redis-pass", &c->redis_pass);
-    if (r != 0)
-        return r;
-    r = cfg_take_str(argc, argv, i, "node-id", &c->node_id);
-    if (r != 0)
-        return r;
-    r = cfg_take_str(argc, argv, i, "log-level", &c->log_level);
-    if (r != 0)
-        return r;
-    r = cfg_take_str(argc, argv, i, "admin-email", &c->boot_email);
-    if (r != 0)
-        return r;
-    return cfg_take_str(argc, argv, i, "admin-password", &c->boot_password);
-}
-
-static int cfg_take_ints(int argc, char **argv, int *i, Cfg *c)
-{
-    int r = 0;
-    int n = 0;
-
-    r = cfg_take_int(argc, argv, i, "workers", &c->workers);
-    if (r != 0)
-        return r;
-    r = cfg_take_int(argc, argv, i, "backlog", &c->backlog);
-    if (r != 0)
-        return r;
-    r = cfg_take_int(argc, argv, i, "redis-db", &c->redis_db);
-    if (r != 0)
-        return r;
-    r = cfg_take_int(argc, argv, i, "max-request-bytes", &n);
-    if (r != 0) {
-        c->max_request_bytes = (i64)n;
-        return r;
-    }
-    r = cfg_take_int(argc, argv, i, "state-poll-ms", &n);
-    if (r != 0) {
-        c->state_poll_ms = (i64)n;
-        return r;
-    }
-    r = cfg_take_int(argc, argv, i, "usage-flush-ms", &n);
-    if (r != 0) {
-        c->usage_flush_ms = (i64)n;
-        return r;
+    if (str_ieq(v, S("0")) || str_ieq(v, S("false")) || str_ieq(v, S("no"))
+        || str_ieq(v, S("off"))) {
+        *out = 0;
+        return 1;
     }
     return 0;
 }
 
-/* 无值开关：认识返回 1 */
-static int cfg_take_flags(const char *a, Cfg *c)
+/* env 覆盖默认值。空值（AIR_X=）当「没设」：容器编排里空占位很常见。 */
+static int!error cfg_env(struct CfgOpt *t, int n, Cfg *c)
 {
-    if (strcmp(a, "--version") == 0 || strcmp(a, "-v") == 0) {
-        c->show_version = 1;
+    int i = 0;
+    int on = 0;
+    const char *v = 0;
+    Str s = S("");
+
+    for (i = 0; i < n; i++) {
+        v = getenv(t[i].env);
+        if (!v || !v[0])
+            continue;
+        try cfg_apply(&t[i], cfg_s(v));
+    }
+    /* 布尔开关的 env 是反向命名的：AIR_NO_REUSEPORT=1 表示关掉 reuseport */
+    v = getenv("AIR_NO_REUSEPORT");
+    if (v && v[0]) {
+        s = cfg_s(v);
+        if (!cfg_bool(s, &on))
+            return err(INVAL,
+                       "AIR_NO_REUSEPORT 需要布尔值（0/1/true/false/yes/no）");
+        c->reuseport = on ? 0 : 1;
+    }
+    return 0;
+}
+
+/* 拆 argv 的一项：--name / --name=value / 单横线短别名（-h -v）。
+ * 返回 0 表示不是选项形式（散参数），由调用方报「未知参数」。 */
+static int cfg_split(char *a, Str *name, Str *val, int *has_val)
+{
+    char *eq = 0;
+
+    *has_val = 0;
+    *val = S("");
+    *name = S("");
+    if (a[0] != '-')
+        return 0;
+    if (a[1] != '-') {
+        /* 单横线只认一个字母的别名；-workers 这类不认，免得和 --workers
+         * 两套写法并存 */
+        if (a[1] == 0 || a[2] != 0)
+            return 0;
+        *name = (Str){ a + 1, 1 };
         return 1;
     }
-    if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+    eq = strchr(a + 2, '=');
+    if (!eq) {
+        *name = cfg_s(a + 2);
+        return 1;
+    }
+    *name = (Str){ a + 2, (int)(eq - (a + 2)) };
+    *val = cfg_s(eq + 1);
+    *has_val = 1;
+    return 1;
+}
+
+/* 无值开关：1 = 认识且已置位，0 = 不认识，-1 = 是开关但带了 '=' 的值。
+ * 开关只置标志位，不产生副作用（不改 env、不碰文件）。 */
+static int cfg_flag(Str name, int has_val, Cfg *c)
+{
+    if (has_val) {
+        /* 布尔开关不接受值：--check=1 这种是写错了，报错比猜意图好 */
+        if (str_eq(name, S("help")) || str_eq(name, S("h"))
+            || str_eq(name, S("version")) || str_eq(name, S("v"))
+            || str_eq(name, S("check")) || str_eq(name, S("no-reuseport")))
+            return -1;
+        return 0;
+    }
+    if (str_eq(name, S("help")) || str_eq(name, S("h"))) {
         c->show_help = 1;
         return 1;
     }
-    if (strcmp(a, "--check") == 0) {
+    if (str_eq(name, S("version")) || str_eq(name, S("v"))) {
+        c->show_version = 1;
+        return 1;
+    }
+    if (str_eq(name, S("check"))) {
         c->check_only = 1;
         return 1;
     }
-    if (strcmp(a, "--no-reuseport") == 0) {
+    if (str_eq(name, S("no-reuseport"))) {
         c->reuseport = 0;
         return 1;
     }
-    if (strcmp(a, "--reuseport") == 0) {
-        c->reuseport = 1;
-        return 1;
+    return 0;
+}
+
+/* 带原文的消息：err() 只收 char*，只能写进静态缓冲（一次解析一个错）。 */
+static char *cfg_msg_unknown(char *a)
+{
+    snprintf(cfg_msgbuf, sizeof cfg_msgbuf, "cfg: 未知参数 %s", a);
+    return cfg_msgbuf;
+}
+
+static char *cfg_msg_missing(char *a)
+{
+    snprintf(cfg_msgbuf, sizeof cfg_msgbuf, "cfg: %s 缺少取值", a);
+    return cfg_msgbuf;
+}
+
+static char *cfg_msg_flag(char *a)
+{
+    snprintf(cfg_msgbuf, sizeof cfg_msgbuf, "cfg: %s 是开关，不接受取值", a);
+    return cfg_msgbuf;
+}
+
+/* 在表里按名字找下标；-1 = 不认识。表只有 16 行，线性扫比哈希快。 */
+static int cfg_find(struct CfgOpt *t, int n, Str name)
+{
+    int i = 0;
+
+    for (i = 0; i < n; i++)
+        if (str_eq(name, cfg_s(t[i].name)))
+            return i;
+    return -1;
+}
+
+/* listen 的语法检查：取最后一个 ':' 当端口分隔，所以不带方括号的 IPv6
+ * （"::1:8787"）也能解析；host 允许 IPv4/IPv6 字面量、域名、空（=0.0.0.0）。
+ * 不做 DNS、不认 "http://" 这种带 scheme 的写法。 */
+static int cfg_listen_ok(Str s)
+{
+    int colon = -1;
+    int port = 0;
+    int i = 0;
+    int good = 0;
+
+    if (s.len <= 0 || !s.data)
+        return 0;
+    for (i = s.len - 1; i >= 0; i--) {
+        if (s.data[i] == ':') {
+            colon = i;
+            break;
+        }
+    }
+    if (colon < 0 || colon == s.len - 1)
+        return 0;       /* 没有端口 / 冒号结尾 */
+    if (s.len - colon - 1 > 5)
+        return 0;       /* 端口最多 5 位（65535） */
+    for (i = colon + 1; i < s.len; i++) {
+        char ch = s.data[i];
+
+        if (ch < '0' || ch > '9')
+            return 0;
+        port = port * 10 + (ch - '0');
+    }
+    if (port < 1 || port > 65535)
+        return 0;
+    for (i = 0; i < colon; i++) {
+        char ch = s.data[i];
+
+        good = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-'
+            || ch == ':' || ch == '[' || ch == ']';
+        if (!good)
+            return 0;   /* 挡掉 "/"、"?"、"@"、空白等 */
+    }
+    /* 方括号要么不用，要么把整个 host 包住：[]:80、a[::1]:80 都不合法 */
+    if (colon > 0) {
+        int lb = s.data[0] == '[';
+        int rb = s.data[colon - 1] == ']';
+
+        if (lb != rb || (lb && colon <= 2))
+            return 0;
+    }
+    return 1;
+}
+
+/* 枚举型/语法型的跨字段校验。数值边界在 cfg_apply 里就查完了。 */
+static int!error cfg_check(Cfg *c)
+{
+    if (!cfg_listen_ok(c->listen))
+        return err(INVAL, "--listen 需要 host:port（port 1..65535）");
+    if (!str_eq(c->store_kind, S("file"))
+        && !str_eq(c->store_kind, S("redis")))
+        return err(INVAL, "--store 只能是 file 或 redis");
+    if (!str_eq(c->log_level, S("error")) && !str_eq(c->log_level, S("warn"))
+        && !str_eq(c->log_level, S("info"))
+        && !str_eq(c->log_level, S("debug")))
+        return err(INVAL, "--log-level 只能是 error/warn/info/debug");
+    return 0;
+}
+
+/* 补齐两个「由别的字段派生」的默认值。拼不下（> CFG_PATH_MAX）就报错，
+ * 不截断：截断出来的路径比没有更危险。 */
+static int!error cfg_finish(Cfg *c)
+{
+    int n = 0;
+
+    if (c->state_file.len <= 0) {
+        n = snprintf(cfg_state_path, sizeof cfg_state_path, "%.*s/state.json",
+                     c->dir.len, c->dir.data);
+        if (n <= 0 || n >= (int)sizeof cfg_state_path)
+            return err(INVAL, "--dir 太长，<dir>/state.json 拼不下");
+        c->state_file = cfg_s(cfg_state_path);
+    }
+    if (c->node_id.len <= 0) {
+        struct utsname u = { 0 };
+        char *name = (char *)"node";
+
+        /* 用 uname 的 nodename 而不是 gethostname：c6c 原生后端的符号表里
+         * 没有 gethostname（链接期就报未定义），uname 有，语义相同（都是内核
+         * 那个 nodename）。uname 失败时退回 "node"，不因为取不到主机名就
+         * 拒绝启动。 */
+        if (uname(&u) == 0 && u.nodename[0])
+            name = u.nodename;
+        n = snprintf(cfg_node_buf, sizeof cfg_node_buf, "%s-%d", name,
+                     (int)getpid());
+        if (n <= 0 || n >= (int)sizeof cfg_node_buf)
+            return err(INVAL, "--node-id 默认值拼不下");
+        c->node_id = cfg_s(cfg_node_buf);
+    }
+    return 0;
+}
+
+/* 先只扫无值开关：--help/--version 要在 env 校验失败之前生效（配置写错时
+ * 用户仍然该看得到帮助）。带 '=' 的形式故意不认，交给主循环报错。 */
+static int cfg_prescan(int argc, char **argv)
+{
+    int i = 0;
+
+    for (i = 1; i < argc; i++) {
+        char *a = argv[i];
+
+        if (!a)
+            continue;
+        if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0)
+            return 1;
+        if (strcmp(a, "--version") == 0 || strcmp(a, "-v") == 0)
+            return 2;
     }
     return 0;
 }
 
 int!error cfg_parse(int argc, char **argv, Cfg *out)
 {
-    int i = 1;
+    struct CfgOpt t[CFG_OPTS] = { 0 };
+    int n = 0;
+    int pre = 0;
+    int i = 0;
 
     if (!out || argc < 1 || !argv)
-        return err(INVAL, "cfg: bad args");
+        return err(INVAL, "cfg: 参数为空");
     cfg_defaults(out);
+    pre = cfg_prescan(argc, argv);
+    if (pre != 0) {
+        /* 只置标志位，不读 env、不校验、不碰文件 */
+        if (pre == 1)
+            out->show_help = 1;
+        else
+            out->show_version = 1;
+        return 0;
+    }
+    n = cfg_bind(t, out);
+    try cfg_env(t, n, out);
     for (i = 1; i < argc; i++) {
-        const char *a = argv[i];
-        int r = 0;
+        char *a = argv[i];
+        Str name = S("");
+        Str val = S("");
+        int has_val = 0;
+        int f = 0;
+        int idx = 0;
 
         if (!a || !a[0])
             continue;
-        if (cfg_take_flags(a, out))
+        if (!cfg_split(a, &name, &val, &has_val))
+            return err(INVAL, cfg_msg_unknown(a));
+        f = cfg_flag(name, has_val, out);
+        if (f < 0)
+            return err(INVAL, cfg_msg_flag(a));
+        if (f > 0)
             continue;
-        r = cfg_take_strs(argc, argv, &i, out);
-        if (r < 0)
-            return err(INVAL, "cfg: option needs a value");
-        if (r > 0)
-            continue;
-        r = cfg_take_ints(argc, argv, &i, out);
-        if (r < 0)
-            return err(INVAL, "cfg: option needs a number");
-        if (r > 0)
-            continue;
-        return err(INVAL, "cfg: unknown option");
+        idx = cfg_find(t, n, name);
+        if (idx < 0)
+            return err(INVAL, cfg_msg_unknown(a));
+        if (!has_val) {
+            /* 下一个 token 是另一个 --long 选项：说明本选项缺值，不抢它 */
+            if (i + 1 >= argc || !argv[i + 1] || argv[i + 1][0] == 0
+                || (argv[i + 1][0] == '-' && argv[i + 1][1] == '-'))
+                return err(INVAL, cfg_msg_missing(a));
+            i++;
+            val = cfg_s(argv[i]);
+        }
+        try cfg_apply(&t[idx], val);
     }
-    if (out->backlog <= 0)
-        out->backlog = 512;
-    if (out->max_request_bytes <= 0)
-        out->max_request_bytes = 16777216ll;
+    try cfg_check(out);
+    try cfg_finish(out);
     return 0;
+}
+
+/* 帮助表一行：选项 / env / 默认值三列按固定宽度对齐（短了补空格） */
+static void cfg_help_row(char *opt, char *env, char *dflt)
+{
+    printf("  %-24s %-22s %s\n", opt, env, dflt);
 }
 
 void cfg_help(void)
 {
     printf("airouter %s —— OpenAI 兼容推理网关\n", AIR_VERSION);
-    printf("用法：airouter [选项]\n\n");
-    printf("  --listen ADDR:PORT     监听地址（默认 0.0.0.0:8787）\n");
-    printf("  --workers N            每节点 worker 线程数（0 = auto）\n");
-    printf("  --backlog N            listen backlog（默认 512）\n");
-    printf("  --store file|redis     共享 Store（默认 file）\n");
-    printf("  --dir DIR              file Store 的数据目录\n");
-    printf("  --state-file FILE      State 文档路径（默认 <dir>/state.json）\n");
-    printf("  --redis ADDR:PORT      redis Store 地址\n");
-    printf("  --redis-pass PASS      redis 口令\n");
-    printf("  --redis-db N           redis db\n");
-    printf("  --node-id ID           集群节点标识\n");
-    printf("  --log-level LVL        err|warn|info|debug（默认 info）\n");
-    printf("  --admin-email EMAIL    首次引导的超管邮箱\n");
-    printf("  --admin-password PWD   首次引导的超管口令\n");
-    printf("  --max-request-bytes N  请求体上限（默认 16 MiB）\n");
-    printf("  --check                只加载配置与 State 并打印摘要\n");
-    printf("  --version              打印版本\n");
-    printf("  --help                 本帮助\n");
+    printf("用法：airouter [选项]（优先级 argv > env > 默认值）\n\n");
+    /* 表头单独写死：%-Ns 按字节补空格，中文表头会错位 */
+    printf("  选项                       env                    默认值\n");
+    cfg_help_row((char *)"--listen HOST:PORT", (char *)"AIR_LISTEN",
+                 (char *)"0.0.0.0:8787");
+    cfg_help_row((char *)"--workers N", (char *)"AIR_WORKERS",
+                 (char *)"0 = auto（上限 16）");
+    cfg_help_row((char *)"--backlog N", (char *)"AIR_BACKLOG", (char *)"1024");
+    cfg_help_row((char *)"--no-reuseport", (char *)"AIR_NO_REUSEPORT",
+                 (char *)"关（默认开）");
+    cfg_help_row((char *)"--store file|redis", (char *)"AIR_STORE",
+                 (char *)"file");
+    cfg_help_row((char *)"--dir PATH", (char *)"AIR_DIR",
+                 (char *)"/var/lib/airouter");
+    cfg_help_row((char *)"--state-file PATH", (char *)"AIR_STATE_FILE",
+                 (char *)"<dir>/state.json");
+    cfg_help_row((char *)"--redis ADDR:PORT", (char *)"AIR_REDIS",
+                 (char *)"127.0.0.1:6379");
+    cfg_help_row((char *)"--redis-pass PASS", (char *)"AIR_REDIS_PASS",
+                 (char *)"空");
+    cfg_help_row((char *)"--redis-db N", (char *)"AIR_REDIS_DB",
+                 (char *)"0（0..15）");
+    cfg_help_row((char *)"--node-id ID", (char *)"AIR_NODE_ID",
+                 (char *)"<hostname>-<pid>");
+    cfg_help_row((char *)"--log-level L", (char *)"AIR_LOG_LEVEL",
+                 (char *)"info");
+    cfg_help_row((char *)"--max-request-bytes N", (char *)"AIR_MAX_REQUEST_BYTES",
+                 (char *)"16777216");
+    cfg_help_row((char *)"--state-poll-ms N", (char *)"AIR_STATE_POLL_MS",
+                 (char *)"2000");
+    cfg_help_row((char *)"--usage-flush-ms N", (char *)"AIR_USAGE_FLUSH_MS",
+                 (char *)"10000");
+    cfg_help_row((char *)"--admin-email E", (char *)"AIR_BOOT_EMAIL",
+                 (char *)"admin@local");
+    cfg_help_row((char *)"--admin-password P", (char *)"AIR_BOOT_PWD",
+                 (char *)"随机（只打印一次）");
+    cfg_help_row((char *)"--check", (char *)"-", (char *)"不监听，只校验配置");
+    cfg_help_row((char *)"--version", (char *)"-", (char *)"打印版本");
+    cfg_help_row((char *)"--help / -h", (char *)"-", (char *)"本帮助");
+    printf("\nlog-level：error | warn | info | debug\n");
+    printf("边界：workers 0..16、backlog 1..65535、redis-db 0..15、\n");
+    printf("      max-request-bytes 1024..268435456、\n");
+    printf("      state-poll-ms / usage-flush-ms 100..3600000\n");
 }
 
-test "默认值：监听/存储/上限都对" {
+/* ---- 测试辅助（只给 test 块用；生产路径只 getenv） ---- */
+
+/* <stdlib.h> 在 -std=c99（__STRICT_ANSI__）下不声明这两个 POSIX 函数，
+ * 这里自己 extern 一份；原型与 glibc 一致，不会冲突。 */
+extern int setenv(const char *name, const char *value, int overwrite);
+extern int unsetenv(const char *name);
+
+static void cfg_test_env(const char *name, const char *value)
+{
+    if (value)
+        setenv(name, value, 1);
+    else
+        unsetenv(name);
+}
+
+/* 把本模块认的全部 env 清干净：test 块共享一个进程环境，互相不能串味。 */
+static void cfg_test_clear_env(void)
+{
+    cfg_test_env("AIR_LISTEN", 0);
+    cfg_test_env("AIR_WORKERS", 0);
+    cfg_test_env("AIR_BACKLOG", 0);
+    cfg_test_env("AIR_NO_REUSEPORT", 0);
+    cfg_test_env("AIR_STORE", 0);
+    cfg_test_env("AIR_DIR", 0);
+    cfg_test_env("AIR_STATE_FILE", 0);
+    cfg_test_env("AIR_REDIS", 0);
+    cfg_test_env("AIR_REDIS_PASS", 0);
+    cfg_test_env("AIR_REDIS_DB", 0);
+    cfg_test_env("AIR_NODE_ID", 0);
+    cfg_test_env("AIR_LOG_LEVEL", 0);
+    cfg_test_env("AIR_MAX_REQUEST_BYTES", 0);
+    cfg_test_env("AIR_STATE_POLL_MS", 0);
+    cfg_test_env("AIR_USAGE_FLUSH_MS", 0);
+    cfg_test_env("AIR_BOOT_EMAIL", 0);
+    cfg_test_env("AIR_BOOT_PWD", 0);
+}
+
+/* 跑一遍 cfg_parse 并把结果折成一个码：0 = 成功，其余 = 错误码。
+ * catch 处理块必须自己离开作用域，所以在 catch 里直接 return。 */
+static int cfg_test_parse(int argc, char **argv, Cfg *c)
+{
+    int rc = cfg_parse(argc, argv, c) catch e {
+        return e.id;
+    };
+
+    if (rc != 0)
+        return -1;
+    return 0;
+}
+
+/* 只有一个 "--名 值" 的调用 */
+static int cfg_test_one(char *name, char *value)
+{
+    char *argv[4] = { (char *)"airouter", name, value, 0 };
+    Cfg c = { 0 };
+
+    return cfg_test_parse(3, argv, &c);
+}
+
+static int cfg_test_listen(char *addr)
+{
+    return cfg_test_one((char *)"--listen", addr);
+}
+
+test "默认值：全部字段与 docs/CONFIG.md §1 一致" {
     Cfg c = { 0 };
     char *argv[1] = { (char *)"airouter" };
-    int rc = cfg_parse(1, argv, &c) catch e {
-        return err(e.id, e.msg);
-    };
 
-    (void)rc;
-    if (!air.util.str_eq(c.listen, S("0.0.0.0:8787")))
-        return err(1, "listen 默认值");
-    if (c.workers != 0 || c.backlog != 512)
-        return err(2, "worker/backlog 默认值");
+    cfg_test_clear_env();
+    if (cfg_test_parse(1, argv, &c) != 0)
+        return err(1, "空 argv 应该成功");
+    if (!str_eq(c.listen, S("0.0.0.0:8787")))
+        return err(2, "listen");
+    if (c.workers != 0 || c.backlog != 1024)
+        return err(3, "workers/backlog");
+    if (c.reuseport != 1)
+        return err(4, "reuseport 默认开");
+    if (!str_eq(c.store_kind, S("file")))
+        return err(5, "store");
+    if (!str_eq(c.dir, S("/var/lib/airouter")))
+        return err(6, "dir");
+    if (!str_eq(c.redis_addr, S("127.0.0.1:6379")) || c.redis_db != 0)
+        return err(7, "redis 默认值");
+    if (!str_eq(c.log_level, S("info")))
+        return err(8, "log-level");
     if (c.max_request_bytes != 16777216ll)
-        return err(3, "请求体上限");
+        return err(9, "max-request-bytes");
+    if (c.state_poll_ms != 2000ll || c.usage_flush_ms != 10000ll)
+        return err(10, "轮询/落盘间隔");
+    if (!str_eq(c.boot_email, S("admin@local")) || c.boot_password.len != 0)
+        return err(11, "admin 引导默认值");
+    if (c.show_help || c.show_version || c.check_only)
+        return err(12, "标志位默认全关");
 }
 
-test "命令行覆盖：--listen / --workers / --version" {
+test "argv 覆盖：字符串/整数/i64 三类字段都能改" {
     Cfg c = { 0 };
-    char *argv[6] = { (char *)"airouter", (char *)"--listen",
-                      (char *)"127.0.0.1:18999", (char *)"--workers",
-                      (char *)"4", (char *)"--version" };
-    int rc = cfg_parse(6, argv, &c) catch e {
-        return err(e.id, e.msg);
+    char *argv[34] = {
+        (char *)"airouter", (char *)"--listen", (char *)"127.0.0.1:18999",
+        (char *)"--workers", (char *)"4", (char *)"--backlog", (char *)"64",
+        (char *)"--store", (char *)"redis", (char *)"--dir", (char *)"/tmp/a",
+        (char *)"--state-file", (char *)"/tmp/a/s.json", (char *)"--redis",
+        (char *)"10.0.0.9:6380", (char *)"--redis-pass", (char *)"p@ss",
+        (char *)"--redis-db", (char *)"3", (char *)"--node-id", (char *)"n1",
+        (char *)"--log-level", (char *)"debug", (char *)"--max-request-bytes",
+        (char *)"2048", (char *)"--state-poll-ms", (char *)"500",
+        (char *)"--usage-flush-ms", (char *)"5000", (char *)"--admin-email",
+        (char *)"a@b.c", (char *)"--admin-password", (char *)"long-secret",
+        0
     };
+    int argc = 33;
 
-    (void)rc;
-    if (!air.util.str_eq(c.listen, S("127.0.0.1:18999")))
-        return err(1, "listen 覆盖");
-    if (c.workers != 4)
-        return err(2, "workers 覆盖");
-    if (!c.show_version)
-        return err(3, "version 标志");
+    cfg_test_clear_env();
+    if (cfg_test_parse(argc, argv, &c) != 0)
+        return err(1, "全参数 argv 应该成功");
+    if (!str_eq(c.listen, S("127.0.0.1:18999")) || c.workers != 4)
+        return err(2, "listen/workers");
+    if (c.backlog != 64)
+        return err(3, "backlog");
+    if (!str_eq(c.store_kind, S("redis")) || !str_eq(c.dir, S("/tmp/a")))
+        return err(4, "store/dir");
+    if (!str_eq(c.state_file, S("/tmp/a/s.json")))
+        return err(5, "state-file");
+    if (!str_eq(c.redis_addr, S("10.0.0.9:6380")) || c.redis_db != 3)
+        return err(6, "redis");
+    if (!str_eq(c.redis_pass, S("p@ss")))
+        return err(7, "redis-pass");
+    if (!str_eq(c.node_id, S("n1")) || !str_eq(c.log_level, S("debug")))
+        return err(8, "node-id/log-level");
+    if (c.max_request_bytes != 2048ll)
+        return err(9, "max-request-bytes");
+    if (c.state_poll_ms != 500ll || c.usage_flush_ms != 5000ll)
+        return err(10, "轮询/落盘间隔");
+    if (!str_eq(c.boot_email, S("a@b.c")))
+        return err(11, "admin-email");
+    if (!str_eq(c.boot_password, S("long-secret")))
+        return err(12, "admin-password");
 }
 
-test "错误路径：未知选项 / 缺值都要失败" {
+test "env 覆盖默认值，且 argv 压过 env" {
     Cfg c = { 0 };
-    char *bad[2] = { (char *)"airouter", (char *)"--nope" };
-    char *noarg[2] = { (char *)"airouter", (char *)"--listen" };
-    int rc = cfg_parse(2, bad, &c) catch e {
-        return e.id == INVAL ? 0 : 1;
-    };
+    char *argv_env[1] = { (char *)"airouter" };
+    char *argv_win[] = { (char *)"airouter", (char *)"--workers",
+                         (char *)"5", 0 };
 
-    if (rc != 0)
-        return err(1, "未知选项应报 INVAL");
-    rc = cfg_parse(2, noarg, &c) catch e {
-        return e.id == INVAL ? 0 : 1;
-    };
-    if (rc != 0)
-        return err(2, "缺值应报 INVAL");
+    cfg_test_clear_env();
+    cfg_test_env("AIR_LISTEN", "127.0.0.1:18080");
+    cfg_test_env("AIR_WORKERS", "3");
+    cfg_test_env("AIR_STORE", "redis");
+    cfg_test_env("AIR_LOG_LEVEL", "debug");
+    cfg_test_env("AIR_MAX_REQUEST_BYTES", "65536");
+    cfg_test_env("AIR_BOOT_EMAIL", "boot@example.com");
+    cfg_test_env("AIR_BOOT_PWD", "env-pass");
+    cfg_test_env("AIR_NO_REUSEPORT", "1");
+    if (cfg_test_parse(1, argv_env, &c) != 0) {
+        cfg_test_clear_env();
+        return err(1, "env 覆盖应该成功");
+    }
+    if (!str_eq(c.listen, S("127.0.0.1:18080")) || c.workers != 3)
+        return err(2, "env listen/workers");
+    if (!str_eq(c.store_kind, S("redis")) || !str_eq(c.log_level, S("debug")))
+        return err(3, "env store/log-level");
+    if (c.max_request_bytes != 65536ll)
+        return err(4, "env max-request-bytes");
+    if (!str_eq(c.boot_email, S("boot@example.com")))
+        return err(5, "env boot-email");
+    if (!str_eq(c.boot_password, S("env-pass")))
+        return err(6, "env boot-pwd");
+    if (c.reuseport != 0)
+        return err(7, "AIR_NO_REUSEPORT=1 应关掉 reuseport");
+
+    /* argv 压过 env：同一个变量两边都给值 */
+    if (cfg_test_parse(3, argv_win, &c) != 0) {
+        cfg_test_clear_env();
+        return err(8, "argv+env 应该成功");
+    }
+    if (c.workers != 5)
+        return err(9, "argv 应压过 env");
+    cfg_test_clear_env();
 }
 
-test "--name=value 形式也认" {
+test "env 非法值要报 INVAL，不静默回落默认值" {
     Cfg c = { 0 };
-    char *argv[2] = { (char *)"airouter", (char *)"--listen=1.2.3.4:9" };
-    int rc = cfg_parse(2, argv, &c) catch e {
-        return err(e.id, e.msg);
-    };
+    char *argv[1] = { (char *)"airouter" };
 
-    (void)rc;
-    if (!air.util.str_eq(c.listen, S("1.2.3.4:9")))
-        return err(1, "等号形式");
+    if (cfg_test_one((char *)"--workers", (char *)"abc") != INVAL)
+        return err(1, "--workers abc 应报 INVAL（argv 路径）");
+    cfg_test_clear_env();
+    cfg_test_env("AIR_WORKERS", "abc");
+    if (cfg_test_parse(1, argv, &c) != INVAL) {
+        cfg_test_clear_env();
+        return err(2, "AIR_WORKERS=abc 应报 INVAL");
+    }
+    cfg_test_env("AIR_WORKERS", 0);
+    cfg_test_env("AIR_STORE", "memory");
+    if (cfg_test_parse(1, argv, &c) != INVAL) {
+        cfg_test_clear_env();
+        return err(3, "AIR_STORE=memory 应报 INVAL");
+    }
+    cfg_test_env("AIR_STORE", 0);
+    cfg_test_env("AIR_NO_REUSEPORT", "maybe");
+    if (cfg_test_parse(1, argv, &c) != INVAL) {
+        cfg_test_clear_env();
+        return err(4, "AIR_NO_REUSEPORT=maybe 应报 INVAL");
+    }
+    cfg_test_clear_env();
+}
+
+test "数值边界：workers/backlog/redis-db 的最小值、最大值与越界" {
+    char *names[] = {
+        (char *)"--workers", (char *)"--workers", (char *)"--workers",
+        (char *)"--workers", (char *)"--backlog", (char *)"--backlog",
+        (char *)"--backlog", (char *)"--backlog", (char *)"--redis-db",
+        (char *)"--redis-db", (char *)"--redis-db", 0
+    };
+    char *vals[] = {
+        (char *)"0", (char *)"16", (char *)"17", (char *)"-1",
+        (char *)"1", (char *)"65535", (char *)"65536", (char *)"0",
+        (char *)"0", (char *)"15", (char *)"16", 0
+    };
+    int want[] = { 0, 0, INVAL, INVAL, 0, 0, INVAL, INVAL, 0, 0, INVAL };
+    int i = 0;
+
+    cfg_test_clear_env();
+    for (i = 0; names[i]; i++) {
+        if (cfg_test_one(names[i], vals[i]) != want[i])
+            return err(i + 1, names[i]);
+    }
+}
+
+test "数值边界：max-request-bytes 与两个毫秒参数" {
+    char *names[] = {
+        (char *)"--max-request-bytes", (char *)"--max-request-bytes",
+        (char *)"--max-request-bytes", (char *)"--max-request-bytes",
+        (char *)"--state-poll-ms", (char *)"--state-poll-ms",
+        (char *)"--state-poll-ms", (char *)"--usage-flush-ms",
+        (char *)"--usage-flush-ms", (char *)"--usage-flush-ms", 0
+    };
+    char *vals[] = {
+        (char *)"1024", (char *)"268435456", (char *)"1023",
+        (char *)"268435457", (char *)"100", (char *)"3600000", (char *)"99",
+        (char *)"100", (char *)"3600000", (char *)"3600001", 0
+    };
+    int want[] = { 0, 0, INVAL, INVAL, 0, 0, INVAL, 0, 0, INVAL };
+    int i = 0;
+
+    cfg_test_clear_env();
+    for (i = 0; names[i]; i++) {
+        if (cfg_test_one(names[i], vals[i]) != want[i])
+            return err(i + 1, names[i]);
+    }
+}
+
+test "数值解析：非数字、溢出位数、空值都算非法" {
+    Cfg c = { 0 };
+    char *argv[3] = { (char *)"airouter", (char *)"--workers", (char *)"abc" };
+
+    cfg_test_clear_env();
+    if (cfg_test_one((char *)"--workers", (char *)"4x") != INVAL)
+        return err(1, "4x");
+    if (cfg_test_one((char *)"--workers", (char *)"") != INVAL)
+        return err(2, "空值");
+    /* 10 位以上一律非法：不做截断，4294967296 不许变成 0 混过去 */
+    if (cfg_test_one((char *)"--workers", (char *)"4294967296") != INVAL)
+        return err(3, "10 位数");
+    if (cfg_test_one((char *)"--workers", (char *)"99999999999999999999")
+        != INVAL)
+        return err(4, "超长数字");
+    if (cfg_test_one((char *)"--workers", (char *)"+8") != 0)
+        return err(5, "+8 应合法");
+    if (cfg_test_parse(3, argv, &c) != INVAL)
+        return err(6, "abc");
+}
+
+test "store/log-level 的枚举值：只认 CONFIG 里写的几个" {
+    Cfg c = { 0 };
+    char *argv[1] = { (char *)"airouter" };
+    char *levels[] = { (char *)"error", (char *)"warn", (char *)"info",
+                       (char *)"debug", (char *)"verbose", 0 };
+    int i = 0;
+
+    cfg_test_clear_env();
+    for (i = 0; levels[i]; i++) {
+        int want = i == 4 ? INVAL : 0;
+
+        if (cfg_test_one((char *)"--log-level", levels[i]) != want)
+            return err(1, levels[i]);
+    }
+    if (cfg_test_one((char *)"--store", (char *)"redis") != 0)
+        return err(2, "store=redis 应合法");
+    if (cfg_test_one((char *)"--store", (char *)"memory") != INVAL)
+        return err(3, "store=memory 应非法");
+    if (cfg_test_one((char *)"--store", (char *)"") != INVAL)
+        return err(4, "store 空值应非法");
+    cfg_test_env("AIR_STORE", "redis");
+    if (cfg_test_parse(1, argv, &c) != 0)
+        return err(5, "AIR_STORE=redis 应合法");
+    cfg_test_clear_env();
+}
+
+test "未知参数、缺值、开关带值都报 INVAL" {
+    Cfg c = { 0 };
+    char *unk[2] = { (char *)"airouter", (char *)"--nope" };
+    char *dash[2] = { (char *)"airouter", (char *)"-x" };
+    char *miss[2] = { (char *)"airouter", (char *)"--listen" };
+    char *miss2[4] = { (char *)"airouter", (char *)"--listen",
+                       (char *)"--workers", (char *)"4" };
+    char *bare[2] = { (char *)"airouter", (char *)"listen" };
+    char *flagval[2] = { (char *)"airouter", (char *)"--check=1" };
+
+    cfg_test_clear_env();
+    if (cfg_test_parse(2, unk, &c) != INVAL)
+        return err(1, "未知长选项");
+    if (cfg_test_parse(2, dash, &c) != INVAL)
+        return err(2, "未知短选项");
+    if (cfg_test_parse(2, miss, &c) != INVAL)
+        return err(3, "末尾缺值");
+    if (cfg_test_parse(4, miss2, &c) != INVAL)
+        return err(4, "下一个 token 是选项 = 缺值");
+    if (cfg_test_parse(2, bare, &c) != INVAL)
+        return err(5, "散参数");
+    if (cfg_test_parse(2, flagval, &c) != INVAL)
+        return err(6, "--check=1");
+}
+
+test "--help/--version/--check 只置标志位" {
+    Cfg c = { 0 };
+    char *h[2] = { (char *)"airouter", (char *)"--help" };
+    char *hs[2] = { (char *)"airouter", (char *)"-h" };
+    char *v[2] = { (char *)"airouter", (char *)"--version" };
+    char *ck[2] = { (char *)"airouter", (char *)"--check" };
+
+    cfg_test_clear_env();
+    if (cfg_test_parse(2, h, &c) != 0 || c.show_help != 1)
+        return err(1, "--help");
+    if (cfg_test_parse(2, hs, &c) != 0 || c.show_help != 1)
+        return err(2, "-h");
+    if (cfg_test_parse(2, v, &c) != 0 || c.show_version != 1)
+        return err(3, "--version");
+    if (cfg_test_parse(2, ck, &c) != 0 || c.check_only != 1)
+        return err(4, "--check");
+    if (c.show_help || c.show_version)
+        return err(5, "标志位串味");
+    /* --help 要在 env 非法时也能生效（先扫开关再读 env） */
+    cfg_test_env("AIR_WORKERS", "abc");
+    if (cfg_test_parse(2, h, &c) != 0 || c.show_help != 1) {
+        cfg_test_clear_env();
+        return err(6, "--help 被 env 错误挡住");
+    }
+    cfg_test_clear_env();
+}
+
+test "state-file 默认 <dir>/state.json，显式值不被覆盖" {
+    Cfg c = { 0 };
+    char *argv[3] = { (char *)"airouter", (char *)"--dir", (char *)"/tmp/air" };
+
+    cfg_test_clear_env();
+    if (cfg_test_parse(3, argv, &c) != 0)
+        return err(1, "--dir");
+    if (!str_eq(c.state_file, S("/tmp/air/state.json")))
+        return err(2, "默认 state-file 应是 <dir>/state.json");
+    if (cfg_test_one((char *)"--state-file", (char *)"/x/y.json") != 0)
+        return err(3, "显式 state-file 应成功");
+    if (cfg_test_one((char *)"--state-file", (char *)"") != INVAL)
+        return err(4, "空 state-file 应非法");
+    /* 超长 dir 拼不下要报错，不许截断 */
+    {
+        char *argv_long[3] = { (char *)"airouter", (char *)"--dir", 0 };
+        char long_dir[1200] = { 0 };
+        int i = 0;
+
+        for (i = 0; i < 1199; i++)
+            long_dir[i] = 'd';
+        long_dir[1199] = 0;
+        argv_long[2] = long_dir;
+        if (cfg_test_parse(3, argv_long, &c) != INVAL)
+            return err(5, "超长 dir 应报 INVAL");
+    }
+}
+
+test "node-id 默认 hostname-pid，显式值不被覆盖" {
+    Cfg c = { 0 };
+    char *argv[1] = { (char *)"airouter" };
+
+    cfg_test_clear_env();
+    if (cfg_test_parse(1, argv, &c) != 0)
+        return err(1, "空 argv");
+    if (c.node_id.len <= 0)
+        return err(2, "默认 node-id 不该为空");
+    if (c.node_id.data == 0)
+        return err(3, "node-id 视图要有 data");
+    {
+        /* "host-pid"：至少有一个 '-'，且 '-' 之后全是数字 */
+        int dash = -1;
+        int i = 0;
+
+        for (i = c.node_id.len - 1; i >= 0; i--) {
+            if (c.node_id.data[i] == '-') {
+                dash = i;
+                break;
+            }
+        }
+        if (dash <= 0 || dash + 1 >= c.node_id.len)
+            return err(4, "默认 node-id 应形如 host-pid");
+        for (i = dash + 1; i < c.node_id.len; i++) {
+            if (c.node_id.data[i] < '0' || c.node_id.data[i] > '9')
+                return err(5, "pid 部分应是数字");
+        }
+    }
+    if (cfg_test_one((char *)"--node-id", (char *)"node-7") != 0)
+        return err(6, "显式 node-id 应成功");
+    if (cfg_test_one((char *)"--node-id", (char *)"") != INVAL)
+        return err(7, "空 node-id 应非法");
+}
+
+test "--listen 语法：合法地址都放过，缺端口/坏端口都拒" {
+    char *good[] = { (char *)"0.0.0.0:8787", (char *)":80",
+                     (char *)"127.0.0.1:1", (char *)"[::1]:8080",
+                     (char *)"localhost:65535", (char *)"::1:9090", 0 };
+    char *bad[] = { (char *)"", (char *)"127.0.0.1", (char *)"127.0.0.1:",
+                    (char *)"127.0.0.1:0", (char *)"127.0.0.1:65536",
+                    (char *)"http://127.0.0.1:80", (char *)"x:8a",
+                    (char *)"[::1:8080", (char *)"host name:80", 0 };
+    int i = 0;
+
+    cfg_test_clear_env();
+    for (i = 0; good[i]; i++) {
+        if (cfg_test_listen(good[i]) != 0)
+            return err(i + 1, good[i]);
+    }
+    for (i = 0; bad[i]; i++) {
+        if (cfg_test_listen(bad[i]) != INVAL)
+            return err(50 + i, bad[i]);
+    }
+    if (cfg_test_one((char *)"--max-request-bytes", (char *)"268435457")
+        != INVAL)
+        return err(95, "max-request-bytes 越界");
+    {
+        /* 等号形式（--listen=host:port）不该进 cfg_test_one：那会多出一个散
+         * 参数，得自己拼 argv */
+        Cfg eq = { 0 };
+        char *argv_eq[2] = { (char *)"airouter",
+                             (char *)"--listen=1.2.3.4:9" };
+
+        if (cfg_test_parse(2, argv_eq, &eq) != 0)
+            return err(96, "--listen=value 形式应被识别");
+        if (!str_eq(eq.listen, S("1.2.3.4:9")))
+            return err(97, "等号形式的值没落进 listen");
+    }
 }
