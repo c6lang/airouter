@@ -160,7 +160,11 @@ static int!error mcp_emit_content(Buf *out, StrS idraw, StrS text, int is_err)
     mw_put(&w, idraw.len > 0 ? idraw : S("null"));
     mw_put(&w, S(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":"));
     mw_putj(&w, text);
-    mw_put(&w, is_err ? S("}],\"isError\":true}") : S("}],\"isError\":false}"));
+    /* 层次：root → result → content[] → text 字符串。text 里的紧凑 JSON 是
+     * 另一层字符串（mw_putj 已转义）；这里 `}` 闭合 content 元素、`]` 闭合
+     * 数组、`}` 闭合 result、最后一个 `}` 闭合根对象——缺它整条响应非法。 */
+    mw_put(&w, is_err ? S("}],\"isError\":true}}")
+                      : S("}],\"isError\":false}}"));
     if (w.bad) return err(NOMEM, "mcp: out of memory");
     return 0;
 }
@@ -682,6 +686,43 @@ test "api.call：越权是 isError + DENIED；成功时结果在 content[0].text
     CHK(mt_iserr() == 0, 3, "user.me 应该成功");
     if ((try mt_inner()) != 0) return err(4, "内层文本不是合法 JSON");
     CHK(air.util.str_eq(mt_get("op"), S("user.me")), 5, "内层回 op");
+}
+
+/* 回归：tools/call 的 result 信封曾少最后一个 `}`（根对象未闭合），外层不是
+ * 合法 JSON。层次：root → result → content[] → text 字符串；text 里的紧凑 JSON
+ * 是另一个字符串层级，先验外层闭合再解内层。 */
+test "tools/call 信封：根对象闭合 / isError 存在 / text 可再解析" {
+    StrS body = S("");
+    StrS res = S("");
+    StrS sv = S("");
+    mt_begin(ROLE_SUPERADMIN);
+    try mt_tc(S("api.version"), S("{}"), 1);
+    CHK(T.rc == 1, 1, "api.version 应该有响应");
+    body = mt_body();
+    CHK(body.len >= 2 && body.data[body.len - 2] == '}'
+        && body.data[body.len - 1] == '}', 2, "根信封必须由 }} 收尾");
+    CHK(air.opreg.jsk_valid(body), 3, "成功路径外层必须是合法 JSON");
+    res = mt_result();
+    CHK(air.opreg.jsk_valid(res), 4, "成功路径 result 必须是合法 JSON");
+    CHK(air.opreg.jsk_span(res, S("isError"), &sv) && sv.len > 0,
+        5, "result 里必须有 isError");
+    CHK(mt_iserr() == 0, 6, "成功路径 isError 应为 false");
+    if ((try mt_inner()) != 0) return err(7, "content[0].text 不能再次解析");
+    CHK(mt_num("ops_total", 31), 8, "内层仍是 api.version 的 ops_total");
+    /* 业务错误分支：越权走 api.call → isError:true，信封同样必须闭合 */
+    mt_begin(ROLE_USER);
+    try mt_tc(S("api.call"), S("{\"op\":\"admin.user.create\",\"args\":{}}"), 1);
+    CHK(T.rc == 1, 9, "业务错误也应有响应体");
+    body = mt_body();
+    CHK(body.len >= 2 && body.data[body.len - 2] == '}'
+        && body.data[body.len - 1] == '}', 10, "错误分支根信封也必须闭合");
+    CHK(air.opreg.jsk_valid(body), 11, "错误分支外层必须是合法 JSON");
+    res = mt_result();
+    CHK(air.opreg.jsk_valid(res), 12, "错误分支 result 必须是合法 JSON");
+    CHK(air.opreg.jsk_span(res, S("isError"), &sv) && sv.len > 0,
+        13, "错误分支 result 里必须有 isError");
+    CHK(mt_iserr() == 1, 14, "越权必须 isError:true");
+    CHK(air.util.str_prefix(mt_text(), S("DENIED")), 15, "正文以 DENIED 开头");
 }
 
 test "api.version：ops_total 恒定、ops_visible 随角色与端点" {
