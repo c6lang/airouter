@@ -33,11 +33,13 @@ import air.timer;
 import air.util;
 import std.core.types;
 
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有 struct Str，import 是文本包含会撞 */
+
 /* f".." 产出的是零分配的 const char*（不是 Str 视图），交给 log_emit 得自己
  * 配长度；拿裸指针当切片用长度会是 0。 */
-static Str main_text(const char *s)
+static StrS main_text(const char *s)
 {
-    return (Str){ (char *)s, s ? (int)strlen(s) : 0 };
+    return (StrS){ (char *)s, s ? (int)strlen(s) : 0 };
 }
 
 static void main_log(int level, const char *msg)
