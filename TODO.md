@@ -269,12 +269,14 @@ monitor 验收后才合并（worker 从不跑 git）。
 | `[sub-016]` | M9c 规模参数：fd 上限 / timer 容量 / 连接预算 | base/cfg/timer/main.c6 | ✅ 已合并（cfg 112 / timer 111 / base 35） |
 | `[sub-017]` | release 路径 epoll 验证 + bench 双后端可编 | bench/fake_upstream.c6、README | ✅ 已合并（归因：装了 v1 运行时） |
 | `[sub-018]` | 修 c6c 原生后端协程 | /home/winger/c6 | ✅ 只读验收：**根因是编译器/运行时版本配对**，未改工具链 |
-| `[sub-019]` | M6b TLS 收尾（握手已通） | src/air/tlsa.c6、tlsa_rec.c6 | 🚧 进行中 |
-| `[sub-020]` | 每连接缓冲降到 2 KiB + 头部按需增长 | src/air/http.c6、up.c6、up_http.c6 | 🚧 进行中 |
-| `[sub-021]` | 工程类型 `Str` → `StrS`（拆全局命名冲突） | src/air/*.c6、main.c6 | 🚧 进行中 |
-| `[sub-022]` | 钉死工具链 0.7.0 + v2 运行时 + `make toolchain` | Makefile、scripts/、docs/BENCH.md | 🚧 进行中 |
-| `[sub-023]` | timer 测试隔离（6 条顺序耦合失败）+ 0.7.0 注册表上限 | src/air/timer.c6 | 🚧 进行中 |
-| `[sub-024]` | 调研：c6c 0.7.0 C99 后端 async 缺口 | 只读 /home/winger/c6 | 🚧 进行中 |
+| `[sub-019]` → `[sub-030]` | M6b 异步 TLS 1.3（tlsa + tlsa_rec） | src/air/tlsa.c6、tlsa_rec.c6、c6c.yaml、errbase.def | ✅ 已合并（155 test；槽 0x6113/0x6114；真机握手测试通过） |
+| `[sub-020]` → `[sub-028]` | 每连接缓冲 32.7→8.5 KiB（2 KiB 起步，头按需翻倍到 16K） | src/air/http.c6、up.c6、up_http.c6 | ✅ 已合并（http 62 / up 107 / up_http 11 test） |
+| `[sub-021]` + `[sub-026]` | 工程类型 `Str` → `StrS`（拆全局命名冲突） | src/air/*.c6、main.c6 | ✅ 已合并（19 文件 480 处；反证 TU 可编） |
+| `[sub-022]` | 钉死工具链 0.7.0 + v2 运行时 + `make toolchain` + release 改 native -O2 | Makefile、scripts/、docs/BENCH.md | ✅ 已合并（正反向守门验证） |
+| `[sub-023]` | timer 测试隔离 + 0.7.0 注册表上限 | src/air/timer.c6 | ✅ 已合并（项目级 193 test 0 failure；倒序重跑仍绿） |
+| `[sub-024]` | 调研：c6c 0.7.0 C99 后端 async 缺口 | 只读 /home/winger/c6 | ✅ 完成（≤1 天档；/tmp 原型 async_state 5/5、async_frame 9/9） |
+| `[sub-025]` → `[sub-029]` | M2a state/state_json 适配（StrS + 原版 std.data.json） | src/air/state.c6、state_json.c6 | 🚧 移植到新 master 验证中 |
+| `[sub-031]` | **修 c6c 0.7.0 C99 后端 async 帧**（用户直接要求） | /home/winger/c6/c6c/src/{parse_toplevel,c99,parse_data}.c6、scripts/rt_abi.h | 🚧 进行中 |
 
 依赖链（下一批派工顺序）：`sub-006` → M3(auth)/M4(reg)/M6(up) 并行 →
 M8a(admin，需 M3) → M7(openai，需 M5+M6+M4) → M9b(cluster/app 接线) → M10c(门禁)。
