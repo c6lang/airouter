@@ -1,24 +1,30 @@
-/* air.auth：md5(alt+pwd) 口令、JWT 签发/验签、API key、RBAC、令牌缓存。
- *
- * 依赖：air.base（Identity/Role/Str）、air.state（User/State）、
- *       air.util（str_eq_ct/Buf）、std.encoding.md5、std.data.jwt。
- * 不做：不写 Store、不改 State（唯一写路径是 air.admin）、不做路由
- *       （h_login 是唯一例外：登录端点属于鉴权模块）。
- *
- * M0：auth_md5_hex / auth_password_ok 已实现（常数时间比较，见 AGENTS
- * §0.2.8）；JWT 与 API key 是 M3 的活（TODO(M3)），未实现的路径显式
- * 返回 0 / UNSUP，绝不「看起来通过」。
+/* air.auth：md5(alt+pwd) 口令、HS256 JWT 签发/验签、API key、RBAC、令牌缓存。
+ * 安全边界（DESIGN §7）：口令摘要/JWT 签名/API key 摘要都用常数时间比较；
+ * JWT header 严格解析 alg=HS256（不靠子串），role 永远以 State.users 为准；
+ * 令牌缓存只存 token sha256 与 email/uid/role/exp 副本，命中仍复查 exp 与
+ * 用户 enabled；登录限速为每 worker 内存近似（按 email fnv1a 直接映射），
+ * 碰撞只保守共用配额，不会绕过。
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <pthread.h>
+#include <sys/mman.h>
 
 module air.auth;
 import air.base;
 import air.state;
+import air.http;
 import air.util;
 import std.core.types;
+import std.core.mem;
+import std.data.json;
+import std.data.jwt;
 import std.encoding.md5;
+import std.encoding.sha256;
+import std.encoding.base64;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
@@ -31,20 +37,121 @@ enum Error {
     EXPIRED = 10, STATE = 11
 };
 
+#define AUTH_TOKEN_MAX        4096
+#define AUTH_JWT_HDR_MAX      512
+#define AUTH_JWT_PAY_MAX      2048
+#define AUTH_JWT_SECRET_MAX   128
+/* exp 允许 60s 时钟偏移（DESIGN §7.2）；实现是 now > exp+60s 才拒 */
+#define AUTH_EXP_SKEW_MS      60000ll
+
+#define AUTH_CACHE_SLOTS      4096
+#define AUTH_CACHE_MASK       (AUTH_CACHE_SLOTS - 1)
+/* 缓存里的 email 是定长副本：超长 email 不缓存（仍走完整验签），避免
+ * 4096 × 255 字节的 TLS 膨胀；正常邮箱远小于 96 字节。 */
+#define AUTH_CACHE_EMAIL      96
+
+#define AUTH_LOGIN_BUCKETS    256
+#define AUTH_LOGIN_MASK       (AUTH_LOGIN_BUCKETS - 1)
+#define AUTH_LOGIN_WINDOW_MS  60000ll
+#define AUTH_LOGIN_MAX_MIN    10
+#define AUTH_LOGIN_FAIL_MAX   5
+#define AUTH_LOGIN_BACKOFF_MS 30000ll
+
+#define AUTH_EMAIL_MAX        254
+#define AUTH_PWD_MAX          256
+
+/* ---- 令牌缓存（每 worker 一份直接映射表） ----
+ *
+ * 为什么存 token 的 sha256 而不只存 fnv1a：直接映射槽位靠 fnv1a 定位，
+ * 但两枚不同令牌可能落在同一槽；只比 fnv1a 会让碰撞令牌误命中。存 32 字节
+ * sha256 并用 sha256_eq 比较，既挡住碰撞又保持常数时间。
+ * 为什么只存副本：State 是可替换的不可变快照，缓存条目必须比 State 活得久
+ * （或至少不悬空）；命中后仍要用 email 回查当前 State 的用户与角色。
+ */
+struct AuthCacheEnt {
+    int used;
+    u8 token_hash[32];
+    char email[AUTH_CACHE_EMAIL];
+    int email_len;
+    int role;
+    i64 uid;
+    i64 user_idx;
+    i64 exp_ms;
+};
+
+/* 登录限速桶：按 email 的 fnv1a 直接映射。只存哈希不存原文，省内存且不会
+ * 把用户邮箱扩散到全局表；碰撞时两个邮箱共用配额（保守限流）。 */
+struct AuthLoginBucket {
+    int used;
+    u64 email_hash;
+    i64 window_start_ms;
+    int window_count;
+    int fail_count;
+    i64 backoff_until_ms;
+};
+/* 每 worker 一张缓存表 + 限速表，首次用到时 mmap 一次（非 malloc，后续请求
+ * 零分配）。不用 __thread：c6c 0.7.0 的 PA_TLS 会泄漏到同 TU 后续声明，把导入
+ * 模块的全局误标成 TLS；按 gettid 查固定槽位池拿本线程表，语义等价。 */
+#define AUTH_WORKER_MAX 64
+struct AuthWorker {
+    struct AuthCacheEnt cache[AUTH_CACHE_SLOTS];
+    struct AuthLoginBucket login[AUTH_LOGIN_BUCKETS];
+};
+struct AuthWorkerPool {
+    SpinLock lock;
+    int n;
+    unsigned long tid[AUTH_WORKER_MAX];
+    struct AuthWorker *w[AUTH_WORKER_MAX];
+};
+/* ---- 小工具 ---- */
+static u64 auth_fnv1a(StrS s)
+{
+    u64 h = 0xcbf29ce484222325; int i = 0;
+    for (i = 0; i < s.len; i++) {
+        h ^= (u64)(unsigned char)s.data[i];
+        h *= 0x100000001b3;
+    }
+    return h;
+}
+static void auth_ident_reset(Identity *id)
+{
+    if (!id)
+        return;
+    memset(id, 0, sizeof *id);
+    id->kind = IDENT_NONE; id->role = ROLE_ANON;
+    id->email = S(""); id->key_prefix = S("");
+    id->key_id = -1; id->user_idx = -1; id->exp_ms = 0;
+}
+
+/* jwt_secret 在 State 里是 base64 文本；解出原始 HMAC 密钥。返回长度，
+ * 非法或不足 32 字节返回 -1（CONFIG §2.1 要求解出 >= 32 字节）。 */
+static int auth_secret_key(State *st, char *out, int cap)
+{
+    int n = 0;
+    if (!st || !out || cap <= 0) return -1;
+    n = std.encoding.base64.b64_decode(st->auth.jwt_secret, out, cap);
+    if (n < 32) return -1;
+    return n;
+}
+static int auth_role_of(User *u, int *role)
+{
+    int r = 0;
+    if (!u || !role) return 0;
+    r = air.base.role_parse(u->role);
+    if (r < 0) return 0;
+    *role = r;
+    return 1;
+}
+
 /* md5_hex(ascii(alt) || pwd_bytes)：两段按原始字节喂，不做任何编码转换。
  * out33 必须 33 字节（32 hex + NUL）。 */
 int!error auth_md5_hex(StrS alt, StrS pwd, char *out33)
 {
-    char tmp[AIR_MAX_TMP] = { 0 };
-    int n = 0;
-
-    if (!out33)
-        return err(INVAL, "auth: null out");
-    if (alt.len < 0 || pwd.len < 0)
-        return err(INVAL, "auth: negative len");
+    char tmp[AIR_MAX_TMP] = { 0 }; int n = 0;
+    if (!out33) return err(INVAL, "auth: null out");
+    if (alt.len < 0 || pwd.len < 0) return err(INVAL, "auth: negative len");
     n = alt.len + pwd.len;
-    if (n > AIR_MAX_TMP)
-        return err(LIMIT, "auth: alt+pwd too long");
+    if (n > AIR_MAX_TMP) return err(LIMIT, "auth: alt+pwd too long");
     if (alt.len > 0 && alt.data)
         memcpy(tmp, alt.data, (usize)alt.len);
     if (pwd.len > 0 && pwd.data)
@@ -52,168 +159,1041 @@ int!error auth_md5_hex(StrS alt, StrS pwd, char *out33)
     md5_hex(tmp, (usize)n, out33);
     return 0;
 }
-
 /* 口令校验：每用户盐优先，空则回退全局 alt；比较走常数时间 */
 int auth_password_ok(User *u, StrS global_alt, StrS pwd)
 {
-    char hex[33] = { 0 };
-    StrS alt = S("");
+    char hex[33] = { 0 }; StrS alt = S("");
     int rc = 0;
-
-    if (!u || !u->enabled)
-        return 0;
+    if (!u || !u->enabled) return 0;
     alt = u->pwd_alt.len > 0 ? u->pwd_alt : global_alt;
     rc = auth_md5_hex(alt, pwd, hex) catch e {
         return 0;
     };
-    if (rc != 0)
-        return 0;
+    if (rc != 0) return 0;
     return air.util.str_eq_ct((StrS){ hex, 32 }, u->pwd_md5);
 }
 
-/* TODO(M3): HS256 签发，claims = sub/uid/role/iss/iat/exp/jti */
+/* ---- JWT 签发 ---- */
+
+/* 用固定 header 签一段 payload：header 是 {"alg":"HS256","typ":"JWT"}，
+ * 三段 base64url 无填充。抽出来给签发与测试构造任意 claims 用。 */
+static int!error auth_jwt_sign(State *st, StrS payload, Buf *out)
+{
+    char key[AUTH_JWT_SECRET_MAX] = { 0 }; char hb[128] = { 0 };
+    char pb[3072] = { 0 }; char signing[3400] = { 0 };
+    char sig[64] = { 0 }; u8 mac[32] = { 0 };
+    int klen = 0, hlen = 0, plen = 0, slen = 0, siglen = 0;
+    StrS hdr = S("{\"alg\":\"HS256\",\"typ\":\"JWT\"}");
+    if (!st || !out || !payload.data || payload.len <= 0)
+        return err(INVAL, "auth: sign arg");
+    klen = auth_secret_key(st, key, (int)sizeof key);
+    if (klen < 0) return err(INVAL, "auth: bad jwt secret");
+    hlen = std.encoding.base64.b64url_encode(hdr, hb, (int)sizeof hb);
+    if (hlen <= 0) return err(INVAL, "auth: header b64");
+    plen = std.encoding.base64.b64url_encode(payload, pb, (int)sizeof pb);
+    if (plen <= 0) return err(LIMIT, "auth: payload b64");
+    slen = hlen + 1 + plen;
+    if (slen >= (int)sizeof signing) return err(LIMIT, "auth: signing input");
+    memcpy(signing, hb, (usize)hlen);
+    signing[hlen] = '.';
+    memcpy(signing + hlen + 1, pb, (usize)plen);
+    std.encoding.sha256.hmac_sha256(key, (usize)klen, signing, (usize)slen,
+                                    mac);
+    siglen = std.encoding.base64.b64url_encode((char[:]){ (char *)mac, 32 },
+                                               sig, (int)sizeof sig);
+    if (siglen <= 0) return err(INVAL, "auth: sig b64");
+    air.util.buf_reset(out);
+    try air.util.buf_put(out, hb, hlen);
+    try air.util.buf_put(out, ".", 1);
+    try air.util.buf_put(out, pb, plen);
+    try air.util.buf_put(out, ".", 1);
+    try air.util.buf_put(out, sig, siglen);
+    return 0;
+}
+
+/* HS256 签发，claims = sub/uid/role/iss/iat/exp/jti（DESIGN §7.2）。
+ * out 只需要是合法 Buf（可为栈上预分配容量，避免请求路径 malloc）。 */
 int!error auth_mint_jwt(State *st, User *u, Buf *out)
 {
-    if (!st || !u || !out)
-        return err(INVAL, "auth: null arg");
-    return err(UNSUP, "auth_mint_jwt: M3");
+    char sub[1600] = { 0 }; char iss[512] = { 0 };
+    char pay[2048] = { 0 }; char jti[17] = { 0 };
+    u8 rnd[8] = { 0 }; int role = 0, sn = 0, in = 0, pn = 0;
+    i64 now_s = 0, exp_s = 0; StrS rname = S("");
+    if (!st || !u || !out) return err(INVAL, "auth: null arg");
+    if (!auth_role_of(u, &role)) return err(INVAL, "auth: bad role");
+    if (st->auth.jwt_ttl_s <= 0 || st->auth.jwt_ttl_s > 1000000000ll)
+        return err(INVAL, "auth: bad ttl");
+    rname = air.base.role_name(role);
+    sn = air.util.json_escape_into(u->email, sub, (int)sizeof sub);
+    in = air.util.json_escape_into(st->auth.jwt_issuer, iss, (int)sizeof iss);
+    if (sn < 0 || in < 0) return err(LIMIT, "auth: claim escape");
+    air.base.air_rand_bytes(rnd, 8);
+    if (air.util.hex_encode(rnd, 8, jti, (int)sizeof jti) != 16)
+        return err(INVAL, "auth: jti");
+    now_s = air.base.air_now_ms() / 1000ll;
+    exp_s = now_s + st->auth.jwt_ttl_s;
+    pn = snprintf(pay, sizeof pay,
+                  "{\"sub\":\"%.*s\",\"uid\":%lld,\"role\":\"%.*s\","
+                  "\"iss\":\"%.*s\",\"iat\":%lld,\"exp\":%lld,"
+                  "\"jti\":\"%.*s\"}",
+                  sn, sub, (long long)u->uid, rname.len, rname.data,
+                  in, iss, (long long)now_s, (long long)exp_s,
+                  16, jti);
+    if (pn <= 0 || pn >= (int)sizeof pay) return err(LIMIT, "auth: payload too large");
+    try auth_jwt_sign(st, (StrS){ pay, pn }, out);
+    return 0;
 }
 
-/* TODO(M3): std.data.jwt 验签 + exp/iss + 用户存在且 enabled + 角色以 State 为准 */
+/* ---- JWT 验签 ---- */
+
+/* 严格校验 header：必须能解析成 JSON 对象，alg 精确等于 "HS256"；typ 若
+ * 存在必须是 "JWT"。std.data.jwt 内部用子串找 HS256，这里补上语法层，
+ * 防止 `{"alg":"none","x":"HS256"}` 之类的混淆。 */
+static int auth_jwt_alg_ok(StrS hdr)
+{
+    u8 buf[512] = { 0 }; Arena a = arena_make(buf, (int)sizeof buf);
+    Arena *pa = &a;
+    Json doc = { 0 };
+    Json *root = 0;
+    Json *alg = 0;
+    Json *typ = 0;
+    if (!hdr.data || hdr.len <= 0) return 0;
+    doc = pa->json_parse((struct Str){ hdr }) catch e { return 0; };
+    root = &doc;
+    if (root->kind != JOBJ) return 0;
+    alg = root->get("alg");
+    if (!alg || alg->kind != JSTR) return 0;
+    if (!air.util.str_eq(alg->s.s, S("HS256"))) return 0;
+    typ = root->get("typ");
+    if (typ) {
+        if (typ->kind != JSTR || !air.util.str_eq(typ->s.s, S("JWT"))) return 0;
+    }
+    return 1;
+}
+
+/* JSON 数字 -> i64：只接受非负且能精确落在 f64 整数范围内的值 */
+static int auth_json_i64(Json *v, i64 *out)
+{
+    i64 x = 0;
+    if (!v || !out || v->kind != JNUM) return 0;
+    if (v->num < 0.0 || v->num > 9007199254740991.0) return 0;
+    x = (i64)v->num;
+    if ((f64)x != v->num) return 0;
+    *out = x;
+    return 1;
+}
+
+struct AuthClaims {
+    char sub[256];
+    int sub_len;
+    char iss[80];
+    int iss_len;
+    char role[16];
+    int role_len;
+    int has_role;
+    int has_uid;
+    int has_iat;
+    i64 uid;
+    i64 iat;
+    i64 exp;
+};
+
+/* 解析并校验 payload 形状；字段复制进 AuthClaims，调用方不依赖 DOM 生命周期 */
+static int auth_jwt_payload_parse(StrS pay, struct AuthClaims *c)
+{
+    u8 buf[8192] = { 0 }; Arena a = arena_make(buf, (int)sizeof buf);
+    Arena *pa = &a;
+    Json doc = { 0 };
+    Json *root = 0;
+    Json *v = 0;
+    StrS s = S("");
+    if (!c || !pay.data || pay.len <= 0) return 0;
+    memset(c, 0, sizeof *c);
+    doc = pa->json_parse((struct Str){ pay }) catch e { return 0; };
+    root = &doc;
+    if (root->kind != JOBJ) return 0;
+    v = root->get("sub");
+    if (!v || v->kind != JSTR) return 0;
+    s = v->s.s;
+    if (s.len <= 0 || s.len >= (int)sizeof c->sub) return 0;
+    memcpy(c->sub, s.data, (usize)s.len); c->sub_len = s.len;
+    v = root->get("iss");
+    if (!v || v->kind != JSTR) return 0;
+    s = v->s.s;
+    if (s.len <= 0 || s.len >= (int)sizeof c->iss) return 0;
+    memcpy(c->iss, s.data, (usize)s.len); c->iss_len = s.len;
+    v = root->get("exp");
+    if (!auth_json_i64(v, &c->exp)) return 0;
+    if (c->exp <= 0 || c->exp > 100000000000ll) return 0;
+    v = root->get("role");
+    if (v) {
+        if (v->kind != JSTR) return 0;
+        s = v->s.s;
+        if (s.len <= 0 || s.len >= (int)sizeof c->role) return 0;
+        if (air.base.role_parse(s) < 0) return 0;
+        memcpy(c->role, s.data, (usize)s.len);
+        c->role_len = s.len; c->has_role = 1;
+    }
+    v = root->get("uid");
+    if (v) {
+        if (!auth_json_i64(v, &c->uid)) return 0;
+        c->has_uid = 1;
+    }
+    v = root->get("iat");
+    if (v) {
+        if (!auth_json_i64(v, &c->iat)) return 0;
+        c->has_iat = 1;
+    }
+    v = root->get("jti");
+    if (v) {
+        if (v->kind != JSTR || v->s.s.len <= 0) return 0;
+    }
+    return 1;
+}
+
+/* 完整验签 + claims 校验 + 用户/角色以 State 为准 + 填 Identity */
+static int auth_verify_full(State *st, StrS token, Identity *out)
+{
+    char key[AUTH_JWT_SECRET_MAX] = { 0 }; char hdr[AUTH_JWT_HDR_MAX] = { 0 };
+    char pay[AUTH_JWT_PAY_MAX] = { 0 }; struct AuthClaims c = { 0 };
+    Jwt j = { 0 };
+    User *u = 0;
+    int klen = 0, ui = 0, role = 0; i64 now_ms = 0, exp_ms = 0;
+    klen = auth_secret_key(st, key, (int)sizeof key);
+    if (klen < 0) return 0;
+    j = std.data.jwt.jwt_verify(token.data, token.len, key, klen,
+                                hdr, (int)sizeof hdr, pay, (int)sizeof pay);
+    if (!j.valid || j.alg != JWT_ALG_HS256) return 0;
+    if (!auth_jwt_alg_ok(j.header.s)) return 0;
+    if (!auth_jwt_payload_parse(j.payload.s, &c)) return 0;
+    if (c.iss_len != st->auth.jwt_issuer.len
+        || !air.util.str_eq((StrS){ c.iss, c.iss_len }, st->auth.jwt_issuer))
+        return 0;
+    exp_ms = c.exp * 1000ll;
+    now_ms = air.base.air_now_ms();
+    if (now_ms > exp_ms + AUTH_EXP_SKEW_MS) return 0;
+    ui = air.state.state_find_user(st, (StrS){ c.sub, c.sub_len });
+    u = air.state.state_user(st, ui);
+    if (!u || !u->enabled) return 0;
+    if (c.has_uid && c.uid != u->uid) return 0;
+    /* role 永远取 State 记录：令牌里的 role 只保证形状合法，降权/提权立即
+     * 生效，不依赖重新签发令牌（DESIGN §7.2）。 */
+    if (!auth_role_of(u, &role)) return 0;
+    out->kind = IDENT_USER;
+    out->role = role;
+    out->email = u->email;
+    out->key_prefix = S("");
+    out->key_id = -1;
+    out->user_idx = ui;
+    out->exp_ms = exp_ms;
+    return 1;
+}
+static int auth_cache_hit(State *st, struct AuthCacheEnt *e, Identity *out,
+                          i64 now_ms)
+{
+    User *u = 0;
+    int ui = 0, role = 0;
+    if (now_ms > e->exp_ms + AUTH_EXP_SKEW_MS) { e->used = 0; return 0; }
+    ui = air.state.state_find_user(st, (StrS){ e->email, e->email_len });
+    u = air.state.state_user(st, ui);
+    if (!u || !u->enabled || u->uid != e->uid
+        || !auth_role_of(u, &role)) { e->used = 0; return 0; }
+    out->kind = IDENT_USER;
+    out->role = role;
+    out->email = u->email;
+    out->key_prefix = S("");
+    out->key_id = -1;
+    out->user_idx = ui;
+    out->exp_ms = e->exp_ms;
+    return 1;
+}
+static struct AuthWorkerPool *auth_worker_pool(void)
+{
+    static struct AuthWorkerPool pool = { 0 }; return &pool;
+}
+
+/* 找当前线程的 worker 表；没有则 mmap 一张零初始化表挂进空闲槽。 */
+static struct AuthWorker *auth_worker(void)
+{
+    struct AuthWorkerPool *p = auth_worker_pool();
+    SpinLock *lk = &p->lock;
+    struct AuthWorker *w = 0;
+    unsigned long tid = pthread_self();
+    int i = 0;
+    lk->lock();
+    for (i = 0; i < p->n; i++)
+        if (p->tid[i] == tid) { w = p->w[i]; break; }
+    if (!w && p->n < AUTH_WORKER_MAX) {
+        void *m = mmap(0, (unsigned long)sizeof(struct AuthWorker),
+                       PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS,
+                       -1, 0);
+        if (m != MAP_FAILED) {
+            w = (struct AuthWorker *)m; p->tid[p->n] = tid;
+            p->w[p->n] = w; p->n++;
+        }
+    }
+    lk->unlock();
+    return w;
+}
+static struct AuthCacheEnt *auth_cache_tab(void)
+{
+    struct AuthWorker *w = auth_worker(); return w ? w->cache : 0;
+}
+static struct AuthLoginBucket *auth_login_tab(void)
+{
+    struct AuthWorker *w = auth_worker(); return w ? w->login : 0;
+}
+static void auth_cache_put(State *st, StrS token, const u8 *th,
+                           const Identity *id)
+{
+    struct AuthCacheEnt *e = 0;
+    User *u = 0;
+    int idx = 0;
+    if (!st || !token.data || !th || !id) return;
+    if (id->email.len <= 0 || id->email.len > AUTH_CACHE_EMAIL) return;
+    if (id->user_idx < 0 || id->user_idx >= st->nusers) return;
+    u = &st->users[id->user_idx];
+    idx = (int)(auth_fnv1a(token) & AUTH_CACHE_MASK);
+    e = auth_cache_tab();
+    if (!e) return;
+    e = &e[idx];
+    memcpy(e->token_hash, th, 32);
+    memcpy(e->email, id->email.data, (usize)id->email.len);
+    e->email_len = id->email.len;
+    e->role = id->role;
+    e->uid = u->uid;
+    e->user_idx = id->user_idx;
+    e->exp_ms = id->exp_ms;
+    e->used = 1;
+}
+
+/* 验签入口：先查每 worker 缓存；命中仍复查 exp 与用户 enabled/role。
+ * 缓存未命中才做完整 HMAC 验签与 claims 校验。 */
 int auth_verify_jwt(State *st, StrS token, Identity *out)
 {
-    if (!st || !out || token.len <= 0)
-        return 0;
-    return 0;
+    u8 th[32] = { 0 };
+    struct AuthCacheEnt *e = 0;
+    struct AuthCacheEnt *tab = 0;
+    int idx = 0; i64 now_ms = 0;
+    if (!st || !out || !token.data || token.len <= 0
+        || token.len > AUTH_TOKEN_MAX) return 0;
+    auth_ident_reset(out);
+    std.encoding.sha256.sha256(token.data, (usize)token.len, th);
+    idx = (int)(auth_fnv1a(token) & AUTH_CACHE_MASK);
+    tab = auth_cache_tab();
+    now_ms = air.base.air_now_ms();
+    if (tab) {
+        e = &tab[idx];
+        if (e->used && e->email_len > 0
+            && std.encoding.sha256.sha256_eq(e->token_hash, th)) {
+            if (auth_cache_hit(st, e, out, now_ms)) return 1;
+        }
+    }
+    if (!auth_verify_full(st, token, out)) return 0;
+    auth_cache_put(st, token, th, out);
+    return 1;
 }
 
-/* TODO(M3): prefix 查 strmap -> sha256(key) -> str_eq_ct -> enabled/expires */
+/* ---- API Key ---- */
+
+/* 形态：sk-air- + 32 hex（共 39 字节，DESIGN §7.3 / e2e 用例钉死） */
+static int auth_key_shape_ok(StrS k)
+{
+    int i = 0;
+    if (k.len != 39 || !k.data) return 0;
+    if (!air.util.str_prefix(k, S("sk-air-"))) return 0;
+    for (i = 7; i < k.len; i++) {
+        char c = k.data[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+              || (c >= 'A' && c <= 'F'))) return 0;
+    }
+    return 1;
+}
+
+/* prefix 查 State.key_idx -> 整串 sha256 -> 常数时间比 -> enabled/expires/用户 */
 int auth_key_lookup(State *st, StrS bearer, Identity *out)
 {
-    if (!st || !out || bearer.len <= 0)
-        return 0;
-    return 0;
+    char hex[65] = { 0 };
+    ApiKey *k = 0;
+    User *u = 0;
+    int ki = 0, ui = 0, role = 0; i64 now_ms = 0;
+    StrS prefix = S("");
+    if (!st || !out || bearer.len <= 0) return 0;
+    auth_ident_reset(out);
+    if (!auth_key_shape_ok(bearer)) return 0;
+    prefix = (StrS){ bearer.data, 15 };       /* sk-air- + 前 8 hex */
+    ki = air.state.state_find_key(st, prefix);
+    if (ki < 0 || ki >= st->nkeys) return 0;
+    k = &st->keys[ki];
+    if (!k->enabled) return 0;
+    now_ms = air.base.air_now_ms();
+    if (k->expires_ms > 0 && now_ms >= k->expires_ms) return 0;
+    std.encoding.sha256.sha256_hex(bearer.data, (usize)bearer.len, hex);
+    if (!air.util.str_eq_ct((StrS){ hex, 64 }, k->sha256)) return 0;
+    ui = air.state.state_find_user(st, k->email);
+    u = air.state.state_user(st, ui);
+    if (!u || !u->enabled || !auth_role_of(u, &role)) return 0;
+    out->kind = IDENT_KEY;
+    out->role = role;
+    out->email = u->email;
+    out->key_prefix = k->prefix;
+    out->key_id = k->id;
+    out->user_idx = ui;
+    out->exp_ms = k->expires_ms;
+    return 1;
 }
 
-/* Bearer 分支：JWT / sk-air-* key / 无。1 认出来了，0 没有，-1 有但无效 */
+/* Bearer 分支：1 认出来了，0 没有，-1 有但无效 */
 int auth_identify(State *st, StrS authorization, Identity *out)
 {
-    if (!st || !out)
-        return -1;
-    if (authorization.len <= 0)
-        return 0;
-    /* TODO(M3): 剥 "Bearer " 前缀后分发到 verify_jwt / key_lookup */
-    return 0;
+    StrS tok = S("");
+    if (!st || !out) return -1;
+    auth_ident_reset(out);
+    if (authorization.len <= 7 || !authorization.data) return 0;
+    if (!air.util.str_ieq((StrS){ authorization.data, 7 }, S("Bearer "))) return 0;
+    tok = (StrS){ authorization.data + 7, authorization.len - 7 };
+    tok = air.util.str_trim(tok);
+    if (tok.len <= 0) return 0;
+    if (air.util.str_prefix(tok, S("sk-air-")))
+        return auth_key_lookup(st, tok, out) ? 1 : -1;
+    return auth_verify_jwt(st, tok, out) ? 1 : -1;
 }
 
-/* RBAC：need_role 是下限（ROLE_ANON < USER < ADMIN < SUPERADMIN） */
+/* RBAC：need_role 是下限（ROLE_ANON < USER < ADMIN < SUPERADMIN）。
+ * 匿名（role=ANON）只够 ROLE_ANON；停用用户更早就在 verify/key 被拒。 */
 int auth_allow(const Identity *id, int need_role)
 {
-    if (!id)
-        return need_role <= ROLE_ANON ? 1 : 0;
+    if (need_role <= ROLE_ANON) return 1;
+    if (!id) return 0;
+    if (id->role <= ROLE_ANON) return 0;
     return id->role >= need_role ? 1 : 0;
 }
 
 void auth_cache_flush(void)
 {
-    /* TODO(M3): 每 worker 的 4096 直接映射令牌缓存清空 */
+    struct AuthCacheEnt *tab = auth_cache_tab();
+    int i = 0;
+    if (!tab) return;
+    for (i = 0; i < AUTH_CACHE_SLOTS; i++) {
+        tab[i].used = 0;
+        tab[i].email_len = 0;
+    }
 }
 
-/* POST /auth/login（M3）：M0 返回 -1，由 air.app 回 501 */
+/* ---- 登录限速（节点内内存近似） ---- */
+
+/* 登录限速统一出口：action 0=rate_take/1=note_fail/2=note_ok/3=reset。
+ * 每 worker 一张表（随 AuthWorker mmap）；按 email 的 fnv1a 直接映射，
+ * 碰撞时共享配额（保守限流）。表拿不到时 rate_take 失败关闭（429）。 */
+static int auth_login_gate(StrS email, int action, i64 now_ms)
+{
+    struct AuthLoginBucket *tab = auth_login_tab();
+    u64 h = 0;
+    int i = 0, idx = 0;
+    if (!tab) return 0;
+    if (action == 3) {
+        for (i = 0; i < AUTH_LOGIN_BUCKETS; i++) {
+            tab[i].used = 0; tab[i].email_hash = 0;
+            tab[i].window_start_ms = 0; tab[i].window_count = 0;
+            tab[i].fail_count = 0; tab[i].backoff_until_ms = 0;
+        }
+        return 0;
+    }
+    h = auth_fnv1a(email);
+    idx = (int)(h & AUTH_LOGIN_MASK);
+    if (!tab[idx].used) {
+        tab[idx].used = 1; tab[idx].email_hash = h;
+        tab[idx].window_start_ms = 0; tab[idx].window_count = 0;
+        tab[idx].fail_count = 0; tab[idx].backoff_until_ms = 0;
+    }
+    if (action == 0) {
+        if (now_ms < tab[idx].backoff_until_ms) return 0;
+        if (tab[idx].window_start_ms <= 0
+            || now_ms - tab[idx].window_start_ms >= AUTH_LOGIN_WINDOW_MS) {
+            tab[idx].window_start_ms = now_ms; tab[idx].window_count = 0;
+        }
+        if (tab[idx].window_count >= AUTH_LOGIN_MAX_MIN) return 0;
+        tab[idx].window_count++;
+        return 1;
+    }
+    if (action == 1) {
+        tab[idx].fail_count++;
+        if (tab[idx].fail_count >= AUTH_LOGIN_FAIL_MAX)
+            tab[idx].backoff_until_ms = now_ms + AUTH_LOGIN_BACKOFF_MS;
+        return 0;
+    }
+    tab[idx].fail_count = 0; tab[idx].backoff_until_ms = 0;
+    return 0;
+}
+static void auth_login_reset(void)
+{
+    (void)auth_login_gate(S(""), 3, 0);
+}
+
+/* ---- POST /auth/login ---- */
+
+/* 严格 JSON 解析 {email, password}，字段解码后复制到调用方缓冲。
+ * 非法 JSON / 非对象 / 缺字段 / 类型不符 -> 0（400）；纯字符串不分配。 */
+static int auth_login_parse(StrS body, char *email, int ecap, int *elen,
+                            char *pwd, int pcap, int *plen)
+{
+    u8 buf[8192] = { 0 }; Arena a = arena_make(buf, (int)sizeof buf);
+    Arena *pa = &a;
+    Json doc = { 0 }; Json *root = 0, *ej = 0, *pj = 0;
+    StrS es = S(""), ps = S("");
+    if (!body.data || body.len <= 0 || body.len > 8192) return 0;
+    doc = pa->json_parse((struct Str){ body }) catch e { return 0; };
+    root = &doc;
+    if (root->kind != JOBJ) return 0;
+    ej = root->get("email"); pj = root->get("password");
+    if (!ej || ej->kind != JSTR || !pj || pj->kind != JSTR) return 0;
+    es = ej->s.s; ps = pj->s.s;
+    if (es.len < 0 || es.len >= ecap || ps.len < 0 || ps.len >= pcap) return 0;
+    if (es.len > 0) memcpy(email, es.data, (usize)es.len);
+    if (ps.len > 0) memcpy(pwd, ps.data, (usize)ps.len);
+    email[es.len] = 0; pwd[ps.len] = 0;
+    *elen = es.len; *plen = ps.len;
+    return 1;
+}
+
+/* 登录纯逻辑：填 *status（200/400/401/429/500），200 时 out 是响应 JSON。
+ * 不区分「用户不存在」与「口令错」，统一 401（调用方统一文案）。 */
+static void auth_login_build(State *st, StrS body, Buf *out, int *status)
+{
+    char email[AUTH_EMAIL_MAX + 1] = { 0 }; char pwd[AUTH_PWD_MAX + 1] = { 0 };
+    char tok_buf[1024] = { 0 }; char resp[3072] = { 0 };
+    char esc[1024] = { 0 }; Buf tok = { tok_buf, 0, (int)sizeof tok_buf };
+    int elen = 0, plen = 0, ui = 0, role = 0, n = 0, en = 0, rc = 0; i64 now_ms = 0;
+    User *u = 0;
+    StrS email_s = S(""), pwd_s = S(""), rname = S("");
+    *status = 400;
+    if (!st || !out) { *status = 500; return; }
+    if (!auth_login_parse(body, email, (int)sizeof email, &elen, pwd,
+                          (int)sizeof pwd, &plen)) return;
+    email_s = (StrS){ email, elen };
+    pwd_s = (StrS){ pwd, plen };
+    now_ms = air.base.air_now_ms();
+    if (!auth_login_gate(email_s, 0, now_ms)) { *status = 429; return; }
+    ui = air.state.state_find_user(st, email_s);
+    u = air.state.state_user(st, ui);
+    if (!u || !u->enabled
+        || !auth_password_ok(u, st->auth.pwd_alt, pwd_s)) {
+        auth_login_gate(email_s, 1, now_ms); *status = 401; return;
+    }
+    if (!auth_role_of(u, &role)) {
+        auth_login_gate(email_s, 1, now_ms); *status = 401; return;
+    }
+    rc = auth_mint_jwt(st, u, &tok) catch e { rc = -1; };
+    if (rc != 0 || tok.len <= 0) { *status = 500; return; }
+    (void)auth_login_gate(email_s, 2, 0);
+    rname = air.base.role_name(role);
+    en = air.util.json_escape_into(email_s, esc, (int)sizeof esc);
+    if (en < 0) { *status = 500; return; }
+    n = snprintf(resp, sizeof resp,
+                 "{\"token\":\"%.*s\",\"token_type\":\"Bearer\","
+                 "\"expires_in\":%lld,\"email\":\"%.*s\",\"role\":\"%.*s\"}",
+                 tok.len, tok.p, (long long)st->auth.jwt_ttl_s,
+                 en, esc, rname.len, rname.data);
+    if (n <= 0 || n >= (int)sizeof resp) { *status = 500; return; }
+    rc = air.util.buf_put(out, resp, n) catch e { *status = 500; return; };
+    (void)rc;
+    *status = 200;
+}
+
+/* 处理登录请求：conn 是 air.http.HttpConn*，请求体取 hc_req(c)->body。
+ * 响应体在栈上拼，再交给 http_reply_*，整个路径不 malloc。 */
+static async int auth_login_serve(void *conn, void *state)
+{
+    HttpConn *c = (HttpConn *)conn;
+    State *st = (State *)state;
+    char resp_buf[4096] = { 0 }; Buf out = { resp_buf, 0, (int)sizeof resp_buf };
+    Request *req = 0;
+    StrS body = S(""); int status = 400;
+    if (!st || !c) return -1;
+    req = air.http.hc_req(c);
+    body = req ? req->body : S("");
+    auth_login_build(st, body, &out, &status);
+    if (status == 200)
+        return await air.http.http_reply_json(c, 200, air.util.buf_str(&out));
+    if (status == 400)
+        return await air.http.http_reply_error(c, 400, S("bad_request"),
+                                               S("invalid JSON or missing field"));
+    if (status == 401)
+        return await air.http.http_reply_error(c, 401,
+            S("invalid_credentials"), S("invalid credentials"));
+    if (status == 429)
+        return await air.http.http_reply_error(c, 429,
+            S("too_many_requests"), S("too many requests"));
+    return await air.http.http_reply_error(c, 500, S("internal_error"),
+                                           S("login failed"));
+}
+
+/* POST /auth/login。app.c6 目前在 M0 路由里传 0（见报告），此约定下返回
+ * -1 由 app 回 501；M5 接上 HttpConn 后直接走 auth_login_serve。 */
 async int h_login(void *conn)
 {
-    if (!conn)
+    HttpConn *c = (HttpConn *)conn;
+    StateRef r = { 0 }; int rc = 0;
+    if (!c) return -1;
+    r = air.state.state_acquire();
+    if (!r.st)
+        return await air.http.http_reply_error(c, 503,
+            S("service_unavailable"), S("state not ready"));
+    rc = await auth_login_serve((void *)c, (void *)r.st);
+    air.state.state_release(r);
+    return rc;
+}
+
+/* ====================================================================
+ * 测试
+ * ==================================================================== */
+#define AUTH_T_SECRET "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+#define AUTH_T_ALT    "0123456789abcdef0123456789abcdef"
+#define AUTH_CHK(c, n, m) do { if (!(c)) return err(n, m); } while (0)
+static void auth_t_reset_all(void)
+{
+    auth_cache_flush();
+    auth_login_reset();
+}
+
+/* 单用户栈上 State；索引由 strmap_build 建，调用方 defer free */
+static int auth_t_one_user(State *st, User *u, StrS *uk, char *email,
+                           char *role, int enabled, i64 uid)
+{
+    int rc = 0;
+    memset(st, 0, sizeof *st);
+    memset(u, 0, sizeof *u);
+    st->version = 1; st->auth.jwt_issuer = S("airouter");
+    st->auth.jwt_ttl_s = 86400; st->auth.jwt_secret = S(AUTH_T_SECRET);
+    st->auth.pwd_alt = S(AUTH_T_ALT); u->uid = uid;
+    u->email = (StrS){ email, (int)strlen(email) };
+    u->role = (StrS){ role, (int)strlen(role) };
+    u->enabled = enabled; u->pwd_alt = S(AUTH_T_ALT);
+    u->pwd_md5 = S("00000000000000000000000000000000");
+    st->users = u; st->nusers = 1; uk[0] = u->email;
+    rc = air.util.strmap_build(&st->user_idx, uk, 1) catch e { return -1; };
+    return rc;
+}
+static int auth_t_pwd(User *u, char *pwd, char *hex)
+{
+    int rc = auth_md5_hex(u->pwd_alt,
+                          (StrS){ pwd, (int)strlen(pwd) }, hex) catch e {
         return -1;
-    return -1;
-}
-
-test "md5(alt+pwd) 已知向量：alt 与 pwd 按字节拼接" {
-    char hex[33] = { 0 };
-    int rc = auth_md5_hex(S("salt"), S("pass"), hex) catch e {
-        return err(e.id, e.msg);
     };
+    if (rc != 0) return -1;
+    u->pwd_md5 = (StrS){ hex, 32 }; return 0;
+}
+static int auth_t_add_key(State *st, ApiKey *k, StrS *kk, char *secret,
+                          char *sha_out)
+{
+    int rc = 0;
+    st->keys = k; st->nkeys = 1; memset(k, 0, sizeof *k);
+    k->id = 7; k->email = st->users[0].email;
+    k->prefix = (StrS){ secret, 15 };
+    std.encoding.sha256.sha256_hex(secret, (usize)strlen(secret), sha_out);
+    k->sha256 = (StrS){ sha_out, 64 };
+    k->enabled = 1; k->expires_ms = 0; kk[0] = k->prefix;
+    rc = air.util.strmap_build(&st->key_idx, kk, 1) catch e { return -1; };
+    return rc;
+}
 
-    (void)rc;
-    if (strlen(hex) != 32)
-        return err(1, "应为 32 个 hex");
-    /* md5("saltpass") = 6c8c2f6e0c4f2d8f1e1b5a0d0d0c0b0a 之类的定值：
-     * 这里只断言「同样的输入给同样的输出」，具体向量留给 M3 的测试钉死 */
-    {
-        char hex2[33] = { 0 };
-        int rc2 = auth_md5_hex(S("salt"), S("pass"), hex2) catch e {
-            return err(e.id, e.msg);
-        };
-
-        (void)rc2;
-        if (memcmp(hex, hex2, 33) != 0)
-            return err(2, "同样的输入两次结果不同");
+/* 真 HttpConn 形态：socketpair -> hc_new -> 解析 POST -> 等 task -> 读响应 */
+static int auth_t_login_http(State *st, char *body, char *resp, int rcap)
+{
+    int fds[2] = { -1, -1 }, rn = 0, n = 0, rc = 0; char req[1024] = { 0 };
+    HttpConn *c = 0;
+    struct auth_login_serve_task *t = 0;
+    if (!st || !body || !resp || rcap <= 1) return -1;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return -1;
+    rn = snprintf(req, sizeof req,
+                  "POST /auth/login HTTP/1.1\r\nHost: h\r\n"
+                  "Content-Length: %d\r\n\r\n%s",
+                  (int)strlen(body), body);
+    c = air.http.hc_new(fds[0], 4096);
+    if (!c || rn <= 0 || rn >= (int)sizeof req
+        || air.http.hc_feed(c, req, rn) != 0 || air.http.hc_parse(c) != 1) {
+        if (c) air.http.hc_destroy(c);
+        close(fds[0]); close(fds[1]); return -1;
     }
+    t = auth_login_serve((void *)c, (void *)st);
+    rc = __c6_co_wait(t);
+    if (rc == 0) rc = t->val;
+    __c6_co_destroy(t);
+    n = (int)read(fds[1], resp, (usize)(rcap - 1));
+    if (n > 0) resp[n] = 0;
+    air.http.hc_destroy(c);
+    close(fds[0]); close(fds[1]);
+    if (rc != 0 || n <= 0) return -1;
+    return n;
 }
-
-test "alt 为空等价于只用口令" {
-    char a[33] = { 0 };
-    char b[33] = { 0 };
-
+static int auth_t_claims(State *st, char *sub, char *iss, i64 exp, Buf *out)
+{
+    char pay[512] = { 0 };
+    int n = snprintf(pay, sizeof pay,
+        "{\"sub\":\"%s\",\"uid\":42,\"role\":\"user\",\"iss\":\"%s\","
+        "\"iat\":%lld,\"exp\":%lld,\"jti\":\"0000000000000000\"}",
+        sub, iss, (long long)(exp - 3600), (long long)exp);
+    if (n <= 0 || n >= (int)sizeof pay) return -1;
+    return auth_jwt_sign(st, (StrS){ pay, n }, out) catch e { return -1; };
+}
+test "md5 与口令校验：已知向量、空 alt、错口令/禁用/全局 alt 回退" {
+    User u = { 0 }; char hex[33] = { 0 }, a[33] = { 0 }, ghex[33] = { 0 };
+    try auth_md5_hex(S("salt"), S("pass"), hex);
+    AUTH_CHK(air.util.str_eq((StrS){ hex, 32 },
+             S("f9c1e496823ebd52340672dc1cb2d87f")), 1, "md5(saltpass) 向量不符");
     try auth_md5_hex(S(""), S("pw"), a);
-    try auth_md5_hex(S(""), S("pw"), b);
-    if (memcmp(a, b, 33) != 0)
-        return err(1, "空 alt 两次不同");
-}
-
-test "口令校验：对的通过、错的/禁用的/超长不通过" {
-    User u = { 0 };
-    char hex[33] = { 0 };
-    int ok = 0;
-
-    u.uid = 1;
-    u.enabled = 1;
-    u.pwd_alt = S("pepper");
+    AUTH_CHK(air.util.str_eq((StrS){ a, 32 },
+             S("8fe4c11451281c094a6578e6ddbf5eed")), 2, "空 alt 向量");
+    u.uid = 1; u.enabled = 1; u.pwd_alt = S("pepper");
     try auth_md5_hex(u.pwd_alt, S("s3cret"), hex);
     u.pwd_md5 = (StrS){ hex, 32 };
-    ok = auth_password_ok(&u, S(""), S("s3cret"));
-    if (!ok)
-        return err(1, "正确口令应通过");
-    if (auth_password_ok(&u, S(""), S("s3cret ")))
-        return err(2, "错口令不该通过");
+    AUTH_CHK(auth_password_ok(&u, S(""), S("s3cret"))
+        && !auth_password_ok(&u, S(""), S("s3cret "))
+        && !auth_password_ok(0, S(""), S("s3cret")), 3, "口令校验不对");
     u.enabled = 0;
-    if (auth_password_ok(&u, S(""), S("s3cret")))
-        return err(3, "禁用用户不该通过");
-    if (auth_password_ok(0, S(""), S("s3cret")))
-        return err(4, "空用户不该通过");
+    AUTH_CHK(!auth_password_ok(&u, S(""), S("s3cret")), 4, "禁用用户不该通过");
+    u.enabled = 1; u.pwd_alt = S("");
+    try auth_md5_hex(S(AUTH_T_ALT), S("globalpw"), ghex);
+    u.pwd_md5 = (StrS){ ghex, 32 };
+    AUTH_CHK(auth_password_ok(&u, S(AUTH_T_ALT), S("globalpw"))
+        && !auth_password_ok(&u, S(AUTH_T_ALT), S("wrongpw")), 5, "全局 alt 回退");
 }
-
-test "RBAC 是角色下限" {
-    Identity id = { 0 };
-
-    id.role = ROLE_USER;
-    if (!auth_allow(&id, ROLE_USER) || auth_allow(&id, ROLE_ADMIN))
-        return err(1, "user 不该过 admin");
-    id.role = ROLE_SUPERADMIN;
-    if (!auth_allow(&id, ROLE_SUPERADMIN))
-        return err(2, "superadmin 应过");
-    if (!auth_allow(0, ROLE_ANON) || auth_allow(0, ROLE_USER))
-        return err(3, "匿名只到 ROLE_ANON");
-}
-
-test "未实现的 JWT/key 路径老实返回 0" {
-    State st = { 0 };
-    Identity id = { 0 };
-    Buf b = { 0, 0, 0 };
-
-    try air.util.buf_init(&b, 0);
-    defer air.util.buf_free(&b);
-    {
-        int rc = auth_mint_jwt(&st, 0, &b) catch e {
-            if (e.id != INVAL)
-                return err(1, "空 user 该报 INVAL");
-            return 0;
-        };
-
-        if (rc != 0)
-            return err(2, "意外成功");
+test "RBAC 授权矩阵：4 角色 × 4 need_role，匿名一律拒" {
+    int roles[4] = { ROLE_ANON, ROLE_USER, ROLE_ADMIN, ROLE_SUPERADMIN };
+    Identity id = { 0 }; int i = 0, need = 0;
+    for (i = 0; i < 4; i++) {
+        memset(&id, 0, sizeof id);
+        id.kind = roles[i] == ROLE_ANON ? IDENT_NONE : IDENT_USER;
+        id.role = roles[i];
+        for (need = 0; need <= ROLE_SUPERADMIN; need++) {
+            int want = need <= ROLE_ANON
+                || (roles[i] >= ROLE_USER && roles[i] >= need);
+            AUTH_CHK(auth_allow(&id, need) == want, 1 + i * 4 + need, "矩阵不符");
+        }
     }
-    if (auth_verify_jwt(&st, S("x.y.z"), &id) != 0)
-        return err(3, "M0 不该验出身份");
-    if (auth_key_lookup(&st, S("sk-air-1234"), &id) != 0)
-        return err(4, "M0 不该查到 key");
+    AUTH_CHK(auth_allow(0, ROLE_ANON) && !auth_allow(0, ROLE_USER)
+             && !auth_allow(0, ROLE_SUPERADMIN), 20, "空身份只到 ROLE_ANON");
+}
+test "JWT 往返：header/claims 字段逐个断言且 Identity 正确" {
+    State st = { 0 }; User u = { 0 };
+    StrS uk[1] = { S("") }, t = S(""); Identity id = { 0 };
+    Buf tok = { 0, 0, 0 }; char hb[256] = { 0 }, pb[1024] = { 0 };
+    u8 jb[2048] = { 0 }; Arena a = arena_make(jb, (int)sizeof jb);
+    Arena *pa = &a;
+    Json doc = { 0 };
+    Json *root = 0;
+    int d1 = 0, d2 = 0, hl = 0, pl = 0; i64 iat = 0, exp = 0;
+    auth_t_reset_all();
+    AUTH_CHK(auth_t_one_user(&st, &u, uk, "alice@example.com", "user", 1, 42)
+             == 0, 1, "建 State 失败");
+    defer air.util.strmap_free(&st.user_idx);
+    try air.util.buf_init(&tok, 0);
+    defer air.util.buf_free(&tok);
+    try auth_mint_jwt(&st, &u, &tok);
+    t = air.util.buf_str(&tok);
+    d1 = air.util.str_find_from(t, S("."), 0);
+    d2 = air.util.str_find_from(t, S("."), d1 + 1);
+    AUTH_CHK(d1 > 0 && d2 > d1 + 1 && d2 < t.len - 1, 2, "三段结构不对");
+    hl = std.encoding.base64.b64url_decode((StrS){ t.data, d1 }, hb,
+                                           (int)sizeof hb);
+    pl = std.encoding.base64.b64url_decode(
+        (StrS){ t.data + d1 + 1, d2 - d1 - 1 }, pb, (int)sizeof pb);
+    AUTH_CHK(hl > 0 && pl > 0 && air.util.str_eq((StrS){ hb, hl },
+             S("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")), 3, "header 不对");
+    doc = pa->json_parse((struct Str){ (StrS){ pb, pl } }) catch e {
+        return err(4, "payload 不是 JSON");
+    };
+    root = &doc;
+    AUTH_CHK(root->kind == JOBJ
+        && air.util.str_eq(root->get("sub")->s.s, S("alice@example.com"))
+        && air.util.str_eq(root->get("role")->s.s, S("user"))
+        && air.util.str_eq(root->get("iss")->s.s, S("airouter"))
+        && (i64)root->get("uid")->num == 42
+        && root->get("jti")->s.s.len == 16, 5, "claims 字段不对");
+    iat = (i64)root->get("iat")->num;
+    exp = (i64)root->get("exp")->num;
+    AUTH_CHK(iat > 0 && exp - iat == st.auth.jwt_ttl_s, 6, "iat/exp 不对");
+    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 1 && id.kind == IDENT_USER
+        && id.role == ROLE_USER && id.key_id == -1 && id.user_idx == 0
+        && id.key_prefix.len == 0 && id.exp_ms == exp * 1000ll
+        && air.util.str_eq(id.email, S("alice@example.com")), 9, "Identity 不对");
+}
+test "JWT 篡改：签名/payload/alg=none/截断全部拒绝" {
+    State st = { 0 }; User u = { 0 };
+    StrS uk[1] = { S("") }, t = S(""); Identity id = { 0 };
+    Buf tok = { 0, 0, 0 }; char bad[1024] = { 0 }, none[2048] = { 0 };
+    int d1 = 0, d2 = 0, n = 0;
+    auth_t_reset_all();
+    AUTH_CHK(auth_t_one_user(&st, &u, uk, "alice@example.com", "user", 1, 42)
+             == 0, 1, "建 State 失败");
+    defer air.util.strmap_free(&st.user_idx);
+    try air.util.buf_init(&tok, 0);
+    defer air.util.buf_free(&tok);
+    try auth_mint_jwt(&st, &u, &tok);
+    t = air.util.buf_str(&tok);
+    d1 = air.util.str_find_from(t, S("."), 0);
+    d2 = air.util.str_find_from(t, S("."), d1 + 1);
+    memcpy(bad, t.data, (usize)t.len);
+    bad[t.len - 1] = (bad[t.len - 1] == 'A') ? 'B' : 'A';
+    AUTH_CHK(auth_verify_jwt(&st, (StrS){ bad, t.len }, &id) == 0, 2, "改签名");
+    memcpy(bad, t.data, (usize)t.len);
+    bad[d1 + 2] = (bad[d1 + 2] == 'A') ? 'B' : 'A';
+    AUTH_CHK(auth_verify_jwt(&st, (StrS){ bad, t.len }, &id) == 0, 3, "改 payload");
+    n = snprintf(none, sizeof none, "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.%.*s.",
+                 d2 - d1 - 1, t.data + d1 + 1);
+    AUTH_CHK(n > 0 && auth_verify_jwt(&st, (StrS){ none, n }, &id) == 0, 4,
+             "alg=none 必须拒绝");
+    AUTH_CHK(auth_verify_jwt(&st, (StrS){ t.data, t.len - 5 }, &id) == 0
+        && auth_verify_jwt(&st, (StrS){ t.data, d1 }, &id) == 0
+        && auth_verify_jwt(&st, S("x.y.z"), &id) == 0, 7, "截断/乱码");
+}
+test "JWT 过期与 iss：30s 偏移内通过、120s 过期拒绝、iss 不符拒绝" {
+    State st = { 0 }; User u = { 0 };
+    StrS uk[1] = { S("") }; Identity id = { 0 };
+    Buf tok = { 0, 0, 0 }; i64 now_s = 0;
+    auth_t_reset_all();
+    AUTH_CHK(auth_t_one_user(&st, &u, uk, "alice@example.com", "user", 1, 42)
+             == 0, 1, "建 State 失败");
+    defer air.util.strmap_free(&st.user_idx);
+    try air.util.buf_init(&tok, 0);
+    defer air.util.buf_free(&tok);
+    now_s = air.base.air_now_ms() / 1000ll;
+    AUTH_CHK(auth_t_claims(&st, "alice@example.com", "airouter", now_s - 30,
+             &tok) == 0, 2, "签过期 30s 令牌失败");
+    AUTH_CHK(auth_verify_jwt(&st, air.util.buf_str(&tok), &id) == 1, 3,
+             "过期 30s 在 60s 偏移内应通过");
+    AUTH_CHK(auth_t_claims(&st, "alice@example.com", "airouter", now_s - 120,
+             &tok) == 0, 4, "签过期 120s 令牌失败");
+    AUTH_CHK(auth_verify_jwt(&st, air.util.buf_str(&tok), &id) == 0, 5,
+             "过期 120s 应拒绝");
+    AUTH_CHK(auth_t_claims(&st, "alice@example.com", "evil", now_s + 3600,
+             &tok) == 0, 6, "签坏 iss 令牌失败");
+    AUTH_CHK(auth_verify_jwt(&st, air.util.buf_str(&tok), &id) == 0, 7,
+             "iss 不符应拒绝");
+}
+test "JWT 角色与用户状态：role 取 State、停用/不存在拒绝" {
+    State st = { 0 }; User u = { 0 };
+    StrS uk[1] = { S("") }; Identity id = { 0 };
+    Buf tok = { 0, 0, 0 }, badtok = { 0, 0, 0 }; i64 now_s = 0;
+    auth_t_reset_all();
+    AUTH_CHK(auth_t_one_user(&st, &u, uk, "alice@example.com",
+             "superadmin", 1, 42) == 0, 1, "建 State 失败");
+    defer air.util.strmap_free(&st.user_idx);
+    try air.util.buf_init(&tok, 0);
+    defer air.util.buf_free(&tok);
+    try air.util.buf_init(&badtok, 0);
+    defer air.util.buf_free(&badtok);
+    try auth_mint_jwt(&st, &u, &tok);
+    AUTH_CHK(auth_verify_jwt(&st, air.util.buf_str(&tok), &id) == 1
+             && id.role == ROLE_SUPERADMIN, 2, "初始角色应是 superadmin");
+    u.role = S("user");
+    auth_cache_flush();
+    AUTH_CHK(auth_verify_jwt(&st, air.util.buf_str(&tok), &id) == 1
+             && id.role == ROLE_USER, 3, "令牌 superadmin/State user 必须降权");
+    u.enabled = 0;
+    AUTH_CHK(auth_verify_jwt(&st, air.util.buf_str(&tok), &id) == 0, 4,
+             "停用用户必须拒绝（含缓存命中）");
+    u.enabled = 1;
+    now_s = air.base.air_now_ms() / 1000ll;
+    AUTH_CHK(auth_t_claims(&st, "ghost@example.com", "airouter",
+             now_s + 3600, &badtok) == 0, 5, "签 ghost 令牌失败");
+    AUTH_CHK(auth_verify_jwt(&st, air.util.buf_str(&badtok), &id) == 0, 6,
+             "State 不存在的用户必须拒绝");
+}
+test "API Key：正确通过，改 1 位/过期/密钥停用/用户停用/前缀不存在均失败" {
+    State st = { 0 }; User u = { 0 };
+    ApiKey k = { 0 }; StrS uk[1] = { S("") }, kk[1] = { S("") };
+    Identity id = { 0 }; char ksec[] = "sk-air-0123456789abcdef0123456789abcdef";
+    char khash[65] = { 0 }, bad[64] = { 0 };
+    auth_t_reset_all();
+    AUTH_CHK(auth_t_one_user(&st, &u, uk, "alice@example.com", "user", 1, 42)
+             == 0, 1, "建 State 失败");
+    defer air.util.strmap_free(&st.user_idx);
+    defer air.util.strmap_free(&st.key_idx);
+    AUTH_CHK(auth_t_add_key(&st, &k, kk, ksec, khash) == 0, 2, "建 key 索引");
+    AUTH_CHK(auth_key_lookup(&st, (StrS){ ksec, 39 }, &id) == 1
+        && id.kind == IDENT_KEY && id.role == ROLE_USER && id.key_id == 7
+        && id.user_idx == 0
+        && air.util.str_eq(id.key_prefix, S("sk-air-01234567"))
+        && air.util.str_eq(id.email, S("alice@example.com")), 3, "正确 key/Identity");
+    memcpy(bad, ksec, 40);
+    bad[38] = (bad[38] == '0') ? '1' : '0';
+    AUTH_CHK(auth_key_lookup(&st, (StrS){ bad, 39 }, &id) == 0, 4, "改 1 位 hex");
+    k.expires_ms = air.base.air_now_ms() - 1;
+    AUTH_CHK(auth_key_lookup(&st, (StrS){ ksec, 39 }, &id) == 0, 5, "过期 key");
+    k.expires_ms = 0;
+    k.enabled = 0;
+    AUTH_CHK(auth_key_lookup(&st, (StrS){ ksec, 39 }, &id) == 0, 7, "停用 key");
+    k.enabled = 1;
+    u.enabled = 0;
+    AUTH_CHK(auth_key_lookup(&st, (StrS){ ksec, 39 }, &id) == 0, 8, "用户停用");
+    u.enabled = 1;
+    memcpy(bad, ksec, 40);
+    bad[7] = (bad[7] == 'f') ? 'a' : 'f';
+    AUTH_CHK(auth_key_lookup(&st, (StrS){ bad, 39 }, &id) == 0, 6, "前缀不存在");
+}
+test "auth_identify：无头 0、Bearer JWT/key 成功 1、坏凭证 -1" {
+    State st = { 0 }; User u = { 0 };
+    ApiKey k = { 0 }; StrS uk[1] = { S("") }, kk[1] = { S("") }, t = S("");
+    Identity id = { 0 }; Buf tok = { 0, 0, 0 };
+    char ksec[] = "sk-air-0123456789abcdef0123456789abcdef";
+    char khash[65] = { 0 }, hdr[1024] = { 0 }; int hn = 0;
+    auth_t_reset_all();
+    AUTH_CHK(auth_t_one_user(&st, &u, uk, "alice@example.com", "user", 1, 42)
+             == 0, 1, "建 State 失败");
+    defer air.util.strmap_free(&st.user_idx);
+    defer air.util.strmap_free(&st.key_idx);
+    AUTH_CHK(auth_t_add_key(&st, &k, kk, ksec, khash) == 0, 2, "建 key 索引");
+    try air.util.buf_init(&tok, 0);
+    defer air.util.buf_free(&tok);
+    try auth_mint_jwt(&st, &u, &tok);
+    t = air.util.buf_str(&tok);
+    AUTH_CHK(auth_identify(&st, S(""), &id) == 0
+        && auth_identify(&st, S("Basic abc"), &id) == 0
+        && auth_identify(0, S("Bearer x"), &id) == -1, 3, "空/非 Bearer/空 State");
+    hn = snprintf(hdr, sizeof hdr, "Bearer %.*s", t.len, t.data);
+    AUTH_CHK(hn > 0 && auth_identify(&st, (StrS){ hdr, hn }, &id) == 1
+             && id.kind == IDENT_USER, 4, "Bearer JWT");
+    hn = snprintf(hdr, sizeof hdr, "bearer %.*s", t.len, t.data);
+    AUTH_CHK(hn > 0 && auth_identify(&st, (StrS){ hdr, hn }, &id) == 1, 5,
+             "scheme 大小写不敏感");
+    hn = snprintf(hdr, sizeof hdr, "Bearer %s", ksec);
+    AUTH_CHK(hn > 0 && auth_identify(&st, (StrS){ hdr, hn }, &id) == 1
+             && id.kind == IDENT_KEY, 6, "Bearer key");
+    AUTH_CHK(auth_identify(&st, S("Bearer x.y.z"), &id) == -1
+        && auth_identify(&st,
+           S("Bearer sk-air-00000000000000000000000000000000"), &id) == -1,
+             7, "坏 JWT/key 应 -1");
+}
+test "令牌缓存：命中不重验签、flush 后失效、命中仍复查 exp/用户" {
+    State st = { 0 }; User u = { 0 };
+    StrS uk[1] = { S("") }, t = S(""); Identity id = { 0 };
+    Buf tok = { 0, 0, 0 }; int idx = 0;
+    auth_t_reset_all();
+    AUTH_CHK(auth_t_one_user(&st, &u, uk, "alice@example.com", "user", 1, 42)
+             == 0, 1, "建 State 失败");
+    defer air.util.strmap_free(&st.user_idx);
+    try air.util.buf_init(&tok, 0);
+    defer air.util.buf_free(&tok);
+    try auth_mint_jwt(&st, &u, &tok);
+    t = air.util.buf_str(&tok);
+    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 1, 2, "首次验签应通过");
+    idx = (int)(auth_fnv1a(t) & AUTH_CACHE_MASK);
+    AUTH_CHK(auth_cache_tab()[idx].used, 3, "缓存应已写入");
+    st.auth.jwt_secret = S("bad-secret");
+    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 1, 4, "缓存命中不该重验签");
+    auth_cache_flush();
+    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 0, 5, "flush 后必须重新验签并失败");
+    st.auth.jwt_secret = S(AUTH_T_SECRET);
+    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 1, 6, "恢复密钥后应通过");
+    idx = (int)(auth_fnv1a(t) & AUTH_CACHE_MASK);
+    auth_cache_tab()[idx].exp_ms = air.base.air_now_ms() - 120000;
+    st.auth.jwt_secret = S("bad-secret");
+    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 0, 7, "缓存命中仍须校验 exp");
+    st.auth.jwt_secret = S(AUTH_T_SECRET);
+    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 1, 8, "重新验签并填充缓存");
+    u.enabled = 0; u.uid = 99;
+    AUTH_CHK(auth_verify_jwt(&st, t, &id) == 0, 9, "命中仍查 enabled/uid");
+}
+test "h_login 端到端：假 HttpConn 正确口令 200 并拿到可验签 token" {
+    State st = { 0 }; User u = { 0 };
+    StrS uk[1] = { S("") }, jbs = S(""), tv = S("");
+    char phex[33] = { 0 }, resp[4096] = { 0 }, jb[4096] = { 0 };
+    char body[] = "{\"email\":\"alice@example.com\","
+                  "\"password\":\"s3cret-pass\"}";
+    Identity id = { 0 }; int n = 0, bo = 0;
+    auth_t_reset_all();
+    AUTH_CHK(auth_t_one_user(&st, &u, uk, "alice@example.com", "user", 1, 42)
+             == 0, 1, "建 State 失败");
+    defer air.util.strmap_free(&st.user_idx);
+    AUTH_CHK(auth_t_pwd(&u, "s3cret-pass", phex) == 0, 2, "算口令摘要失败");
+    n = auth_t_login_http(&st, body, resp, (int)sizeof resp);
+    AUTH_CHK(n > 0 && air.util.str_find_from((StrS){ resp, n },
+             S("HTTP/1.1 200 OK\r\n"), 0) == 0, 3, "状态行应是 200");
+    bo = air.util.str_find_from((StrS){ resp, n }, S("\r\n\r\n"), 0);
+    AUTH_CHK(bo >= 0 && bo + 4 < n, 4, "响应没有头体分隔");
+    jbs = (StrS){ resp + bo + 4, n - bo - 4 };
+    memcpy(jb, jbs.data, (usize)jbs.len);
+    jbs = (StrS){ jb, jbs.len };
+    AUTH_CHK(air.util.json_scan_str(jbs, S("token_type"), &tv)
+        && air.util.str_eq(tv, S("Bearer"))
+        && air.util.json_scan_str(jbs, S("email"), &tv)
+        && air.util.str_eq(tv, S("alice@example.com"))
+        && air.util.json_scan_str(jbs, S("role"), &tv)
+        && air.util.str_eq(tv, S("user"))
+        && air.util.str_find_from(jbs, S("\"expires_in\":86400"), 0) >= 0,
+             5, "响应 JSON 字段不对");
+    AUTH_CHK(air.util.json_scan_str(jbs, S("token"), &tv) && tv.len > 0
+             && auth_verify_jwt(&st, tv, &id) == 1 && id.role == ROLE_USER,
+             6, "登录返回的 token 应可验签");
+}
+test "h_login 失败路径：错口令与不存在用户 401 同文案，坏 JSON/缺字段 400" {
+    State st = { 0 }; User u = { 0 };
+    StrS uk[1] = { S("") };
+    char phex[33] = { 0 }, resp[2048] = { 0 }, resp2[2048] = { 0 };
+    int n1 = 0, n2 = 0, b1 = 0, b2 = 0;
+    auth_t_reset_all();
+    AUTH_CHK(auth_t_one_user(&st, &u, uk, "alice@example.com", "user", 1, 42)
+             == 0, 1, "建 State 失败");
+    defer air.util.strmap_free(&st.user_idx);
+    AUTH_CHK(auth_t_pwd(&u, "s3cret-pass", phex) == 0, 2, "算口令摘要失败");
+    n1 = auth_t_login_http(&st,
+        "{\"email\":\"alice@example.com\",\"password\":\"wrong-pass\"}",
+        resp, (int)sizeof resp);
+    AUTH_CHK(n1 > 0 && air.util.str_find_from((StrS){ resp, n1 },
+             S("HTTP/1.1 401"), 0) == 0
+        && air.util.str_find_from((StrS){ resp, n1 },
+             S("\"message\":\"invalid credentials\""), 0) >= 0
+        && air.util.str_find_from((StrS){ resp, n1 },
+             S("\"type\":\"authentication_error\""), 0) >= 0
+        && air.util.str_find_from((StrS){ resp, n1 },
+             S("\"code\":\"invalid_credentials\""), 0) >= 0, 3, "401 形状不对");
+    n2 = auth_t_login_http(&st,
+        "{\"email\":\"nobody@example.com\",\"password\":\"whatever\"}",
+        resp2, (int)sizeof resp2);
+    AUTH_CHK(n2 > 0 && air.util.str_find_from((StrS){ resp2, n2 },
+             S("HTTP/1.1 401"), 0) == 0, 4, "不存在用户应 401");
+    b1 = air.util.str_find_from((StrS){ resp, n1 }, S("\r\n\r\n"), 0);
+    b2 = air.util.str_find_from((StrS){ resp2, n2 }, S("\r\n\r\n"), 0);
+    AUTH_CHK(b1 >= 0 && b2 >= 0 && air.util.str_eq(
+             (StrS){ resp + b1 + 4, n1 - b1 - 4 },
+             (StrS){ resp2 + b2 + 4, n2 - b2 - 4 }), 5, "两种失败响应体不同");
+    AUTH_CHK(auth_t_login_http(&st, "{\"email\":", resp, (int)sizeof resp) > 0
+        && air.util.str_find_from((StrS){ resp, (int)strlen(resp) },
+             S("HTTP/1.1 400"), 0) == 0, 6, "非法 JSON 应 400");
+    AUTH_CHK(auth_t_login_http(&st, "{\"email\":\"alice@example.com\"}",
+             resp, (int)sizeof resp) > 0
+        && air.util.str_find_from((StrS){ resp, (int)strlen(resp) },
+             S("HTTP/1.1 400"), 0) == 0, 7, "缺 password 应 400");
+}
+test "h_login 限速：5 次失败退避 30s 与 10 次/分钟窗口都触发 429" {
+    State st = { 0 }; User u = { 0 };
+    StrS uk[1] = { S("") }; char phex[33] = { 0 }, resp[2048] = { 0 };
+    char good[] = "{\"email\":\"alice@example.com\","
+                  "\"password\":\"s3cret-pass\"}";
+    char bad[] = "{\"email\":\"alice@example.com\","
+                 "\"password\":\"wrong-pass\"}";
+    int i = 0, n = 0;
+    auth_t_reset_all();
+    AUTH_CHK(auth_t_one_user(&st, &u, uk, "alice@example.com", "user", 1, 42)
+             == 0, 1, "建 State 失败");
+    defer air.util.strmap_free(&st.user_idx);
+    AUTH_CHK(auth_t_pwd(&u, "s3cret-pass", phex) == 0, 2, "算口令摘要失败");
+    for (i = 0; i < 5; i++) {
+        n = auth_t_login_http(&st, bad, resp, (int)sizeof resp);
+        AUTH_CHK(n > 0 && air.util.str_find_from((StrS){ resp, n },
+                 S("HTTP/1.1 401"), 0) == 0, 3, "前 5 次失败应 401");
+    }
+    n = auth_t_login_http(&st, good, resp, (int)sizeof resp);
+    AUTH_CHK(n > 0 && air.util.str_find_from((StrS){ resp, n },
+             S("HTTP/1.1 429"), 0) == 0, 4, "5 次失败后退避 429");
+    auth_login_reset();
+    for (i = 0; i < 10; i++) {
+        n = auth_t_login_http(&st, good, resp, (int)sizeof resp);
+        AUTH_CHK(n > 0 && air.util.str_find_from((StrS){ resp, n },
+                 S("HTTP/1.1 200"), 0) == 0, 5, "窗口内 10 次应 200");
+    }
+    n = auth_t_login_http(&st, good, resp, (int)sizeof resp);
+    AUTH_CHK(n > 0 && air.util.str_find_from((StrS){ resp, n },
+             S("HTTP/1.1 429"), 0) == 0, 6, "第 11 次应 429");
 }
