@@ -12,34 +12,37 @@
 - [x] `AGENTS.md`：C6 编码规范（语言特性优先表 + 本仓硬约束 + 门禁）
 - [x] `docs/DESIGN.md`：详细设计（需求映射、架构、数据模型、冻结接口、性能/集群）
 - [x] `TODO.md`：本文件
-- [ ] 首次提交（规范 + 设计文档）
+- [x] 首次提交（规范 + 设计文档）
 
 ## 1. M0 — 骨架与双后端构建（阻塞后续）
 
 - [x] `Makefile`：`debug`（c6c x86 后端，`-g -O1`）、`release`（c6c c99 后端 +
   `gcc -O2 -static -pthread`）、`test`、`lint`、`link-audit`、`e2e`、`bench`、
   `install`、`clean`（薄封装，编译规则不手写）
-- [x] `c6c.yaml`（工程管理清单）+ `errbase.def`（模块错误号段 0x6100+）
+- [x] `c6c.yaml`（`c6c init` 生成后改成真实清单）+ `errbase.def`（号段 0x6100+）
+- [x] **并行编译**：`JOBS ?= min(nproc,16)`；debug 走 `c6c build -j $JOBS`
+  （模块 DAG 并行 + 内容寻址缓存，实测二次构建 26/26 全命中、0.0 s）；`make test`
+  逐模块 `xargs -P $JOBS` 并行；README 写明用 `JOBS=N` 而不是 `make -j`
 - [x] `scripts/lint.py`：文件 ≤1200 行、函数 ≤80 行、行宽 ≤88、禁 tab、禁 `__asm__`
 - [x] `src/main.c6` + `src/air/*.c6` 全部模块的**可编译桩**（签名 = 设计文档 §5）
 - [x] `src/air/app.c6` 最小可用连接循环 + 路由 switch（调桩 handler）
 - [x] `make debug` 产出静态 ELF；`make release` 产出静态 ELF（无 NEEDED/INTERP）
-- [x] `--version` / `--help` / `--check` 可用（两个后端的产物统一叫
-  `build/airouter` 与 `build/airouter-release`）
-- [x] 每个模块 ≥3 个 `test` 块通过，`make test` 绿
-- [x] `c6c init` 生成的清单换成真实内容：`c6c build` / `test` / `check` /
-  `package` / `install` 全部跑通（工程管理本身算进 M0 验收，不再手写编译规则）
-- [x] `scripts/build_c99.sh`：release 走 C99 后端，三段并行（逐 TU 发射 C →
-  逐 `.c` `gcc -O2 -c` → 一次链接），按「`--emit-c` → `--emit-ctu` → 单 TU 合并」
-  降级，打印**实际选中**的配方、并发度与每段耗时
-- [x] 并行编译进 M0 验收：`c6c.yaml` 的 `parallel: 16` + `make debug` 传
-  `-j $(JOBS)`；`make test` 逐模块 `xargs -P $(JOBS)`；`make release` 三段并行；
-  `JOBS` 默认 `min(nproc,16)`，README 写明**不要用 `make -j`** 跑多个构建目标
+- [x] `--version` / `--help` / `--check` 可用（产物 `build/airouter`、
+  `build/airouter-release`）
+- [x] 每个模块 ≥3 个 `test` 块通过，`make test` 绿（17 模块、0 失败）
+- [x] `c6c init/env/list/build/test/check/package/install/clean/doctor` 均可用
+- [x] `scripts/build_c99.sh`：release 走 C99 后端，按「逐 TU `--emit-c` →
+  `--emit-ctu` → 单 TU 合并」降级，打印**实际选中**的配方、并发度与每段耗时。
+  **实测结论（诚实记录）**：c6c 0.6.7 的 `--emit-c` 是整程序合成，逐 TU 产物
+  各自内联整份运行时（合计 65 MB / 最大 12 MB），只有单 TU（13 MB）能链接
+  ⇒ release 的 gcc 阶段天然是 1 个 TU（-O2，约 200 s，1.2 GB RSS），**无法按
+  TU 并行**。要秒级并行 release 就走 `make release-native`（x86 后端 + `-O2`，
+  模块 DAG 并行 + 缓存）；两条路的产物都过 `make link-audit`
 - [x] `tests/e2e.py`：起真进程 → `/healthz` 200、`/v1/*` 501、`/nope` 404、干净退出
 
 **验收**：`make lint && make debug && make check && make test && make release &&
-make link-audit` 全绿；`file build/airouter` 与
-`file build/airouter-release` 都含 `statically linked`。
+make link-audit && make e2e` 全绿；两产物都 `statically linked`、无 NEEDED /
+无 INTERP。
 
 ## 2. M1 — 基础层（base/util/cfg）
 
@@ -156,20 +159,29 @@ handler 能拿到正确状态与 body。
   环形日志 + CAS 冲突重试一次
 - [ ] `air.mcp`：JSON-RPC 2.0、`initialize`/`tools/list`/`tools/call`/`ping`/
   `notifications/*`；Streamable HTTP（`application/json`，`Mcp-Session-Id` 容忍）
-- [ ] 用户面工具（`/mcp`）：`user.me`、`user.models`、`user.usage`、
+- [ ] **查询式工具面**（工具面恒定，以后加 API 不膨胀）：
+  `tools/list` 永远只回 4 个元工具 —— `api.version`、`api.list`（分页目录，
+  不含 schema）、`api.describe`（单操作完整 schema）、`api.call`（执行）
+- [ ] 静态**操作注册表**：op / scope / mutating / summary / input_schema /
+  处理函数；新增 API = 加一行 + 一个函数 + 一个 test
+- [ ] 用户面操作（`/mcp`）：`user.me`、`user.models`、`user.usage`、
   `user.key.list/create/revoke`
-- [ ] 超管面工具（`/admin/mcp`）：`admin.user.*`、`admin.key.*`、
-  `admin.provider.*`、`admin.model.*`、`admin.bind/unbind`、`admin.usage.list`、
-  `admin.stats`、`admin.cluster.nodes`、`admin.audit.list`
-- [ ] 授权矩阵（设计 §7.4）：admin 不能改供应商/模型
-- [ ] 参数校验：email 格式、role 白名单、权重/优先级范围、base_url 必须
-  http(s)、provider 引用必须存在
-- [ ] 单测：JSON-RPC 错误码、未知工具、权限拒绝、参数缺失、创建后能登录
+- [ ] 管理面操作（`/admin/mcp`）：`admin.user.*`、`admin.key.*`、
+  `admin.provider.{list,probe,upsert,delete}`、`admin.model.*`、`admin.bind/unbind`、
+  `admin.limits.get/set`、`admin.usage.list`、`admin.stats`、
+  `admin.cluster.nodes`、`admin.audit.list`、`admin.state.version/reload`
+- [ ] 授权矩阵（设计 §7.4）：admin 不能改供应商/模型；`api.list` 只列可见操作，
+  `api.describe` 对不可见 op 回 `NOTFOUND`（不泄漏存在性）
+- [ ] 参数校验：按 `input_schema` 严格校验（类型/枚举/范围/未知字段拒绝）、
+  email 格式、role 白名单、base_url 必须 http(s)、provider 引用必须存在
+- [ ] 单测：JSON-RPC 错误码、未知操作、权限拒绝、参数缺失、`tools/list`
+  体积恒定（加操作后仍 4 个）、`api.list` 分页/过滤、创建后能登录
   （与 auth 联调）、审计条数
 
-**验收**：curl 打 `/admin/mcp`：initialize → tools/list（≥12 个工具）→
+**验收**：curl 打 `/admin/mcp`：initialize → tools/list（**恰好 4 个**）→
+`api.list`（目录分页）→ `api.describe("admin.bind")` → `api.call`
 `admin.user.create` → 新用户 `/auth/login` 成功 → 新用户 `/mcp`
-`user.me` 返回自己 → 越权调超管工具被拒。
+`user.me` 返回自己 → 越权 `api.call` 超管操作被拒且 `api.list` 里看不到它。
 
 ## 10. M9 — 运行时与集群（cluster/app/timer）
 

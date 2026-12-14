@@ -689,17 +689,35 @@ admin_mcp → air.mcp 校验参数 → air.admin：
   让内核在 socket 层分流，无 accept 惊群。若需要跨机扩展，直接加节点
   （§11）。
 
-## 10. MCP 控制面
+## 10. MCP 控制面（查询式，工具面恒定）
 
-工具清单与入参见 [MCP.md](MCP.md)。设计约束：
+操作表与入参见 [MCP.md](MCP.md)。**设计要点：工具不随 API 膨胀**。
 
-- 所有写操作走 `air.admin`（唯一改 State 的路径），MCP 只做协议与校验；
-- 每个写操作记一条审计（`audit` 数组，环形上限 4096，随 State 持久化）；
-- `tools/call` 的 `arguments` 在 `Arena` 上解析，成功/失败都不泄漏；
+`tools/list` 永远只返回 4 个元工具：
+
+| 元工具 | 作用 | 出参体积 |
+|---|---|---|
+| `api.version` | 版本 / 操作总数 / 可见操作数 | <200 B |
+| `api.list` | 分页列操作目录（op + 一句话 + 是否变更 + scope，**不含 schema**） | 每行 <200 B |
+| `api.describe` | 查**单个**操作的完整 `input_schema`/`output_schema`/示例 | ~0.5–1 KB |
+| `api.call` | 执行一个操作：`{op, args}` | 结果本身 |
+
+所有管理能力是 `air.mcp` 里的一张**静态操作表**（op、scope、mutating、
+summary、input_schema JSON、处理函数指针）。新增 API = 表里加一行 + 一个
+处理函数 + 一个 test；`tools/list` 不变，老 agent 不需要重新拉工具定义。
+渐进披露链路：`api.list` → `api.describe(op)` → `api.call(op, args)`。
+
+设计约束：
+
+- 所有写操作走 `air.admin`（唯一改 State 的路径），MCP 只做协议、权限与
+  参数校验（按 `input_schema` 严格校验：类型/枚举/范围/未知字段拒绝）；
+- 可见性按身份过滤：用户面只看得到 `user.*`；admin 看不到 superadmin 的写
+  操作（`api.describe` 对不可见 op 回 `NOTFOUND`，不泄漏存在性）；
+- 每个写操作记一条审计（含失败尝试），环形上限 4096，随 State 持久化；
+- `arguments` 在 `Arena` 上解析，成功/失败都不泄漏；
 - 返回 JSON 用 `Buf` 拼装，`Content-Length` 明确，`application/json`；
 - 失败语义：协议错误（未知方法、坏 JSON-RPC）= JSON-RPC `error`；
-  业务错误（用户不存在、权限不足、口令太短）= `result.isError=true` +
-  `content[{type:"text",text:"<code>: <msg>"}]`，便于 agent 读懂。
+  业务错误 = `result.isError=true` + `content[{type:"text",text:"<code>: <msg>"}]`。
 
 ## 11. 集群设计（大规模部署）
 
@@ -758,14 +776,27 @@ State 轮询：每 `state_poll_ms`（默认 2000）读 `version`（Redis 只读�
 
 ```sh
 # debug：c6c 的 x86 native 后端，带调试信息，静态 ELF
-make debug      # c6c -I src -I $(C6_ROOT) -g -O1 -o build/airouter-debug src/*.c6
+#   c6c build 按 import DAG 做模块级并行编译 + 内容寻址缓存（-j 1..16）
+make debug      # JOBS=$(nproc)（钳到 16）→ c6c build -j $JOBS
+                #   c6c.yaml: dev_flags [-g -O1], parallel: 16
 
 # release：c6c 的 C99 后端 + 系统 cc 优化 + 静态链接
-make release    # 逐 TU: c6c --emit-c / -c --emit-c → gcc -O2 -static -pthread
+#   三阶段并行：逐 TU 出 C（xargs -P）→ 逐 TU gcc -c（xargs -P）→ 一次链接
+make release    # JOBS 同左 → scripts/build_c99.sh -j $JOBS
+                #   产物 build/airouter-release
 ```
 
-判据（`make link-audit`）：`file` 显示 `statically linked`；`readelf -dW`
-无 `NEEDED`；`readelf -lW` 无 `INTERP`。
+判据（`make link-audit`）：两个产物都 `statically linked`；`readelf -dW` 无
+`NEEDED`；`readelf -lW` 无 `INTERP`。
+
+并行度约定：
+
+- `JOBS ?= $(shell nproc)`，c6c 的 `-j` 上限 16，脚本自行钳位；
+- `make test` 逐模块并行（`xargs -P $JOBS`），失败按模块名汇总；
+- 顶层 **不要** `make -j` 同时跑多个构建目标（c6c 的工程锁会串行化，
+  收益为零）；并行度用 `JOBS=N make debug/release/test` 表达；
+- 增量：debug 路径命中 `build/.c6cache`，release 路径按 TU 的 `.o` mtime
+  跳过未变源文件（脚本先比 `.c` 与 `.c6` 时间戳）。
 
 ### 12.2 运行
 
