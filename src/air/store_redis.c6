@@ -1,21 +1,58 @@
 /* air.store_redis：最小 RESP 客户端 + RedisStore（集群后端）。
  *
- * 依赖：air.store（Store 接口）、air.base、air.util（Buf）。
- * 不做：不做业务、不碰 State 编解码；只管「一份文档 + 版本 + 附件」。
+ * 依赖：air.base（错误/时钟/随机）、air.util（Buf/hex/日志）、
+ *       std.net.tcp（带超时的 connect + 收发）。
+ * 不做：不做业务、不碰 State 编解码；只管「一份文档 + 一个版本 + 附件」。
  *
- * M0：实现 Store 接口的**签名**（与 FileStore 一致），命令集是 M2 的活：
- * AUTH / SELECT / PING / GET / SET / DEL / EXPIRE / INCRBY / SET NX PX。
- * 键布局（冻结）：air:state（文档）、air:version、air:lock、air:file:<name>。
+ * 依赖方向：本模块是**叶子**，只依赖 air.base / air.util / std.*。air.store
+ * 反过来 import 本模块（它要在 store_open 里构造 RedisStore），所以这里不能
+ * import air.store/air.cfg —— c6c 的 import 是文本内联，成环会一路展开到
+ * 「#include 嵌套太深」。这条约束也决定了下面两个共用纯函数放这边。
+ *
+ * 跨模块调用的两个坑（都实测过，写在这里免得后人再走）：
+ *   - 跨模块「弱定义 + 强定义」覆盖不可行：c6c 会给参数里带模块内类型的函数
+ *     加模块前缀（air__store__X 与 air__store_redis__X 名字都不同）；而且
+ *     __attribute__((weak)) 在本仓库这种大 TU 里会被丢掉（生成代码里消失），
+ *     强弱两边都退化成强定义，链接期直接「重复定义」。
+ *   - __attribute__((constructor)) 注册函数指针同理会被丢掉，构造期什么都不跑。
+ * 结论：靠链接期接线的方案一律不通，只留「air.store 单向内联本模块」这一条。
+ *
+ * 命令集刻意压到最小：AUTH / SELECT / PING / GET / SET / SET NX PX / DEL /
+ * EXPIRE / INCRBY。键布局见 CONFIG §3.2（冻结）：
+ *   air:state        string  State 文档
+ *   air:version      string  版本号（十进制）
+ *   air:lock         string  CAS 粗锁（SET NX PX 5000）
+ *   air:file:<name>  string  files/ 的映射
+ *   air:node:<id>    string  心跳（TTL 15s，读方据此判 stale）
+ *
+ * CAS：SET air:lock <token> NX PX 5000（8 次 × 20ms 重试）→ GET air:version
+ * 比 base_version → SET air:state + SET air:version=base+1 → DEL air:lock。
+ * 锁的 TTL 远大于一次 CAS 的耗时；即使 TTL 到期被别人抢走，版本比对仍是
+ * 第二道闸，所以这里不做续租，也不拿 token 校验 DEL（多一条命令、少一层
+ * 保护，不划算）。
+ *
+ * 已知取舍（诚实清单）：
+ *   - 这里在**调用方的线程**里做阻塞 IO：单条命令 hard deadline 2s，连接
+ *     100ms 超时。M9 会把写操作挪到专用线程；在那之前超时必须短、失败必须
+ *     快 —— 一个半死的 Redis 不能把 worker 的事件循环卡住更久。
+ *   - 常驻单连接、不带连接池：State 轮询（2s 一次）和 MCP 写操作（人手动）
+ *     的并发度极低；多 worker 同时调 save 的串行化由 air.state 的那把锁和
+ *     上面的 air:lock 保证，跨线程共享这一个 fd 的 read/write 交错风险在
+ *     M9 挪线程时一并解决（届时按线程各持一连接）。
+ *   - 不做集群/哨兵/分片：地址只有一个 host:port。
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/types.h>
 
 module air.store_redis;
 import air.base;
-import air.store;
 import air.util;
 import std.core.types;
+import std.net.tcp;
+import std.os.time;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
@@ -28,43 +65,681 @@ enum Error {
     EXPIRED = 10, STATE = 11
 };
 
+#define RSV_HOST_MAX 256
+#define RSV_PASS_MAX 512
+#define RSV_KEY_MAX 512
+#define RSV_REPLY_MAX (32 * 1024 * 1024)
+#define RSV_CONNECT_MS 100                 /* 连接超时：失败要快（DESIGN §5.4） */
+#define RSV_TIMEOUT_MS 2000                /* 单条命令的 hard deadline */
+#define RSV_LOCK_TTL_MS 5000               /* air:lock 的 TTL */
+#define RSV_LOCK_TRIES 8
+#define RSV_LOCK_GAP_MS 20
+#define RSV_NODE_TTL_S 15                  /* 心跳键 TTL（CONFIG §3.2） */
+
 struct RedisStore {
-    Str addr;          /* host:port */
-    Str pass;
+    char host[RSV_HOST_MAX];
+    int port;
+    char pass[RSV_PASS_MAX];
     int db;
-    int fd;            /* M2 起是常驻连接 */
-    int kind_tag;      /* 1 */
+    Tcp sock;              /* 常驻连接；fd = -1 表示没连上 */
+    Buf in;                /* 读缓冲：跨命令复用（不 free，只左移） */
+    Buf out;               /* 命令编码缓冲：同上 */
+    int kind_tag;          /* 1 */
+    int owned;             /* 1 = 这块 context 是 malloc 的 */
 };
 
-/* TODO(M2): RESP 编解码 + 连接；CAS 用 SET air:lock <token> NX PX 5000 */
+/* ---- 与 air.store 共用的纯函数 ----
+ * 放这里的理由见头注释的「依赖方向」：air.store 会内联本模块，反过来不行，
+ * 所以共用件只能住在叶子这一侧。两边调用的是同一份实现，规则不会漂。 */
+
+/* 附件名白名单：只允许 [a-z0-9._-] 与作为分隔符的 '/'，每段不以 '.' 开头、
+ * 不许空段、不许结尾 '/'、不许超过 200 字节。
+ *
+ * 为什么这么严：name 会直接拼进 key 或路径（<dir>/files/<name>、
+ * air:file:<name>），任何漏网字节都是路径穿越或注入（".."、绝对路径、空格、
+ * 大写、NUL、Unicode 一律拒）。不用 strstr(name, "..") 一句话了事：那样仍然
+ * 放过 ".hidden" 这类隐藏名，而临时文件正是 ".tmp.*"，会互相踩。 */
+int store_name_ok(Str name)
+{
+    int i = 0;
+
+    if (name.len <= 0 || name.len > 200 || !name.data)
+        return 0;
+    if (name.data[0] == '/' || name.data[name.len - 1] == '/')
+        return 0;
+    /* 字节白名单（foreach 不需要下标，正好） */
+    foreach (char c = name) {
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == '-' || c == '/')
+            continue;
+        return 0;
+    }
+    /* 段规则（要下标）：不许空段，每段不许以 '.' 开头 */
+    for (i = 0; i < name.len; i++) {
+        int at_seg = (i == 0 || name.data[i - 1] == '/');
+
+        if (name.data[i] == '/' && i + 1 < name.len
+            && name.data[i + 1] == '/')
+            return 0;
+        if (at_seg && name.data[i] == '.')
+            return 0;
+    }
+    return 1;
+}
+
+/* 在 doc 里找 "<key>" : <十进制>；找到返回 1。只扫数字，不建 DOM：
+ * 这是求版本号的引导路径，不能依赖 M5 的通用 JSON 扫描器。 */
+static int rsv_scan_i64(Str doc, Str quoted_key, i64 *out)
+{
+    int from = 0;
+    int i = 0;
+    int ok = 0;
+    Str digits = S("");
+
+    if (!doc.data || doc.len <= 0 || !out)
+        return 0;
+    for (;;) {
+        int at = air.util.str_find_from(doc, quoted_key, from);
+
+        if (at < 0)
+            return 0;
+        i = at + quoted_key.len;
+        while (i < doc.len && (doc.data[i] == ' ' || doc.data[i] == '\t'))
+            i++;
+        if (i < doc.len && doc.data[i] == ':') {
+            int j = 0;
+
+            i++;
+            while (i < doc.len && (doc.data[i] == ' ' || doc.data[i] == '\t'))
+                i++;
+            j = i;
+            while (j < doc.len && doc.data[j] >= '0' && doc.data[j] <= '9')
+                j++;
+            if (j == i)
+                return 0;
+            digits = (Str){ doc.data + i, j - i };
+            *out = (i64)air.util.str_to_i64(digits, &ok);
+            return ok;
+        }
+        from = at + quoted_key.len;
+    }
+}
+
+/* 从文档读 version。先问 air.util.json_scan_str（M5 落地后它就是权威实现），
+ * 它当前还是返回 0 的桩，所以再退回本模块的最小扫描。 */
+int store_doc_version(Str doc, i64 *out)
+{
+    Str v = S("");
+    int ok = 0;
+    i64 n = 0;
+
+    if (!out || doc.len <= 0 || !doc.data)
+        return 0;
+    if (air.util.json_scan_str(doc, S("version"), &v) == 1) {
+        n = (i64)air.util.str_to_i64(air.util.str_trim(v), &ok);
+        if (ok) {
+            *out = n;
+            return 1;
+        }
+    }
+    return rsv_scan_i64(doc, S("\"version\""), out);
+}
+
+/* ---- RESP 编解码：纯函数，单测不需要真 Redis ---- */
+
+/* 把 head 写进 out；失败返回 -1（编码器对外是 int，不往上抛 error） */
+static int rsv_put(Buf *out, const void *p, int n)
+{
+    if (n <= 0)
+        return 0;
+    {
+        int rc = air.util.buf_put(out, p, n) catch e {
+            (void)e;
+            return -1;
+        };
+        (void)rc;
+    }
+    return 0;
+}
+
+/* RESP 数组编码：*<nargs>\r\n 后跟每个参数的 $<len>\r\n<bytes>\r\n。
+ * 返回 0 成功 / -1 参数错或内存不足。 */
+static int redis_cmd_encode(Buf *out, Str *args, int nargs)
+{
+    char head[32] = { 0 };
+    int i = 0;
+    int n = 0;
+
+    if (!out || !args || nargs <= 0)
+        return -1;
+    n = snprintf(head, sizeof head, "*%d\r\n", nargs);
+    if (n <= 0 || n >= (int)sizeof head)
+        return -1;
+    if (rsv_put(out, head, n) != 0)
+        return -1;
+    for (i = 0; i < nargs; i++) {
+        Str a = args[i];
+
+        if (!a.data || a.len < 0)
+            return -1;
+        n = snprintf(head, sizeof head, "$%d\r\n", a.len);
+        if (n <= 0 || n >= (int)sizeof head)
+            return -1;
+        if (rsv_put(out, head, n) != 0)
+            return -1;
+        if (rsv_put(out, a.data, a.len) != 0)
+            return -1;
+        if (rsv_put(out, "\r\n", 2) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* 从 from 起找 "\r\n"，返回 '\r' 的下标；没找到（还没到/畸形）返回 -1 */
+static int rsv_crlf(const char *p, int from, int n)
+{
+    int i = 0;
+
+    for (i = from; i + 1 < n; i++)
+        if (p[i] == '\r' && p[i + 1] == '\n')
+            return i;
+    return -1;
+}
+
+/* p[from..end) 是十进制整数（RESP 的 $-1 / *-1 用它）；成功返回 1 */
+static int rsv_num(const char *p, int from, int end, long *out)
+{
+    int i = from;
+    int neg = 0;
+    long v = 0;
+
+    if (!p || !out || i >= end)
+        return 0;
+    if (p[i] == '-') {
+        neg = 1;
+        i++;
+    }
+    if (i >= end)
+        return 0;
+    for (; i < end; i++) {
+        if (p[i] < '0' || p[i] > '9')
+            return 0;
+        v = v * 10 + (long)(p[i] - '0');
+        if (v > (1L << 40))
+            return 0;              /* 长度/版本到 1TB 就已经是攻击了 */
+    }
+    *out = neg ? -v : v;
+    return 1;
+}
+
+/* 解析一条完整回复。返回类型字符（'+' '-' ':' '$' '*'），0 = 数据还不够
+ * （分片到达，调用方继续读），-1 = 协议错。
+ *   *num      整数回复的值 / '$' 的字节数（-1 = nil）/ '*' 的元素个数
+ *   *bulk     '+' '-' 的状态文本、'$' 的正文（**指向 p**，不拷贝）
+ *   *consumed 这条回复吃掉多少字节（数组只吃头部，元素由调用方再解析）
+ * bulk 指向入参 p：调用方用完之前不能动那块缓冲。 */
+static int redis_reply_parse(char *p, int n, long *num, Str *bulk, int *consumed)
+{
+    int type = 0;
+    int crlf = 0;
+
+    if (!p || !num || !bulk || !consumed)
+        return -1;
+    *bulk = (Str){ 0, 0 };
+    *num = 0;
+    *consumed = 0;
+    if (n <= 0)
+        return 0;
+    type = (int)(unsigned char)p[0];
+    if (type != '+' && type != '-' && type != ':' && type != '$'
+        && type != '*')
+        return -1;
+    crlf = rsv_crlf(p, 1, n);
+    if (crlf < 0)
+        return 0;                  /* 半条：等更多字节，畸形交给超时 */
+    if (type == '+' || type == '-')
+        *bulk = (Str){ p + 1, crlf - 1 };
+    else if (!rsv_num(p, 1, crlf, num))
+        return -1;
+    *consumed = crlf + 2;
+    if (type != '$' || *num < 0)
+        return type;
+    /* bulk 正文：头部之后还有 *num 字节 + 结尾 CRLF */
+    if (n < crlf + 2 + (int)*num + 2)
+        return 0;
+    if (p[crlf + 2 + (int)*num] != '\r' || p[crlf + 3 + (int)*num] != '\n')
+        return -1;
+    *bulk = (Str){ p + crlf + 2, (int)*num };
+    *consumed = crlf + 2 + (int)*num + 2;
+    return type;
+}
+
+/* 从读缓冲吃掉 n 字节：剩下的左移，cap 留着给下一次（不 realloc） */
+static void rsv_consume(Buf *b, int n)
+{
+    if (!b || n <= 0 || b->len <= 0)
+        return;
+    if (n >= b->len) {
+        b->len = 0;
+        return;
+    }
+    memmove(b->p, b->p + n, (usize)(b->len - n));
+    b->len -= n;
+}
+
+/* ---- 连接与命令 ---- */
+
+/* 读满一条回复。正文拷进 body（body 为 0 = 只关心类型/整数）：读缓冲在
+ * consume 之后就被复用，Str 视图不能带出去。 */
+static int!error rsv_read(RedisStore *self, int *rtype, long *num, Buf *body,
+                          i64 deadline)
+{
+    for (;;) {
+        Str bulk = (Str){ 0, 0 };
+        int consumed = 0;
+        int t = redis_reply_parse(self->in.p, self->in.len, num, &bulk,
+                                 &consumed);
+
+        if (t > 0) {
+            if (body && t == '$' && *num >= 0) {
+                air.util.buf_reset(body);
+                try air.util.buf_put(body, bulk.data, bulk.len);
+            }
+            rsv_consume(&self->in, consumed);
+            *rtype = t;
+            return 0;
+        }
+        if (t < 0)
+            return err(PARSE, "redis: 回复畸形");
+        if (self->in.len >= RSV_REPLY_MAX)
+            return err(LIMIT, "redis: 回复超过 32MiB");
+        if (air.base.air_mono_ms() > deadline)
+            return err(IO, "redis: 等回复超时（2s）");
+        {
+            char chunk[4096] = { 0 };
+            int n = self->sock.read_bytes(chunk, (int)sizeof chunk);
+
+            if (n <= 0)
+                return err(IO, "redis: 读失败或对端关闭");
+            try air.util.buf_put(&self->in, chunk, n);
+        }
+    }
+}
+
+/* 发一条命令、读一条回复。命令用常驻 out 缓冲编码（热身之后不再 malloc）。 */
+static int!error rsv_call(RedisStore *self, Str *args, int nargs, int *rtype,
+                          long *num, Buf *body)
+{
+    i64 deadline = 0;
+
+    if (!self || !args || !rtype || !num || nargs <= 0)
+        return err(INVAL, "redis: null arg");
+    if (!self->sock.ok())
+        return err(IO, "redis: 未连接");
+    air.util.buf_reset(&self->out);
+    if (redis_cmd_encode(&self->out, args, nargs) != 0)
+        return err(INVAL, "redis: 编码失败");
+    if (self->sock.write_all(self->out.p, self->out.len) != self->out.len)
+        return err(IO, "redis: 发送失败");
+    deadline = air.base.air_mono_ms() + RSV_TIMEOUT_MS;
+    try rsv_read(self, rtype, num, body, deadline);
+    return 0;
+}
+
+/* 要求状态回复是 +<want>（AUTH/SELECT 要 OK，PING 要 PONG） */
+static int!error rsv_status(RedisStore *self, Str *args, int nargs, Str want)
+{
+    Buf body = { 0, 0, 0 };
+    long num = 0;
+    int t = 0;
+
+    try air.util.buf_init(&body, 0);
+    defer air.util.buf_free(&body);
+    try rsv_call(self, args, nargs, &t, &num, &body);
+    if (t != '+' || !air.util.str_eq(air.util.buf_str(&body), want))
+        return err(DENIED, "redis: 命令没有返回预期状态");
+    return 0;
+}
+
+static int!error rsv_set(RedisStore *self, Str key, Str val)
+{
+    Str args[3] = { S("SET"), key, val };
+
+    try rsv_status(self, args, 3, S("OK"));
+    return 0;
+}
+
+/* GET：键不存在是 *num = -1（nil），不是错误，由调用方决定 */
+static int!error rsv_get(RedisStore *self, Str key, long *num, Buf *body)
+{
+    int t = 0;
+    Str args[2] = { S("GET"), key };
+
+    try rsv_call(self, args, 2, &t, num, body);
+    if (t != '$')
+        return err(PARSE, "redis: GET 的回复不是 bulk");
+    if (*num < 0)
+        air.util.buf_reset(body);
+    return 0;
+}
+
+/* DEL：只在放锁/清理时用，失败不值得改掉调用方的结论（TTL 会兜底） */
+static void rsv_unlock(RedisStore *self)
+{
+    long num = 0;
+    int t = 0;
+    Str args[2] = { S("DEL"), S("air:lock") };
+
+    {
+        int rc = rsv_call(self, args, 2, &t, &num, 0) catch e {
+            (void)e;
+            return;
+        };
+        (void)rc;
+    }
+}
+
+/* EXPIRE：心跳键的 TTL，尽力而为 */
+static void rsv_expire(RedisStore *self, Str key, int secs)
+{
+    char buf[16] = { 0 };
+    long num = 0;
+    int t = 0;
+    int n = 0;
+    Str args[3] = { S("EXPIRE"), key, S("") };
+
+    n = snprintf(buf, sizeof buf, "%d", secs);
+    if (n <= 0 || n >= (int)sizeof buf)
+        return;
+    args[2] = (Str){ buf, n };
+    {
+        int rc = rsv_call(self, args, 3, &t, &num, 0) catch e {
+            (void)e;
+            return;
+        };
+        (void)rc;
+    }
+}
+
+/* 抢 air:lock：SET air:lock <token> NX PX 5000，8 次 × 20ms。
+ * 拿到是 +OK，抢输是 nil（$-1）——后者要重试，别当协议错。 */
+static int!error rsv_lock(RedisStore *self)
+{
+    char hex[17] = { 0 };
+    char ttl[16] = { 0 };
+    u64 tok = air.base.air_rand64();
+    Str args[6] = { S("SET"), S("air:lock"), S(""), S("NX"), S("PX"), S("") };
+    int n = 0;
+
+    if (air.util.hex_encode(&tok, 8, hex, (int)sizeof hex) != 16)
+        return err(IO, "redis: 锁 token 生成失败");
+    n = snprintf(ttl, sizeof ttl, "%d", RSV_LOCK_TTL_MS);
+    if (n <= 0 || n >= (int)sizeof ttl)
+        return err(INVAL, "redis: 锁 TTL 格式化失败");
+    args[2] = (Str){ hex, 16 };
+    args[5] = (Str){ ttl, n };
+    foreach (int _ = 0:RSV_LOCK_TRIES) {
+        Buf body = { 0, 0, 0 };
+        long num = 0;
+        int t = 0;
+
+        try air.util.buf_init(&body, 0);
+        defer air.util.buf_free(&body);
+        try rsv_call(self, args, 6, &t, &num, &body);
+        if (t == '+' || (t == '$' && num >= 0))
+            return 0;              /* 抢到了 */
+        if (t == '-')
+            return err(DENIED, "redis: SET NX 被拒");
+        std.os.time.sleep_ms(RSV_LOCK_GAP_MS);
+    }
+    return err(DENIED, "redis: 抢不到 air:lock（8 次都输）");
+}
+
+/* 当前版本：air:version 不存在 → 0（空库引导） */
+static int!error rsv_get_version(RedisStore *self, i64 *out)
+{
+    Buf body = { 0, 0, 0 };
+    long num = 0;
+    int ok = 0;
+    i64 v = 0;
+
+    if (!out)
+        return err(INVAL, "redis: null arg");
+    *out = 0;
+    try air.util.buf_init(&body, 0);
+    defer air.util.buf_free(&body);
+    try rsv_get(self, S("air:version"), &num, &body);
+    if (num < 0)
+        return 0;
+    v = (i64)air.util.str_to_i64(air.util.buf_str(&body), &ok);
+    if (!ok)
+        return err(PARSE, "redis: air:version 不是十进制");
+    *out = v;
+    return 0;
+}
+
+/* prefix + name 拼成 key；放不下返回 -1（key 必须 NUL 结尾才好当 Str 用） */
+static int rsv_key(char *dst, int cap, Str prefix, Str name)
+{
+    if (!dst || cap <= 0 || !prefix.data || !name.data)
+        return -1;
+    if (prefix.len + name.len + 1 > cap)
+        return -1;
+    memcpy(dst, prefix.data, (usize)prefix.len);
+    memcpy(dst + prefix.len, name.data, (usize)name.len);
+    dst[prefix.len + name.len] = 0;
+    return prefix.len + name.len;
+}
+
+/* nodes/<id>.json → <id>（心跳键 air:node:<id> 用它）；别的形状返回 0 */
+static int rsv_node_id(Str name, Str *out)
+{
+    int n = 0;
+
+    if (!out)
+        return 0;
+    *out = (Str){ 0, 0 };
+    if (!air.util.str_prefix(name, S("nodes/")) || name.len <= 11)
+        return 0;
+    if (!air.util.str_prefix((Str){ name.data + name.len - 5, 5 }, S(".json")))
+        return 0;
+    n = name.len - 6 - 5;
+    *out = (Str){ name.data + 6, n };
+    return 1;
+}
+
+/* "host:port" / "host" / "[v6]:port"；端口缺省 6379 */
+static int!error rsv_split_addr(RedisStore *self, Str addr)
+{
+    int colon = -1;
+    int i = 0;
+    int ok = 0;
+    Str host = addr;
+    Str port = S("");
+    int p = 6379;
+
+    if (!self || addr.len <= 0 || !addr.data)
+        return err(INVAL, "redis: --redis 地址为空");
+    if (addr.data[0] == '[') {
+        /* 方括号是给人看的，getaddrinfo 只认裸 IPv6 字面量 */
+        for (i = 1; i < addr.len; i++)
+            if (addr.data[i] == ']')
+                break;
+        if (i >= addr.len)
+            return err(INVAL, "redis: IPv6 地址缺 ']'");
+        host = (Str){ addr.data + 1, i - 1 };
+        if (i + 1 < addr.len && addr.data[i + 1] == ':') {
+            colon = i + 1;
+            port = (Str){ addr.data + colon + 1, addr.len - colon - 1 };
+        }
+    } else {
+        for (i = addr.len - 1; i >= 0; i--)
+            if (addr.data[i] == ':') {
+                colon = i;
+                break;
+            }
+        if (colon >= 0) {
+            host = (Str){ addr.data, colon };
+            port = (Str){ addr.data + colon + 1, addr.len - colon - 1 };
+        }
+    }
+    if (host.len <= 0)
+        return err(INVAL, "redis: 地址里没有 host");
+    if (host.len + 1 > (int)sizeof self->host)
+        return err(LIMIT, "redis: host 太长");
+    memcpy(self->host, host.data, (usize)host.len);
+    self->host[host.len] = 0;
+    if (port.len > 0) {
+        int v = air.util.str_to_i64(port, &ok);
+
+        if (!ok || v <= 0 || v > 65535)
+            return err(INVAL, "redis: 端口不合法");
+        p = v;
+    }
+    self->port = p;
+    return 0;
+}
+
+/* 连接 + AUTH + SELECT + PING。任何一步失败都算「后端不可用」。
+ * 收的是拆开的参数而不是 Cfg：本模块不能 import air.cfg（会成环）。 */
+static int!error rsv_init(RedisStore *self, Str addr, Str pass, int db)
+{
+    try rsv_split_addr(self, addr);
+    if (pass.len > 0) {
+        if (pass.len + 1 > (int)sizeof self->pass)
+            return err(LIMIT, "redis: 口令太长");
+        memcpy(self->pass, pass.data, (usize)pass.len);
+        self->pass[pass.len] = 0;
+    }
+    self->db = db;
+    self->sock = std.net.tcp.tcp_connect(self->host, self->port,
+                                         RSV_CONNECT_MS);
+    if (!self->sock.ok())
+        return err(IO, "redis: 连接失败（100ms 超时或拒绝）");
+    self->sock.set_nodelay();
+    self->sock.set_timeout(RSV_TIMEOUT_MS);
+    try air.util.buf_init(&self->in, 4096);
+    try air.util.buf_init(&self->out, 256);
+    if (self->pass[0]) {
+        Str args[2] = { S("AUTH"), (Str){ self->pass,
+                                           (int)strlen(self->pass) } };
+
+        try rsv_status(self, args, 2, S("OK"));
+    }
+    if (self->db > 0) {
+        char buf[16] = { 0 };
+        int n = snprintf(buf, sizeof buf, "%d", self->db);
+        Str args[2] = { S("SELECT"), S("") };
+
+        if (n <= 0 || n >= (int)sizeof buf)
+            return err(INVAL, "redis: db 号非法");
+        args[1] = (Str){ buf, n };
+        try rsv_status(self, args, 2, S("OK"));
+    }
+    {
+        Str ping[1] = { S("PING") };
+
+        try rsv_status(self, ping, 1, S("PONG"));
+    }
+    return 0;
+}
+
+/* ---- Store 的实现 ---- */
+
 int!error load(RedisStore *self, Buf *out, i64 *version)
 {
+    long num = 0;
+    i64 v = 0;
+
     if (!self || !out || !version)
         return err(INVAL, "redis: null arg");
     *version = 0;
-    return err(UNSUP, "RedisStore.load: M2");
+    try rsv_get(self, S("air:state"), &num, out);
+    if (num < 0)
+        return err(NOTFOUND, "redis: air:state 不存在");
+    try rsv_get_version(self, &v);
+    if (v <= 0) {
+        /* 版本键还没写（老数据/手工塞进来的文档）：退回从文档里扫，
+         * 和 FileStore 的语义保持一致 */
+        if (!store_doc_version(air.util.buf_str(out), &v))
+            return err(PARSE, "redis: 文档里没有 version 字段");
+    }
+    *version = v;
+    return 0;
 }
 
 int!error save(RedisStore *self, Str doc, i64 base_version, i64 *new_version)
 {
+    char vb[24] = { 0 };
+    i64 cur = 0;
+    int n = 0;
+
     if (!self || !doc.data || !new_version)
         return err(INVAL, "redis: null arg");
     *new_version = base_version;
-    return err(UNSUP, "RedisStore.save: M2");
+    try rsv_lock(self);
+    /* 拿到锁之后任何出口都要放锁：defer 比在每个分支手写 DEL 可靠 */
+    defer rsv_unlock(self);
+    try rsv_get_version(self, &cur);
+    if (cur != base_version) {
+        *new_version = cur;
+        return err(CONFLICT, "cas: version mismatch");
+    }
+    try rsv_set(self, S("air:state"), doc);
+    /* 版本号由调用方拥有（文档里也写了一份），这里直接 SET 成 base+1 的
+     * 十进制：用 INCRBY 会和文档里的 version 漂移。 */
+    n = snprintf(vb, sizeof vb, "%lld", (long long)(base_version + 1));
+    if (n <= 0 || n >= (int)sizeof vb)
+        return err(INVAL, "redis: 版本号格式化失败");
+    try rsv_set(self, S("air:version"), (Str){ vb, n });
+    *new_version = base_version + 1;
+    return 0;
 }
 
 int!error read_file(RedisStore *self, Str name, Buf *out)
 {
+    char key[RSV_KEY_MAX] = { 0 };
+    long num = 0;
+
     if (!self || !out)
         return err(INVAL, "redis: null arg");
-    return err(UNSUP, "RedisStore.read_file: M2");
+    if (!store_name_ok(name))
+        return err(INVAL, "redis: 附件名非法");
+    if (rsv_key(key, (int)sizeof key, S("air:file:"), name) < 0)
+        return err(LIMIT, "redis: key 过长");
+    try rsv_get(self, (Str){ key, (int)strlen(key) }, &num, out);
+    if (num < 0)
+        return err(NOTFOUND, "redis: 附件不存在");
+    return 0;
 }
 
 int!error write_file(RedisStore *self, Str name, Str data)
 {
+    char key[RSV_KEY_MAX] = { 0 };
+    char nkey[RSV_KEY_MAX] = { 0 };
+    Str id = (Str){ 0, 0 };
+
     if (!self || !data.data)
         return err(INVAL, "redis: null arg");
-    return err(UNSUP, "RedisStore.write_file: M2");
+    if (!store_name_ok(name))
+        return err(INVAL, "redis: 附件名非法");
+    if (rsv_key(key, (int)sizeof key, S("air:file:"), name) < 0)
+        return err(LIMIT, "redis: key 过长");
+    try rsv_set(self, (Str){ key, (int)strlen(key) }, data);
+    /* 心跳额外写一份带 TTL 的 air:node:<id>（CONFIG §3.2）。心跳失败不该
+     * 把「附件已经落盘」报成失败，所以这两步是尽力而为。 */
+    if (rsv_node_id(name, &id)
+        && rsv_key(nkey, (int)sizeof nkey, S("air:node:"), id) >= 0) {
+        Str k = (Str){ nkey, (int)strlen(nkey) };
+        int rc = rsv_set(self, k, data) catch e {
+            (void)e;
+            return 0;
+        };
+
+        (void)rc;
+        rsv_expire(self, k, RSV_NODE_TTL_S);
+    }
+    return 0;
 }
 
 int kind(RedisStore *self)
@@ -72,42 +747,263 @@ int kind(RedisStore *self)
     return self ? self->kind_tag : -1;
 }
 
+/* 关连接、释放缓冲与 context。owned = 0 的（单测里栈上的实例）只收连接。 */
 void close(RedisStore *self)
 {
-    if (self && self->fd >= 0)
-        self->fd = -1;      /* M2 起 close(fd) */
+    if (!self)
+        return;
+    self->sock.close_socket();
+    air.util.buf_free(&self->in);
+    air.util.buf_free(&self->out);
+    if (self->owned) {
+        self->owned = 0;
+        free(self);
+    }
 }
 
-test "RedisStore 也实现 Store 接口，kind = 1" {
-    RedisStore rs = { S("127.0.0.1:6379"), S(""), 0, -1, 1 };
-    Store s = rs;
+/* 连 Redis（100ms 超时）→ AUTH → SELECT → PING，成功后返回一个 owned 的
+ * context；任何一步失败都返回 0（不崩、不挂住，由调用方决定降级还是退出）。
+ * 返回的结构体方法集就是 air.store 的 interface Store，close() 负责 free。 */
+RedisStore *redis_open(Str addr, Str pass, int db)
+{
+    RedisStore *rs = (RedisStore *)calloc(1, sizeof(RedisStore));
 
-    if (s.kind() != 1)
-        return err(1, "redis kind 应为 1");
+    if (!rs)
+        return 0;
+    rs->sock.fd = -1;
+    rs->kind_tag = 1;
+    rs->owned = 1;                 /* 半途失败也要由 close() 收拾 */
+    {
+        int rc = rsv_init(rs, addr, pass, db) catch e {
+            const char *m = f"redis 后端不可用：{e.msg}";
+
+            air.util.log_emit(0, S("store_redis"),
+                              (Str){ (char *)m, (int)strlen(m) });
+            rs->close();
+            return 0;
+        };
+        (void)rc;
+    }
+    return rs;
 }
 
-test "RedisStore 未实现时显式报 UNSUP" {
-    RedisStore rs = { S("127.0.0.1:6379"), S(""), 0, -1, 1 };
+/* ---- 自测 ---- */
+
+/* 跑一趟 rsv_split_addr 并把错误 id 交回来（catch 必须 return，
+ * 测试里要断言「预期内的失败」只能用这层壳）。0 = 成功。 */
+static int rsv_test_split(RedisStore *rs, Str addr)
+{
+    {
+        int rc = rsv_split_addr(rs, addr) catch e {
+            return e.id;
+        };
+        (void)rc;
+    }
+    return 0;
+}
+
+/* 同上：把 load 的错误 id 交回来 */
+static int rsv_test_load(RedisStore *rs, Buf *out, i64 *ver)
+{
+    {
+        int rc = load(rs, out, ver) catch e {
+            return e.id;
+        };
+        (void)rc;
+    }
+    return 0;
+}
+
+/* 同上：把 save 的错误 id 交回来 */
+static int rsv_test_save(RedisStore *rs, Str doc, i64 base, i64 *newv)
+{
+    {
+        int rc = save(rs, doc, base, newv) catch e {
+            return e.id;
+        };
+        (void)rc;
+    }
+    return 0;
+}
+
+/* 同上：把 write_file 的错误 id 交回来 */
+static int rsv_test_write(RedisStore *rs, Str name, Str data)
+{
+    {
+        int rc = write_file(rs, name, data) catch e {
+            return e.id;
+        };
+        (void)rc;
+    }
+    return 0;
+}
+
+test "RESP 编码：AUTH / SET NX PX / GET 逐字节比对" {
     Buf b = { 0, 0, 0 };
-    i64 ver = 0;
-    int rc = 0;
+    Str auth[2] = { S("AUTH"), S("p@ss") };
+    Str setnx[6] = { S("SET"), S("air:lock"), S("0011223344556677"),
+                     S("NX"), S("PX"), S("5000") };
+    Str get[2] = { S("GET"), S("air:version") };
 
     try air.util.buf_init(&b, 0);
     defer air.util.buf_free(&b);
-    rc = load(&rs, &b, &ver) catch e {
-        if (e.id != UNSUP)
-            return err(1, "应该是 UNSUP");
-        return 0;
-    };
-    if (rc != 0)
-        return err(2, "意外成功");
+    if (redis_cmd_encode(&b, auth, 2) != 0)
+        return err(1, "AUTH 编码失败");
+    if (!air.util.str_eq(air.util.buf_str(&b),
+                         S("*2\r\n$4\r\nAUTH\r\n$4\r\np@ss\r\n")))
+        return err(2, "AUTH 字节不对");
+    air.util.buf_reset(&b);
+    if (redis_cmd_encode(&b, setnx, 6) != 0)
+        return err(3, "SET NX PX 编码失败");
+    if (!air.util.str_eq(air.util.buf_str(&b),
+                         S("*6\r\n$3\r\nSET\r\n$8\r\nair:lock\r\n"
+                           "$16\r\n0011223344556677\r\n$2\r\nNX\r\n"
+                           "$2\r\nPX\r\n$4\r\n5000\r\n")))
+        return err(4, "SET NX PX 字节不对");
+    air.util.buf_reset(&b);
+    if (redis_cmd_encode(&b, get, 2) != 0)
+        return err(5, "GET 编码失败");
+    if (!air.util.str_eq(air.util.buf_str(&b),
+                         S("*2\r\n$3\r\nGET\r\n$11\r\nair:version\r\n")))
+        return err(6, "GET 字节不对");
+    if (redis_cmd_encode(&b, get, 0) != -1)
+        return err(7, "0 个参数应该失败");
 }
 
-test "close 幂等且不崩" {
-    RedisStore rs = { S("127.0.0.1:6379"), S(""), 0, -1, 1 };
+test "RESP 解析：五种类型、nil 与分片到达" {
+    long num = 0;
+    Str bulk = (Str){ 0, 0 };
+    int used = 0;
+    char ok[8] = "+OK\r\n";
+    char nil[8] = "$-1\r\n";
+    char b5[16] = "$5\r\nhello\r\n";
+    char iv[8] = ":42\r\n";
+    char arr[8] = "*2\r\n";
+    char ev[12] = "-ERR bad\r\n";
+    char part[16] = "$5\r\nhel";
 
-    close(&rs);
-    close(&rs);
-    if (rs.fd != -1)
-        return err(1, "fd 应为 -1");
+    if (redis_reply_parse(ok, 5, &num, &bulk, &used) != '+')
+        return err(1, "+OK 的类型");
+    if (!air.util.str_eq(bulk, S("OK")) || used != 5)
+        return err(2, "+OK 的内容/消耗");
+    if (redis_reply_parse(nil, 5, &num, &bulk, &used) != '$' || num != -1)
+        return err(3, "$-1 应该解析成 nil");
+    if (used != 5 || bulk.len != 0)
+        return err(4, "nil 不该有正文");
+    if (redis_reply_parse(b5, 11, &num, &bulk, &used) != '$' || num != 5)
+        return err(5, "$5 的长度");
+    if (!air.util.str_eq(bulk, S("hello")) || used != 11)
+        return err(6, "$5 的正文/消耗");
+    if (redis_reply_parse(iv, 5, &num, &bulk, &used) != ':' || num != 42)
+        return err(7, ":42");
+    if (redis_reply_parse(arr, 4, &num, &bulk, &used) != '*' || num != 2)
+        return err(8, "*2 的元素个数");
+    if (used != 4)
+        return err(9, "数组只吃头部");
+    if (redis_reply_parse(ev, 11, &num, &bulk, &used) != '-'
+        || !air.util.str_eq(bulk, S("ERR bad")))
+        return err(10, "-ERR");
+    /* 分片：正文还没到齐 → 0（调用方继续读），不能当畸形 */
+    if (redis_reply_parse(part, 7, &num, &bulk, &used) != 0)
+        return err(11, "不完整的 $5 应该返回 0");
+    if (redis_reply_parse((char *)"!bad\r\n", 6, &num, &bulk, &used) != -1)
+        return err(12, "未知类型应该 -1");
+    if (redis_reply_parse(0, 0, &num, &bulk, &used) != -1)
+        return err(13, "空指针应该 -1");
+}
+
+test "Redis 键：air:file:/air:node: 拼接与心跳 id 抽取" {
+    char k[RSV_KEY_MAX] = { 0 };
+    Str id = (Str){ 0, 0 };
+
+    if (rsv_key(k, (int)sizeof k, S("air:file:"), S("nodes/n1.json")) < 0)
+        return err(1, "key 拼接失败");
+    if (!air.util.str_eq((Str){ k, (int)strlen(k) },
+                         S("air:file:nodes/n1.json")))
+        return err(2, "air:file: 键不对");
+    if (!rsv_node_id(S("nodes/node-1.json"), &id)
+        || !air.util.str_eq(id, S("node-1")))
+        return err(3, "node id 没有抽对");
+    if (rsv_key(k, (int)sizeof k, S("air:node:"), id) < 0
+        || !air.util.str_eq((Str){ k, (int)strlen(k) }, S("air:node:node-1")))
+        return err(4, "air:node: 键不对");
+    if (rsv_node_id(S("usage/n1.json"), &id))
+        return err(5, "usage/ 不是心跳，不该抽 id");
+    if (rsv_node_id(S("nodes/x.txt"), &id))
+        return err(6, "非 .json 不该抽 id");
+    /* 白名单就是下面这个 store_name_ok（air.store 也用同一份） */
+    if (store_name_ok(S("../state.json")))
+        return err(7, "穿越名应该被拒");
+    if (!store_name_ok(S("nodes/n1.json")))
+        return err(8, "合法名不该被拒");
+}
+
+test "地址解析：host:port、缺省端口、IPv6 方括号、非法值" {
+    RedisStore rs = { 0 };
+
+    memset(&rs, 0, sizeof rs);
+    rs.sock.fd = -1;
+    if (rsv_test_split(&rs, S("10.0.0.1:6380")) != 0)
+        return err(1, "host:port 解析失败");
+    if (strcmp(rs.host, "10.0.0.1") != 0 || rs.port != 6380)
+        return err(2, "host:port 结果不对");
+    if (rsv_test_split(&rs, S("redis.internal")) != 0)
+        return err(3, "无端口解析失败");
+    if (strcmp(rs.host, "redis.internal") != 0 || rs.port != 6379)
+        return err(4, "无端口时应该用 6379");
+    if (rsv_test_split(&rs, S("[::1]:7000")) != 0)
+        return err(5, "IPv6 解析失败");
+    if (strcmp(rs.host, "::1") != 0 || rs.port != 7000)
+        return err(6, "IPv6 的 host/port 不对");
+    if (rsv_test_split(&rs, S("127.0.0.1:0")) != INVAL)
+        return err(7, "端口 0 应该 INVAL");
+    if (rsv_test_split(&rs, S("127.0.0.1:99999")) != INVAL)
+        return err(8, "端口越界应该 INVAL");
+    if (rsv_test_split(&rs, S(":6379")) != INVAL)
+        return err(9, "缺 host 应该 INVAL");
+}
+
+test "无 Redis：redis_open 返回 0 且 500ms 内返回" {
+    RedisStore *rs = 0;
+    i64 t0 = 0;
+
+    t0 = air.base.air_mono_ms();
+    rs = redis_open(S("127.0.0.1:1"), S(""), 0);   /* 必然被拒 */
+    if (rs != 0)
+        return err(1, "连不上却报了成功");
+    if (air.base.air_mono_ms() - t0 > 500)
+        return err(2, "连不上时不该挂住超过 500ms");
+    /* 非法地址也要快速失败，不能当「连上了」 */
+    if (redis_open(S(""), S(""), 0) != 0)
+        return err(3, "空地址应该失败");
+}
+
+test "RedisStore：kind = 1，close 幂等，参数校验不崩" {
+    RedisStore rs = { 0 };
+    Buf b = { 0, 0, 0 };
+    i64 ver = 0;
+
+    memset(&rs, 0, sizeof rs);
+    rs.sock.fd = -1;
+    rs.kind_tag = 1;
+    if (rs.kind() != 1)
+        return err(1, "kind 应该是 1");
+    /* 接口适配（Store st = rs; *out = *rs;）由 air.store 的 store_open 在
+     * 编译期校验；本模块不能 import air.store，这里只验方法本身。 */
+    rs.close();
+    rs.close();
+    if (rs.sock.fd != -1 || rs.in.p != 0 || rs.out.p != 0)
+        return err(2, "close 之后连接/缓冲应该清干净");
+    /* 参数校验：null 一律 INVAL，而不是崩 */
+    if (rsv_test_load(&rs, 0, &ver) != INVAL)
+        return err(3, "load 的 null out 应该 INVAL");
+    if (rsv_test_save(&rs, S("{}"), 0, 0) != INVAL)
+        return err(4, "save 的 null new_version 应该 INVAL");
+    if (rsv_test_write(&rs, S("../x"), S("no")) != INVAL)
+        return err(5, "非法附件名应该 INVAL");
+    /* 没连上：合法参数也要快速失败（不能假装成功） */
+    if (rsv_test_load(&rs, &b, &ver) != IO)
+        return err(6, "未连接时 load 应该 IO");
+    if (ver != 0)
+        return err(7, "失败时版本要归零");
 }
