@@ -97,3 +97,37 @@ bench/run_bench.sh --spawn-fake=./build/fake_upstream --spawn-workers 1 --direct
 
 依赖只要 `hey`（`apt install hey` 或
 `go install github.com/rakyll/hey@latest`）和 `curl`。
+
+## 两个后端与运行时版本（2026-02 实测）
+
+**C99 后端（`--emit-c`）到底能不能用**，取决于两件事，都和本文件无关：
+
+1. `-c` 的单 TU 产物**按设计不带运行时**（`c6c --help`：`-c` 不挂 `lib/rt.c6`），
+   于是 `printf`/`malloc`/`pthread_create` 全变成未声明的 `s_*`，gcc 直接编不过。
+   要出「能 gcc 编、能链接」的 C，去掉 `-c`：
+
+   ```sh
+   c6c --emit-c -o /tmp/fu.c bench/fake_upstream.c6      # 含自带运行时
+   gcc -O2 -static -pthread -w /tmp/fu.c -o /tmp/fu_rel -lm
+   ```
+
+   `fake_upstream.c6` 自己声明了 `c6_io` / `C6_CO_EV_*` / `__c6_co_run`，
+   所以两个后端都不需要 `-include scripts/rt_abi.h` 那层垫片。
+
+2. **协程调度器版本跟着编译器走**：c6c 按 `$C6C_RT` → `<bin>/../lib/rt.c6`
+   → `<bin>/../c6c/lib/rt.c6` 的顺序找 `rt.c6`。0.6.7（安装在
+   `~/.local`）挂的是旧的 **v1** 运行时（每个协程 `clone(CLONE_THREAD)` +
+   futex 令牌 + poll(64)），0.7.0（源码树 `c6c/build/c6c`）挂的是 **v2**
+   （单线程状态机 + 裸 `epoll` syscall）。测出来正好是两种形状：
+
+   | 构建 | c=256 线程 | strace | c=8 / 64 / 256 rps |
+   | --- | --- | --- | --- |
+   | 0.6.7 native（v1） | 200 | futex 96.9%，无 epoll | 33.9k / 0.8k / 0.48k |
+   | C99→gcc（v1） | 134~279 | futex 96.9%，无 epoll | 6.7k / 5 / 0.5k（不稳） |
+   | 0.7.0 native（v2） | 2 | epoll_wait/epoll_ctl，无 futex | 76k / 77k / 62k |
+
+   结论：**gcc 有没有 epoll 不重要**，运行时根本不用 libc 的 epoll
+   （v2 走 `syscall(232/233/291)`，v1 根本没有 epoll 路径）。而且 0.7.0 的
+   C99 后端对 `async` 直接报「async 帧在任务里，该后端未实现；请用 native
+   x64」——所以**今天没有一条 C99/release 路径能到达 epoll 调度器**，
+   要吞吐就用 0.7.0 native 后端配 v2 `rt.c6`。
