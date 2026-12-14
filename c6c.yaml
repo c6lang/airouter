@@ -26,6 +26,7 @@ sources:
   - src/air/reg.c6
   - src/air/http.c6
   - src/air/timer.c6
+  - src/air/up_http.c6
   - src/air/up.c6
   - src/air/openai.c6
   - src/air/admin.c6
