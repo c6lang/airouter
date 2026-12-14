@@ -145,20 +145,29 @@ handler 能拿到正确状态与 body。
   环形日志 + CAS 冲突重试一次
 - [ ] `air.mcp`：JSON-RPC 2.0、`initialize`/`tools/list`/`tools/call`/`ping`/
   `notifications/*`；Streamable HTTP（`application/json`，`Mcp-Session-Id` 容忍）
-- [ ] 用户面工具（`/mcp`）：`user.me`、`user.models`、`user.usage`、
+- [ ] **查询式工具面**（工具面恒定，以后加 API 不膨胀）：
+  `tools/list` 永远只回 4 个元工具 —— `api.version`、`api.list`（分页目录，
+  不含 schema）、`api.describe`（单操作完整 schema）、`api.call`（执行）
+- [ ] 静态**操作注册表**：op / scope / mutating / summary / input_schema /
+  处理函数；新增 API = 加一行 + 一个函数 + 一个 test
+- [ ] 用户面操作（`/mcp`）：`user.me`、`user.models`、`user.usage`、
   `user.key.list/create/revoke`
-- [ ] 超管面工具（`/admin/mcp`）：`admin.user.*`、`admin.key.*`、
-  `admin.provider.*`、`admin.model.*`、`admin.bind/unbind`、`admin.usage.list`、
-  `admin.stats`、`admin.cluster.nodes`、`admin.audit.list`
-- [ ] 授权矩阵（设计 §7.4）：admin 不能改供应商/模型
-- [ ] 参数校验：email 格式、role 白名单、权重/优先级范围、base_url 必须
-  http(s)、provider 引用必须存在
-- [ ] 单测：JSON-RPC 错误码、未知工具、权限拒绝、参数缺失、创建后能登录
+- [ ] 管理面操作（`/admin/mcp`）：`admin.user.*`、`admin.key.*`、
+  `admin.provider.{list,probe,upsert,delete}`、`admin.model.*`、`admin.bind/unbind`、
+  `admin.limits.get/set`、`admin.usage.list`、`admin.stats`、
+  `admin.cluster.nodes`、`admin.audit.list`、`admin.state.version/reload`
+- [ ] 授权矩阵（设计 §7.4）：admin 不能改供应商/模型；`api.list` 只列可见操作，
+  `api.describe` 对不可见 op 回 `NOTFOUND`（不泄漏存在性）
+- [ ] 参数校验：按 `input_schema` 严格校验（类型/枚举/范围/未知字段拒绝）、
+  email 格式、role 白名单、base_url 必须 http(s)、provider 引用必须存在
+- [ ] 单测：JSON-RPC 错误码、未知操作、权限拒绝、参数缺失、`tools/list`
+  体积恒定（加操作后仍 4 个）、`api.list` 分页/过滤、创建后能登录
   （与 auth 联调）、审计条数
 
-**验收**：curl 打 `/admin/mcp`：initialize → tools/list（≥12 个工具）→
+**验收**：curl 打 `/admin/mcp`：initialize → tools/list（**恰好 4 个**）→
+`api.list`（目录分页）→ `api.describe("admin.bind")` → `api.call`
 `admin.user.create` → 新用户 `/auth/login` 成功 → 新用户 `/mcp`
-`user.me` 返回自己 → 越权调超管工具被拒。
+`user.me` 返回自己 → 越权 `api.call` 超管操作被拒且 `api.list` 里看不到它。
 
 ## 10. M9 — 运行时与集群（cluster/app/timer）
 
