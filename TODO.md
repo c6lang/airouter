@@ -61,6 +61,12 @@ make link-audit && make e2e` 全绿；两产物都 `statically linked`、无 NEE
 > 任何往 util 加功能的人必须**先拆**（最自然的切法：`log_*` 拆成 `air.log`，
 > 或 `strmap_*` 拆成 `air.strmap`；拆模块要同步 `c6c.yaml` 的 `sources`、
 > `errbase.def` 号段、DESIGN §5 的接口清单）。不要靠压行数蒙过门槛。
+>
+> 同样顶格的还有 `src/air/http.c6`（M5 合并后正好 1200 行，104 test）。再往
+> 解析器里加能力（HTTP/2 前置、更多 400 细分、连接级限流）之前必须先拆：
+> 建议 `air.http.write`（`hr_begin`/`hr_chunk`/`hr_end`/状态文本/Content-Length）
+> 与 `air.http`（`hc_feed`/`hc_parse`/chunked 解码）分成两个文件——它们正好是
+> 「入站读」与「出站写」两半，共用类型留在 `air.http` 里由 write 侧 import。
 
 ## 3. M2 — 状态与存储（state/state_json/store/store_redis）
 
