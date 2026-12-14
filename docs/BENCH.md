@@ -20,11 +20,12 @@
 `C6C_RT` 构建靶子与网关。`make debug` / `make test` / `make release` 已把它
 作为前置，错配直接失败。
 
-**release 路线与门禁口径**：0.7.0 的 C99 后端**未实现 async 帧**，0.6.7 的
-C99 后端虽能发射但只配 v1 运行时（高并发塌方）——两条 C99 路都不可用。
-因此**性能门禁一律在 `make release`（native 0.7.0 + `-O2`）的产物上测**，
-`make debug`（native `-g -O1`）只作功能调试，`make release-c99`（0.6.7 +
-v1）只作对照。
+**release 路线与门禁口径**：0.7.0 + v2 下 native 与 C99 两个后端都支持
+async 帧。默认交付与性能门禁走 `make release`（native 0.7.0 + `-O2`，产物
+`build/airouter-release` 约 2,670,120 字节）；`make release-c99`（同一对
+工具链，C99 后端经 gcc 编译，构建约 251 s，产物约 3,659,328 字节）作
+native 之外的备用/对照路径。`make debug`（native `-g -O1`）只作功能调试。
+**性能门禁一律在 `make release` 产物上测**。
 
 ## 2. 测量方法
 
