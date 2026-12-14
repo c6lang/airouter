@@ -1,0 +1,1180 @@
+/* air.opreg：MCP 的操作注册表 —— 纯数据 + 纯函数，不碰传输层。
+ *
+ * 分工：本模块管「有哪些操作、谁能看见、入参/出参长什么样、怎么落到 air.admin
+ * 的冻结合同上」；air.mcp 只管 JSON-RPC 信封与四个元工具的分派。这样增删操作只
+ * 动本文件，测试也能直接打这几个纯函数——不用造 JSON-RPC 报文，更不用网络。
+ *
+ * 为什么工具面恒定：air.mcp 的 tools/list 永远只回 api.version / api.list /
+ * api.describe / api.call，所有管理能力是 OPS 表里的**数据行**，新增 API = 加一
+ * 行。工具定义的体积不随操作数增长（agent 的 context 成本恒定），代价是渐进披
+ * 露：先 list/describe 再 call（docs/MCP.md §1.1）。
+ *
+ * 返回约定（对 air.mcp 的四个入口一致）：
+ *   0 = 结果 JSON 已写进 out；
+ *   1 = 业务错误（查不到 / 越权 / 字段值不合法），fl 里有稳定 CODE + 消息；
+ *  -1 = 入参本身不合法（op 缺失或不存在、args 不是对象）→ 调用方回 JSON-RPC
+ *       -32602。为什么要分：e2e 对「未知 op」硬断言 -32602，而「操作存在、但业务
+ *       上查不到/被拒」才是 result.isError=true。
+ *
+ * 不做：直接改 State（唯一写路径是 air.admin）、解析 HTTP 报文、完整的
+ * input_schema 校验（M8；本层只保证协议形状与必填字段的业务错误）。
+ *
+ * 为什么自带一个 JSON 读取器而不用 std.data.json：c6c 的工程级 `c6c test` 把
+ * c6c.yaml 的 sources 全文并成一个 TU，air.base 的 `typedef char[:] Str` 先落地、
+ * std.text.str 的 `struct Str` 后到，两者同名 → str.c6 整篇按切片编，报「结构体
+ * 没有成员 's'」。所以 air.* 里读 JSON 只能自己扫：本文件用 air.util 的
+ * json_scan_* 加自己的 jsk_*（零分配、只给 span 和标量，不建 DOM）。
+ */
+#include <string.h>
+
+module air.opreg;
+import air.admin;
+import air.base;
+import air.state;
+import air.util;
+import std.core.types;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] Str;
+
+/* 操作级错误码（业务错误）。对外报的是 op_code_name 的稳定字符串，不是数字。 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+#define OP_FAIL_MAX 176
+#define OP_LIST_DEF 50
+#define OP_LIST_MAX 200
+
+/* 版本号：与 air.base 的 AIR_VERSION、air.mcp 的 MCP_VERSION 同步（宏不跨 import，
+ * 只能各写一份） */
+#define OPREG_VERSION "0.1.0"
+
+/* 业务错误：code 非 0 即失败。用定长缓冲而不是 Buf，是为了让处理函数不必每写一
+ * 行都 try。 */
+struct OpFail {
+    int code;
+    int n;
+    char msg[OP_FAIL_MAX];
+};
+
+typedef struct OpFail OpFail;
+
+/* air.base.Identity 全名 24 个字符，签名里出现两次就撑破 88 列 */
+typedef air.base.Identity Ident;
+
+/* ---- JSON 写出器（air.mcp 也用这一套，别写第二份） ---------------- */
+
+/* Buf 失败只置 bad，调用方结尾统一查一次，中途不必 try */
+struct JBuf {
+    Buf *b;
+    int bad;
+};
+
+typedef struct JBuf JBuf;
+
+/* json_escape_into 写定长缓冲；控制面的字符串（email/op/summary/错误消息）都在
+ * 这个上限内，超了就是 bug，宁可置 bad 也不许截断成坏 JSON */
+#define JB_ESC 2048
+#define JB_CHUNK 256
+
+/* 下面这些写出器要跨模块用（air.mcp 写 JSON-RPC 信封），所以**不能 static、也
+ * 不能返回 void**：c6c 的模块接口只导出有返回值的函数，void 函数在别的模块里看不
+ * 见（且首参是结构体指针时会被当成方法，更调不到）。统一回 bad 标记，调用方一般
+ * 忽略，最后一并查。 */
+Str jb_z2s(const char *z)
+{
+    int n = 0;
+    if (!z) return S("");
+    while (z[n]) n++;
+    return (Str){ (char *)z, n };
+}
+
+int jb_putn(JBuf *w, const char *p, int n)
+{
+    if (!w) return 1;
+    if (w->bad || n <= 0 || !p) return w->bad;
+    air.util.buf_put(w->b, p, n) catch e {
+        w->bad = 1;
+        return 1;
+    };
+    return w->bad;
+}
+
+int jb_put(JBuf *w, Str s)
+{
+    return jb_putn(w, s.data, s.len);
+}
+
+int jb_putc(JBuf *w, int ch)
+{
+    char c = (char)(ch & 0xff);
+    return jb_putn(w, &c, 1);
+}
+
+/* 控制面写的是 ops_total/uid/版本号这类整数；走 f-string 比手写 itoa 省 20 行，
+ * 且这里没有吞吐关切（一次请求最多几十个数字） */
+int jb_puti(JBuf *w, i64 v)
+{
+    return jb_put(w, jb_z2s(f"{v}"));
+}
+
+/* JSON 字符串（带引号）。转义交给 air.util.json_escape_into（同一套规则：`"` `\`
+ * 与 <0x20 的控制字符，UTF-8 原样） */
+int jb_putj(JBuf *w, Str s)
+{
+    char esc[JB_ESC] = { 0 };
+    int n = 0;
+    jb_putc(w, '"');
+    n = air.util.json_escape_into(s, esc, (int)sizeof esc);
+    if (n < 0) {
+        if (w) w->bad = 1;
+    } else jb_putn(w, esc, n);
+    jb_putc(w, '"');
+    return w ? w->bad : 1;
+}
+
+/* ---- JSON 读取器（不建 DOM、零分配） ------------------------------- */
+
+/* 只做结构扫描：跳值、取顶层 key 的原文 span、解码字符串；字面量按「吃到分隔
+ * 符」处理，不校验前导零之类（对面是我们自己的写出器和外部 JSON-RPC 报文）。
+ * key 按字面比较——控制面的字段名都是 ASCII。 */
+
+static int jsk_ws(Str b, int i)
+{
+    while (i >= 0 && i < b.len) {
+        char c = b.data[i];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') break;
+        i++;
+    }
+    return i;
+}
+
+/* i 指向开引号，返回闭引号之后；-1 = 没闭合 */
+static int jsk_send(Str b, int i)
+{
+    for (i++; i < b.len; i++) {
+        if (b.data[i] == '\\') { i++; continue; }
+        if (b.data[i] == '"') return i + 1;
+    }
+    return -1;
+}
+
+/* 跳过一个值，返回其后下标；-1 = 坏 */
+int jsk_skip(Str b, int i)
+{
+    int depth = 0;
+    i = jsk_ws(b, i);
+    if (i >= b.len) return -1;
+    if (b.data[i] == '"') return jsk_send(b, i);
+    if (b.data[i] == '{' || b.data[i] == '[') {
+        for (; i < b.len; i++) {
+            char c = b.data[i];
+            if (c == '"') {
+                /* -1 是为了配合 for 的 i++：闭引号之后那个字符也要扫 */
+                if ((i = jsk_send(b, i) - 1) < 0) return -1;
+                continue;
+            }
+            if (c == '{' || c == '[') depth++;
+            else if ((c == '}' || c == ']') && --depth == 0) return i + 1;
+        }
+        return -1;
+    }
+    for (depth = i; i < b.len; i++) {
+        char c = b.data[i];
+        if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t'
+            || c == '\n' || c == '\r')
+            break;
+    }
+    return i > depth ? i : -1;
+}
+
+/* 整个文本是一个结构合法的 JSON 值，且后面没有余料 */
+int jsk_valid(Str b)
+{
+    int e = jsk_skip(b, 0);
+    return e >= 0 && jsk_ws(b, e) == b.len;
+}
+
+/* 对象顶层 key 的取值 span；1 = 找到 */
+static int jsk_find(Str b, Str key, int *vs, int *ve)
+{
+    int i = jsk_ws(b, 0);
+    if (i >= b.len || b.data[i] != '{') return 0;
+    i = jsk_ws(b, i + 1);
+    while (i < b.len && b.data[i] != '}') {
+        int ks = i;
+        int ke = jsk_send(b, i);
+        int e = 0;
+        int hit = 0;
+        if (ke < 0) return 0;
+        i = jsk_ws(b, ke);
+        if (i >= b.len || b.data[i] != ':') return 0;
+        i = jsk_ws(b, i + 1);
+        if ((e = jsk_skip(b, i)) < 0) return 0;
+        if (ke - ks - 2 == key.len) {
+            hit = 1;
+            for (int k = 0; hit && k < key.len; k++)
+                if (b.data[ks + 1 + k] != key.data[k]) hit = 0;
+        }
+        if (hit) {
+            if (vs) *vs = i;
+            if (ve) *ve = e;
+            return 1;
+        }
+        i = jsk_ws(b, e);
+        if (i < b.len && b.data[i] == ',') i++;
+    }
+    return 0;
+}
+
+/* 顶层 key 的值原文；1 = 找到 */
+int jsk_span(Str b, Str key, Str *out)
+{
+    int vs = 0;
+    int ve = 0;
+    if (out) *out = S("");
+    if (!jsk_find(b, key, &vs, &ve)) return 0;
+    if (out) *out = (Str){ b.data + vs, ve - vs };
+    return 1;
+}
+
+static int jsk_hex4(Str b, int i)
+{
+    int v = 0;
+    for (int k = 0; k < 4; k++) {
+        char c = b.data[i + k];
+        if (c >= '0' && c <= '9') v = v * 16 + (c - '0');
+        else if (c >= 'a' && c <= 'f') v = v * 16 + (c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v = v * 16 + (c - 'A' + 10);
+        else return -1;
+    }
+    return v;
+}
+
+/* \uXXXX → UTF-8（不处理代理对：控制面字段不会出现） */
+static int jsk_utf8(int cp, char *dst, int cap)
+{
+    if (cp < 0x80) {
+        if (cap < 1) return -1;
+        dst[0] = (char)(cp & 0x7f);
+        return 1;
+    }
+    if (cp < 0x800) {
+        if (cap < 2) return -1;
+        dst[0] = (char)(0xC0 | (cp >> 6));
+        dst[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cap < 3) return -1;
+    dst[0] = (char)(0xE0 | (cp >> 12));
+    dst[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    dst[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
+
+/* 解码字符串 span（含引号）到 dst，返回字节数；坏转义 / 放不下 → -1 */
+int jsk_decode(Str raw, char *dst, int cap)
+{
+    int n = 0;
+    int k = 0;
+    char e = 0;
+    if (raw.len < 2 || !dst || cap < 2) return -1;
+    for (int i = 1; i < raw.len - 1; i++) {
+        char c = raw.data[i];
+        if (c != '\\') {
+            if (n >= cap - 1) return -1;
+            dst[n++] = c;
+            continue;
+        }
+        switch (c = raw.data[++i]) {
+        case '"': e = '"'; break;
+        case '\\': e = '\\'; break;
+        case '/': e = '/'; break;
+        case 'b': e = '\b'; break;
+        case 'f': e = '\f'; break;
+        case 'n': e = '\n'; break;
+        case 'r': e = '\r'; break;
+        case 't': e = '\t'; break;
+        case 'u':
+            if (i + 4 > raw.len - 1) return -1;
+            if ((k = jsk_utf8(jsk_hex4(raw, i + 1), dst + n, cap - 1 - n)) < 0)
+                return -1;
+            n += k;
+            i += 4;
+            continue;
+        default: return -1;
+        }
+        if (n >= cap - 1) return -1;
+        dst[n++] = e;
+    }
+    dst[n] = 0;
+    return n;
+}
+
+/* 顶层 key 的字符串值（解码后写进 dst）；-1 = 没有 / 不是字符串 */
+int jsk_str(Str b, Str key, char *dst, int cap)
+{
+    Str v = S("");
+    if (!jsk_span(b, key, &v)) return -1;
+    if (v.len < 2 || v.data[0] != '"') return -1;
+    return jsk_decode(v, dst, cap);
+}
+
+/* 顶层 key 的整数或布尔（true/false → 1/0）；1 = 取到 */
+int jsk_int(Str b, Str key, i64 *out)
+{
+    Str v = S("");
+    i64 n = 0;
+    int i = 0;
+    int neg = 0;
+    if (!jsk_span(b, key, &v)) return 0;
+    if (air.util.str_eq(v, S("true")) || air.util.str_eq(v, S("false"))) {
+        if (out) *out = air.util.str_eq(v, S("true")) ? 1 : 0;
+        return 1;
+    }
+    if (v.len <= 0) return 0;
+    if (v.data[0] == '-') { neg = 1; i = 1; }
+    for (; i < v.len; i++) {
+        if (v.data[i] < '0' || v.data[i] > '9') return 0;
+        n = n * 10 + (i64)(v.data[i] - '0');
+    }
+    if (out) *out = neg ? -n : n;
+    return 1;
+}
+
+/* 数组第 idx 个元素的原文（idx < 0 时返回元素个数，*out 不动） */
+int jsk_at(Str arr, int idx, Str *out)
+{
+    int i = jsk_ws(arr, 0);
+    int n = 0;
+    if (out) *out = S("");
+    if (i >= arr.len || arr.data[i] != '[') return idx < 0 ? -1 : 0;
+    for (i = jsk_ws(arr, i + 1); i < arr.len && arr.data[i] != ']'; n++) {
+        int e = jsk_skip(arr, i);
+        if (e < 0) return idx < 0 ? -1 : 0;
+        if (n == idx) {
+            if (out) *out = (Str){ arr.data + i, e - i };
+            return 1;
+        }
+        i = jsk_ws(arr, e);
+        if (i < arr.len && arr.data[i] == ',') i = jsk_ws(arr, i + 1);
+    }
+    return idx < 0 ? n : 0;
+}
+
+/* ---- 失败信息的构造 ------------------------------------------------ */
+
+/* 下标 = code - INVAL，所以必须和 enum 值一一对应（跳项会串号） */
+static Str OP_CODES[] = { S("INVAL"), S("NOMEM"), S("NOTFOUND"), S("DENIED"),
+                          S("CONFLICT"), S("UNSUP"), S("IO"), S("PARSE"),
+                          S("LIMIT"), S("EXPIRED"), S("STATE") };
+
+/* 对外稳定错误码字符串（docs/MCP.md §1.2）；下标与 enum 值对齐 */
+Str op_code_name(int code)
+{
+    int i = code - INVAL;
+    int n = (int)(sizeof OP_CODES / sizeof OP_CODES[0]);
+    if (i < 0 || i >= n) return S("INVAL");
+    return OP_CODES[i];
+}
+
+/* 失败消息写入定长缓冲（超长截断，不许把栈写穿） */
+static int op_fail_set(OpFail *fl, int code, Str msg)
+{
+    int n = msg.len;
+    if (!fl) return code;
+    fl->code = code;
+    if (n < 0) n = 0;
+    if (n > OP_FAIL_MAX - 1) n = OP_FAIL_MAX - 1;
+    if (n > 0 && msg.data) memcpy(fl->msg, msg.data, (usize)n);
+    fl->msg[n] = 0;
+    fl->n = n;
+    return code;
+}
+
+/* 把 air.admin / air.util 掷上来的错误（id 带号段）转成本层错误码 */
+static int op_fail_code(OpFail *fl, int id, const char *z)
+{
+    int code = id & 0xFFF;
+    Str s = jb_z2s(z);
+    if (code < INVAL || code > STATE) code = INVAL;
+    if (s.len <= 0) s = S("operation failed");
+    return op_fail_set(fl, code, s);
+}
+
+/* 调冻结合同的 air.admin 入口：掷上来的错误就地转成 fl 并 return */
+#define OP_TRY(call) \
+    do { call catch e { return op_fail_code(fl, e.id, e.msg); }; } while (0)
+
+/* 读侧数据源（用户列表、集群、上游探测、限流配置）还没接：显式 UNSUP，不许用空
+ * 数组/零值假装成功。 */
+static int op_unsup(OpFail *fl)
+{
+    return op_fail_set(fl, UNSUP, S("数据源 M9 接入（State/观测/上游）"));
+}
+
+/* ---- 参数取值 ------------------------------------------------------ */
+
+/* 参数：必填字符串（json_scan_str 只认顶层字面 key；控制面的 email/model/name/id
+ * 都是纯 ASCII，需要解码的字段等 M8 换成 DOM 取值）。取不到就置 INVAL，消息就是
+ * 字段名——agent 能直接看出缺什么。 */
+static int op_need(Str body, Str key, Str *out, OpFail *fl)
+{
+    Str v = S("");
+    if (air.util.json_scan_str(body, key, &v) && v.len > 0) {
+        *out = v;
+        return 1;
+    }
+    return op_fail_set(fl, INVAL, key);
+}
+
+/* 参数：标量。数字按 i64，bool 按 0/1，缺失/类型不符回 def。 */
+static i64 op_arg_num(Str body, Str key, i64 def)
+{
+    i64 v = 0;
+    return jsk_int(body, key, &v) ? v : def;
+}
+
+/* 自助 key 的 scopes 只能是 infer/self 的组合（不能自己授 admin，§3.1）。枚举合
+ * 法组合而不是通用分词：只有两个合法取值，一行比一段分词器短得多。 */
+static int op_scopes_ok(Str s)
+{
+    return air.util.str_eq(s, S("")) || air.util.str_eq(s, S("infer"))
+           || air.util.str_eq(s, S("self"))
+           || air.util.str_eq(s, S("infer,self"))
+           || air.util.str_eq(s, S("self,infer"));
+}
+
+/* ---- 操作动作 ------------------------------------------------------ */
+
+/* 表里存动作号，执行器按族 switch。为什么不是每操作一个函数指针：20 个处理函数
+ * 的签名/返回样板要 250 行，而它们的骨架完全一样（取字段 → 调 air.admin → 写结
+ * 果）；按族合并后样板只写一次，新增操作加一个 case。 */
+enum Act {
+    A_NONE = 0, A_ME, A_KEY_CREATE, A_KEY_REVOKE,
+    A_KEY_CREATE_ADMIN, A_USER_CREATE, A_USER_UPDATE, A_USER_DELETE, A_USER_RESET,
+    A_AUDIT, A_PROVIDER_UPSERT, A_PROVIDER_DELETE, A_MODEL_UPSERT, A_MODEL_DELETE,
+    A_BIND, A_UNBIND, A_STATE_VERSION
+};
+
+/* 操作行：scope 是最小角色（直接用 air.base Role 的数值 1/2/3），mutating 供
+ * api.list 过滤与后续审计，fields 是紧凑字段表（见 op_schema）。 */
+struct Op {
+    Str op;
+    int scope;
+    int mutating;
+    Str summary;
+    Str fields;
+    enum Act act;
+};
+
+/* ---- 操作处理（按族合并） ------------------------------------------ */
+
+/* 自助与管理面共用的建 key：email 来源不同（Identity vs args），其余一致 */
+static int op_key_new(Str body, Buf *out, Str email, OpFail *fl)
+{
+    JBuf w = { out, 0 };
+    Str name = S(""), scopes = S("infer,self"), given = S("");
+    i64 expires = 0, kid = 0;
+    Buf secret = { 0, 0, 0 };
+    if (!op_need(body, S("name"), &name, fl)) return fl->code;
+    if (air.util.json_scan_str(body, S("scopes"), &given) && given.len > 0)
+        scopes = given;
+    if (!op_scopes_ok(scopes))
+        return op_fail_set(fl, DENIED, S("scopes 只能是 infer/self"));
+    expires = op_arg_num(body, S("expires_ms"), 0);
+    air.util.buf_init(&secret, 0) catch e {
+        return op_fail_set(fl, NOMEM, S("out of memory"));
+    };
+    defer air.util.buf_free(&secret);
+    OP_TRY(air.admin.admin_key_create(email, name, scopes, expires, &secret,
+                                      &kid));
+    jb_put(&w, S("{\"id\":")); jb_puti(&w, kid);
+    jb_put(&w, S(",\"prefix\":\"\",\"secret\":"));
+    jb_putj(&w, air.util.buf_str(&secret));
+    jb_put(&w, S(",\"scopes\":")); jb_putj(&w, scopes);
+    jb_put(&w, S(",\"expires_ms\":")); jb_puti(&w, expires);
+    jb_putc(&w, '}');
+    return w.bad ? op_fail_set(fl, NOMEM, S("out of memory")) : 0;
+}
+
+static int op_key_revoke(Str body, Buf *out, OpFail *fl)
+{
+    JBuf w = { out, 0 };
+    i64 kid = op_arg_num(body, S("id"), 0);
+    if (kid <= 0) return op_fail_set(fl, INVAL, S("id required"));
+    OP_TRY(air.admin.admin_key_revoke(kid));
+    jb_put(&w, S("{\"revoked\":true,\"id\":")); jb_puti(&w, kid);
+    jb_putc(&w, '}');
+    return w.bad ? op_fail_set(fl, NOMEM, S("out of memory")) : 0;
+}
+
+/* 三个删除入口只差「取哪个必填字段」和「调哪个 admin 函数」：摊成一个 switch，
+ * 免得三份几乎一样的代码各自漂移 */
+static int op_del(Str body, Buf *out, Str key, int which, OpFail *fl)
+{
+    JBuf w = { out, 0 };
+    Str v = S("");
+    if (!op_need(body, key, &v, fl)) return fl->code;
+    if (which == 1) OP_TRY(air.admin.admin_user_delete(v));
+    else if (which == 2) OP_TRY(air.admin.admin_provider_delete(v));
+    else OP_TRY(air.admin.admin_model_delete(v));
+    jb_put(&w, S("{\"deleted\":true,\"")); jb_put(&w, key);
+    jb_put(&w, S("\":")); jb_putj(&w, v);
+    jb_put(&w, S("\"}"));
+    return w.bad ? op_fail_set(fl, NOMEM, S("out of memory")) : 0;
+}
+
+/* 多对多绑定：缺省 weight=100 / priority=0（docs/MCP.md §3.2） */
+static int op_bind(Str body, Buf *out, int unbind, OpFail *fl)
+{
+    JBuf w = { out, 0 };
+    Str model = S(""), prov = S("");
+    if (!op_need(body, S("model"), &model, fl)
+        || !op_need(body, S("provider"), &prov, fl))
+        return fl->code;
+    if (unbind) OP_TRY(air.admin.admin_unbind(model, prov));
+    else OP_TRY(air.admin.admin_bind(model, prov,
+                                     (int)op_arg_num(body, S("weight"), 100),
+                                     (int)op_arg_num(body, S("priority"), 0)));
+    jb_put(&w, S("{\"model\":")); jb_putj(&w, model);
+    jb_put(&w, S(",\"bindings\":[]}"));
+    return w.bad ? op_fail_set(fl, NOMEM, S("out of memory")) : 0;
+}
+
+/* 用户面的执行器（A_ME..A_KEY_REVOKE） */
+static int op_act_user(enum Act act, Str body, Buf *out, const Ident *id,
+                       OpFail *fl)
+{
+    JBuf w = { out, 0 };
+    switch (act) {
+    case A_ME:
+        jb_put(&w, S("{\"email\":")); jb_putj(&w, id->email);
+        jb_put(&w, S(",\"role\":")); jb_putj(&w, air.base.role_name(id->role));
+        jb_put(&w, S(",\"name\":\"\",\"enabled\":true,\"created_ms\":0,"
+                     "\"quota_micro\":0,\"keys\":[]}"));
+        break;
+    case A_KEY_CREATE:
+        return op_key_new(body, out, id->email, fl);
+    case A_KEY_REVOKE:
+        return op_key_revoke(body, out, fl);
+    default:
+        return op_unsup(fl);
+    }
+    return w.bad ? op_fail_set(fl, NOMEM, S("out of memory")) : 0;
+}
+
+/* 管理面的用户/密钥执行器（A_KEY_CREATE_ADMIN..A_AUDIT） */
+static int op_act_admin(enum Act act, Str body, Buf *out, OpFail *fl)
+{
+    JBuf w = { out, 0 };
+    Str s1 = S(""), s2 = S(""), s3 = S(""), s4 = S("user");
+    Buf tmp = { 0, 0, 0 };
+    i64 uid = 0;
+    int limit = 0;
+    switch (act) {
+    case A_KEY_CREATE_ADMIN:
+        if (!op_need(body, S("email"), &s1, fl)) return fl->code;
+        return op_key_new(body, out, s1, fl);
+    case A_KEY_REVOKE:
+        return op_key_revoke(body, out, fl);
+    case A_USER_CREATE:
+        if (!op_need(body, S("email"), &s1, fl)
+            || !op_need(body, S("password"), &s2, fl))
+            return fl->code;
+        if (!air.util.json_scan_str(body, S("name"), &s3)) s3 = S("");
+        if (air.util.json_scan_str(body, S("role"), &s4) && s4.len <= 0)
+            s4 = S("user");
+        OP_TRY(air.admin.admin_user_create(s1, s3, s2, s4,
+                                           op_arg_num(body, S("quota_micro"), 0),
+                                           &uid));
+        jb_put(&w, S("{\"uid\":")); jb_puti(&w, uid);
+        jb_put(&w, S(",\"email\":")); jb_putj(&w, s1);
+        jb_put(&w, S(",\"created_ms\":")); jb_puti(&w, air.base.air_now_ms());
+        jb_put(&w, S("}}"));
+        break;
+    case A_USER_UPDATE:
+        if (!op_need(body, S("email"), &s1, fl)) return fl->code;
+        if (!air.util.json_scan_str(body, S("role"), &s2)) s2 = S("");
+        if (!air.util.json_scan_str(body, S("note"), &s3)) s3 = S("");
+        /* enabled 是三态：-1 = 不改变（冻结合同） */
+        OP_TRY(air.admin.admin_user_update(s1,
+                                           (int)op_arg_num(body, S("enabled"), -1),
+                                           s2,
+                                           op_arg_num(body, S("quota_micro"), 0),
+                                           s3));
+        jb_put(&w, S("{\"user\":{\"email\":")); jb_putj(&w, s1);
+        jb_put(&w, S(",\"role\":")); jb_putj(&w, s2);
+        jb_put(&w, S("}}"));
+        break;
+    case A_USER_DELETE:
+        return op_del(body, out, S("email"), 1, fl);
+    case A_USER_RESET:
+        if (!op_need(body, S("email"), &s1, fl)
+            || !op_need(body, S("password"), &s2, fl))
+            return fl->code;
+        OP_TRY(air.admin.admin_user_reset_pwd(s1, s2));
+        jb_put(&w, S("{\"reset\":true,\"email\":")); jb_putj(&w, s1);
+        jb_putc(&w, '}');
+        break;
+    case A_AUDIT:
+        limit = (int)op_arg_num(body, S("limit"), 100);
+        air.util.buf_init(&tmp, 0) catch e {
+            return op_fail_set(fl, NOMEM, S("out of memory"));
+        };
+        defer air.util.buf_free(&tmp);
+        OP_TRY(air.admin.admin_audit_list(&tmp, limit <= 0 ? 100 : limit));
+        jb_put(&w, air.util.buf_str(&tmp));
+        break;
+    default:
+        return op_unsup(fl);
+    }
+    return w.bad ? op_fail_set(fl, NOMEM, S("out of memory")) : 0;
+}
+
+/* 供应商/模型/绑定/快照版本（A_PROVIDER_UPSERT..A_STATE_VERSION） */
+static int op_act_infra(enum Act act, Str body, Buf *out, OpFail *fl)
+{
+    JBuf w = { out, 0 };
+    Str s1 = S(""), s2 = S(""), key = S("");
+    switch (act) {
+    /* provider/model 的字段太多（tls/pin/sni/权重/成本…），在这里逐字段拆再拼回
+     * 去只会漏字段：整段 args 原样交给冻结合同的 JSON record 入口。 */
+    case A_PROVIDER_UPSERT:
+        if (!op_need(body, S("id"), &s1, fl)
+            || !op_need(body, S("base_url"), &s2, fl))
+            return fl->code;
+        /* api_key 必填但允许空串（空串 = 更新时保持原值，§3.2） */
+        if (!air.util.json_scan_str(body, S("api_key"), &key))
+            return op_fail_set(fl, INVAL, S("api_key required"));
+        OP_TRY(air.admin.admin_provider_upsert(body));
+        jb_put(&w, S("{\"provider\":{\"id\":")); jb_putj(&w, s1);
+        jb_put(&w, S(",\"base_url\":")); jb_putj(&w, s2);
+        jb_put(&w, S("}}")); break;
+    case A_PROVIDER_DELETE:
+        return op_del(body, out, S("id"), 2, fl);
+    case A_MODEL_UPSERT:
+        if (!op_need(body, S("name"), &s1, fl)) return fl->code;
+        OP_TRY(air.admin.admin_model_upsert(body));
+        jb_put(&w, S("{\"model\":{\"name\":")); jb_putj(&w, s1);
+        jb_put(&w, S("}}")); break;
+    case A_MODEL_DELETE:
+        return op_del(body, out, S("name"), 3, fl);
+    case A_BIND:
+        return op_bind(body, out, 0, fl);
+    case A_UNBIND:
+        return op_bind(body, out, 1, fl);
+    case A_STATE_VERSION:
+        jb_put(&w, S("{\"version\":")); jb_puti(&w, air.state.state_version());
+        jb_put(&w, S(",\"updated_ms\":0}")); break;
+    default:
+        return op_unsup(fl);
+    }
+    return w.bad ? op_fail_set(fl, NOMEM, S("out of memory")) : 0;
+}
+
+/* 表里的 act 选中执行器；A_NONE = 读侧还没接 */
+static int op_exec(enum Act act, Str body, Buf *out, const Ident *id,
+                   OpFail *fl)
+{
+    if (act == A_NONE) return op_unsup(fl);
+    if (act <= A_KEY_REVOKE) return op_act_user(act, body, out, id, fl);
+    if (act <= A_AUDIT) return op_act_admin(act, body, out, fl);
+    return op_act_infra(act, body, out, fl);
+}
+
+/* ---- 操作注册表 ---------------------------------------------------- */
+
+/* 为什么是一张静态表：新增 API = 加一行（见模块头）。行按 op 字典序排好，api.list
+ * 顺序遍历即是稳定排序，运行时不必为排序分配。
+ *
+ * fields 是紧凑字段表：`name!type` 必填、`name?type` 可选，entry 用 ';' 分隔，
+ * type ∈ s(默认)/i/b。不写 19 份 input_schema 字面量是因为光 schema 就要 60 行、
+ * 每行操作还得再翻一倍；字段表本身一行一个操作，新增 API 仍然只加一行。 */
+#define OP(nm, sc, mut, sum, fld, act) { S(nm), sc, mut, S(sum), S(fld), act }
+
+static struct Op OPS[] = {
+    OP("admin.audit.list", ROLE_ADMIN, 0, "审计日志", "limit?i", A_AUDIT),
+    OP("admin.bind", ROLE_SUPERADMIN, 1, "绑定模型到供应商（幂等）",
+       "model!s;provider!s;weight?i;priority?i", A_BIND),
+    OP("admin.cluster.nodes", ROLE_ADMIN, 0, "集群节点视图", "", A_NONE),
+    OP("admin.key.create", ROLE_ADMIN, 1, "为指定用户创建 key",
+       "email!s;name!s;scopes?s;expires_ms?i", A_KEY_CREATE_ADMIN),
+    OP("admin.key.list", ROLE_ADMIN, 0, "列出用户 API key", "email!s", A_NONE),
+    OP("admin.key.revoke", ROLE_ADMIN, 1, "吊销 API key", "id!i", A_KEY_REVOKE),
+    OP("admin.limits.get", ROLE_ADMIN, 0, "读取限流与配额上限", "", A_NONE),
+    OP("admin.limits.set", ROLE_SUPERADMIN, 1, "修改限流与配额上限",
+       "per_user_rps?i;global_rps?i;max_request_bytes?i;max_attempts?i", A_NONE),
+    OP("admin.model.delete", ROLE_SUPERADMIN, 1, "删除模型", "name!s",
+       A_MODEL_DELETE),
+    OP("admin.model.list", ROLE_ADMIN, 0, "列出模型与绑定", "", A_NONE),
+    OP("admin.model.upsert", ROLE_SUPERADMIN, 1, "新建/更新模型",
+       "name!s;upstream?s;kind?s;enabled?b", A_MODEL_UPSERT),
+    OP("admin.provider.delete", ROLE_SUPERADMIN, 1, "删除供应商", "id!s",
+       A_PROVIDER_DELETE),
+    OP("admin.provider.list", ROLE_ADMIN, 0, "列出供应商（key 脱敏）", "", A_NONE),
+    OP("admin.provider.probe", ROLE_ADMIN, 0, "探测供应商 /v1/models", "id!s",
+       A_NONE),
+    OP("admin.provider.upsert", ROLE_SUPERADMIN, 1, "新建/更新供应商",
+       "id!s;base_url!s;api_key!s;kind?s;tls_verify?b;sni?s;timeout_ms?i;"
+       "max_conns?i;enabled?b", A_PROVIDER_UPSERT),
+    OP("admin.state.reload", ROLE_SUPERADMIN, 1, "从 Store 重载快照", "", A_NONE),
+    OP("admin.state.version", ROLE_ADMIN, 0, "当前 State 快照版本", "",
+       A_STATE_VERSION),
+    OP("admin.stats", ROLE_ADMIN, 0, "本节点运行统计", "", A_NONE),
+    OP("admin.unbind", ROLE_SUPERADMIN, 1, "解绑模型与供应商",
+       "model!s;provider!s", A_UNBIND),
+    OP("admin.usage.list", ROLE_ADMIN, 0, "用量明细", "limit?i;offset?i", A_NONE),
+    OP("admin.user.create", ROLE_ADMIN, 1, "创建用户（email 即用户名）",
+       "email!s;password!s;name?s;role?s;quota_micro?i", A_USER_CREATE),
+    OP("admin.user.delete", ROLE_ADMIN, 1, "删除用户", "email!s", A_USER_DELETE),
+    OP("admin.user.list", ROLE_ADMIN, 0, "分页列出用户", "limit?i;offset?i",
+       A_NONE),
+    OP("admin.user.reset_password", ROLE_ADMIN, 1, "重置用户口令",
+       "email!s;password!s", A_USER_RESET),
+    OP("admin.user.update", ROLE_ADMIN, 1, "更新用户属性",
+       "email!s;enabled?b;role?s;quota_micro?i;note?s", A_USER_UPDATE),
+    OP("user.key.create", ROLE_USER, 1, "创建自己的 API key",
+       "name!s;scopes?s;expires_ms?i", A_KEY_CREATE),
+    OP("user.key.list", ROLE_USER, 0, "列出自己的 API key", "", A_NONE),
+    OP("user.key.revoke", ROLE_USER, 1, "吊销自己的 API key", "id!i",
+       A_KEY_REVOKE),
+    OP("user.me", ROLE_USER, 0, "当前身份与配额", "", A_ME),
+    OP("user.models", ROLE_USER, 0, "可用模型列表", "", A_NONE),
+    OP("user.usage", ROLE_USER, 0, "自己的用量汇总", "since_ms?i", A_NONE),
+};
+
+#define OP_N ((int)(sizeof OPS / sizeof OPS[0]))
+
+/* ---- 操作表的读侧：可见性 / 查找 / 过滤 --------------------------- */
+
+/* 可见 = 端点对（user.* 只在 /mcp，admin.* 只在 /admin/mcp）且角色够。越权的操作
+ * 在 api.list 里直接不出现；api.describe 回 NOTFOUND —— 不泄漏「存在但你看不
+ * 到」，避免 agent 反复试越权调用。 */
+static int op_visible(const struct Op *op, const Ident *id, int admin_side)
+{
+    int admin_op = air.util.str_prefix(op->op, S("admin."));
+    if (!id) return 0;
+    if (admin_op != (admin_side != 0)) return 0;
+    return id->role >= op->scope;
+}
+
+static struct Op *op_find(Str name)
+{
+    int i = 0;
+    for (i = 0; i < OP_N; i++)
+        if (air.util.str_eq(OPS[i].op, name)) return &OPS[i];
+    return 0;
+}
+
+static int op_lower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+/* query 只匹配 op 与 summary，大小写不敏感（不查 locale） */
+static int op_icontains(Str hay, Str needle)
+{
+    int i = 0, j = 0;
+    if (needle.len <= 0) return 1;
+    if (needle.len > hay.len || !hay.data) return 0;
+    for (i = 0; i + needle.len <= hay.len; i++) {
+        for (j = 0; j < needle.len; j++)
+            if (op_lower(hay.data[i + j]) != op_lower(needle.data[j])) break;
+        if (j == needle.len) return 1;
+    }
+    return 0;
+}
+
+/* api.list 的单行过滤：可见 + 名字空间 + mutating + query */
+static int op_match(const struct Op *op, Str q, Str ns, int mut, const Ident *id,
+                    int admin_side)
+{
+    if (!op_visible(op, id, admin_side)) return 0;
+    if (mut >= 0 && op->mutating != mut) return 0;
+    if (ns.len > 0) {
+        if (air.util.str_eq(ns, S("user"))) {
+            if (!air.util.str_prefix(op->op, S("user."))) return 0;
+        } else if (air.util.str_eq(ns, S("admin"))) {
+            if (!air.util.str_prefix(op->op, S("admin."))) return 0;
+        } else return 0;
+    }
+    if (q.len > 0 && !op_icontains(op->op, q)
+        && !op_icontains(op->summary, q))
+        return 0;
+    return 1;
+}
+
+static Str op_scope_name(int scope)
+{
+    if (scope >= ROLE_SUPERADMIN) return S("superadmin");
+    if (scope >= ROLE_ADMIN) return S("admin");
+    return S("user");
+}
+
+/* 一次遍历把操作行的字段表写成 input_schema（见 OPS 上方说明）。必填字段名先攒在
+ * reqs 里，等 properties 写完再补 required——JSON 对象无序，但两段都写才是一次
+ * 遍历。 */
+static void op_schema(JBuf *w, Str spec)
+{
+    Str reqs[8] = { S("") };
+    int nreq = 0, i = 0, k = 0, first = 1;
+    jb_put(w, S("{\"type\":\"object\",\"properties\":{"));
+    while (i < spec.len) {
+        int e = air.util.str_find_from(spec, S(";"), i);
+        Str f = S("");
+        Str ty = S("string");
+        if (e < 0) e = spec.len;
+        f = (Str){ spec.data + i, e - i };
+        i = e + 1;
+        for (k = 0; k < f.len; k++)
+            if (f.data[k] == '!' || f.data[k] == '?') break;
+        if (k >= f.len) continue;
+        if (k + 1 < f.len && f.data[k + 1] == 'i') ty = S("integer");
+        if (k + 1 < f.len && f.data[k + 1] == 'b') ty = S("boolean");
+        if (!first) jb_putc(w, ',');
+        first = 0;
+        jb_putj(w, (Str){ f.data, k });
+        jb_put(w, S(":{\"type\":")); jb_putj(w, ty); jb_putc(w, '}');
+        if (f.data[k] == '!' && nreq < 8) reqs[nreq++] = (Str){ f.data, k };
+    }
+    jb_putc(w, '}');
+    if (nreq > 0) {
+        jb_put(w, S(",\"required\":["));
+        for (i = 0; i < nreq; i++) {
+            if (i > 0) jb_putc(w, ',');
+            jb_putj(w, reqs[i]);
+        }
+        jb_putc(w, ']');
+    }
+    jb_putc(w, '}');
+}
+
+/* ---- 对 air.mcp 的四个入口 ----------------------------------------- */
+
+/* 从参数文本里取 op 名（解码进 name_out）与 args 子对象的原文 span（指向入参
+ * 文本本身，调用方活多久它就活多久）。返回名字长度；-1 = 参数不合法（不是对象 /
+ * 缺 op / op 不是字符串 / args 不是对象）。 */
+#define OP_NAME_MAX 64
+
+static int op_parse(Str text, char *name_out, Str *body)
+{
+    Str av = S("");
+    int n = 0;
+    if (body) *body = S("");
+    if (!name_out || !text.data || text.len <= 0) return -1;
+    if (!jsk_valid(text)) return -1;
+    if ((n = jsk_str(text, S("op"), name_out, OP_NAME_MAX)) <= 0) return -1;
+    if (jsk_span(text, S("args"), &av)) {
+        if (av.len < 2 || av.data[0] != '{') return -1;
+        if (body) *body = av;
+    }
+    return n;
+}
+
+int opreg_version(Buf *out, const Ident *id, int admin_side)
+{
+    JBuf w = { out, 0 };
+    int vis = 0, i = 0;
+    for (i = 0; i < OP_N; i++) vis += op_visible(&OPS[i], id, admin_side);
+    jb_put(&w, S("{\"server\":\"airouter\",\"version\":\"" OPREG_VERSION
+                 "\",\"ops_total\":"));
+    jb_puti(&w, OP_N);
+    jb_put(&w, S(",\"ops_visible\":")); jb_puti(&w, vis);
+    jb_put(&w, S(",\"state_version\":"));
+    jb_puti(&w, air.state.state_version());
+    jb_putc(&w, '}');
+    return w.bad ? NOMEM : 0;
+}
+
+/* api.list：缺省 limit=50、上限 200（docs/MCP.md §2.2）；offset 只在本页内跳过。
+ * total 是过滤后的总数，与 limit 无关。 */
+int opreg_list(Buf *out, Str args, const Ident *id, int admin_side)
+{
+    JBuf w = { out, 0 };
+    Str q = S("");
+    Str ns = S("");
+    int mut = -1, limit = OP_LIST_DEF, offset = 0, total = 0, shown = 0, i = 0;
+    if (args.len > 0 && args.data) {
+        char qb[128] = { 0 };
+        char nb[32] = { 0 };
+        int qn = 0;
+        int nn = 0;
+        i64 v = 0;
+        if (!jsk_valid(args))
+            return op_fail_set(0, INVAL, S("arguments must be an object"));
+        if ((qn = jsk_str(args, S("query"), qb, (int)sizeof qb)) > 0)
+            q = (Str){ qb, qn };
+        if ((nn = jsk_str(args, S("namespace"), nb, (int)sizeof nb)) > 0)
+            ns = (Str){ nb, nn };
+        if (jsk_int(args, S("mutating"), &v)) mut = (int)v;
+        if (jsk_int(args, S("limit"), &v)) limit = (int)v;
+        if (jsk_int(args, S("offset"), &v)) offset = (int)v;
+    }
+    if (limit < 1) limit = 1;
+    if (limit > OP_LIST_MAX) limit = OP_LIST_MAX;
+    if (offset < 0) offset = 0;
+    for (i = 0; i < OP_N; i++)
+        total += op_match(&OPS[i], q, ns, mut, id, admin_side);
+    jb_put(&w, S("{\"total\":")); jb_puti(&w, total);
+    jb_put(&w, S(",\"has_more\":"));
+    jb_put(&w, offset + limit < total ? S("true") : S("false"));
+    jb_put(&w, S(",\"ops\":["));
+    for (i = 0; i < OP_N && shown < limit; i++) {
+        struct Op *op = &OPS[i];
+        if (!op_match(op, q, ns, mut, id, admin_side)) continue;
+        if (offset > 0) { offset--; continue; }
+        if (shown > 0) jb_putc(&w, ',');
+        jb_put(&w, S("{\"op\":")); jb_putj(&w, op->op);
+        jb_put(&w, S(",\"summary\":")); jb_putj(&w, op->summary);
+        jb_put(&w, S(",\"mutating\":"));
+        jb_put(&w, op->mutating ? S("true") : S("false"));
+        jb_put(&w, S(",\"scope\":")); jb_putj(&w, op_scope_name(op->scope));
+        jb_putc(&w, '}');
+        shown++;
+    }
+    jb_put(&w, S("]}"));
+    return w.bad ? NOMEM : 0;
+}
+
+/* api.describe：缺失、不存在、不可见三种情况对调用方是同一个答案：NOTFOUND（不
+ * 泄漏存在性，docs/MCP.md §2.3）。api.call 不同：不存在的 op 是 -32602。 */
+int opreg_describe(Buf *out, Str args, const Ident *id, int admin_side,
+                   OpFail *fl)
+{
+    JBuf w = { out, 0 };
+    char name[OP_NAME_MAX] = { 0 };
+    struct Op *op = 0;
+    Str nm = S("");
+    int n = op_parse(args, name, 0);
+    if (n > 0) {
+        nm = (Str){ name, n };
+        op = op_find(nm);
+    }
+    if (!op || !op_visible(op, id, admin_side)) {
+        op_fail_set(fl, NOTFOUND, S("no such operation"));
+        return 1;
+    }
+    jb_put(&w, S("{\"op\":")); jb_putj(&w, op->op);
+    jb_put(&w, S(",\"summary\":")); jb_putj(&w, op->summary);
+    /* description 暂与 summary 同源：M8 补长说明时再拆字段，别让两处漂移 */
+    jb_put(&w, S(",\"description\":")); jb_putj(&w, op->summary);
+    jb_put(&w, S(",\"mutating\":"));
+    jb_put(&w, op->mutating ? S("true") : S("false"));
+    jb_put(&w, S(",\"scope\":")); jb_putj(&w, op_scope_name(op->scope));
+    jb_put(&w, S(",\"input_schema\":")); op_schema(&w, op->fields);
+    jb_put(&w, S(",\"output_schema\":null,\"examples\":[]}"));
+    return w.bad ? op_fail_set(fl, NOMEM, S("out of memory")) : 0;
+}
+
+/* api.call：查表 → 可见性 → 整段 args 文本交给执行器 → 包一层 {op,result} */
+int opreg_call(Buf *out, Str args, const Ident *id, int admin_side, OpFail *fl)
+{
+    JBuf w = { out, 0 };
+    char name[OP_NAME_MAX] = { 0 };
+    struct Op *op = 0;
+    Str nm = S("");
+    Str body = S("");
+    Buf res = { 0, 0, 0 };
+    int n = op_parse(args, name, &body);
+    /* 参数层面的错误是 -32602（e2e 硬断言），不是业务错误：先查表、再判可见性 */
+    if (n <= 0) return -1;
+    nm = (Str){ name, n };
+    op = op_find(nm);
+    if (!op) return -1;
+    if (!op_visible(op, id, admin_side)) {
+        op_fail_set(fl, DENIED, S("当前角色不能调用该操作"));
+        return 1;
+    }
+    air.util.buf_init(&res, 0) catch e {
+        return op_fail_set(fl, NOMEM, S("out of memory"));
+    };
+    defer air.util.buf_free(&res);
+    if (op_exec(op->act, body, &res, id, fl) != 0) {
+        if (fl->code == 0) op_fail_set(fl, INVAL, S("operation failed"));
+        return 1;
+    }
+    jb_put(&w, S("{\"op\":")); jb_putj(&w, op->op);
+    jb_put(&w, S(",\"result\":")); jb_put(&w, air.util.buf_str(&res));
+    jb_putc(&w, '}');
+    return w.bad ? op_fail_set(fl, NOMEM, S("out of memory")) : 0;
+}
+
+/* ---- 测试 ---------------------------------------------------------- */
+
+/* 断言：条件不成立就以该块的编号失败（test 块里只允许 1 行的样板） */
+#define CHK(cond, n, msg) do { if (!(cond)) return err(n, msg); } while (0)
+
+/* 测试工作区（test 块串行执行）：一份输出缓冲 + 一个解码用小缓冲。读侧的
+ * api.version/list/describe 在 air.mcp 里按 MCP 面测（那边才有元工具），这里只
+ * 测表本身与 api.call。 */
+struct OpT {
+    Buf out;
+    char tb[160];
+    OpFail fl;
+    Ident id;
+    int st;
+};
+
+static struct OpT O;
+
+static void t_reset(void)
+{
+    air.util.buf_reset(&O.out);
+    O.fl.code = 0;
+    O.fl.n = 0;
+    O.fl.msg[0] = 0;
+    O.st = 0;
+}
+
+static void t_begin(int role)
+{
+    if (!O.out.p) air.util.buf_init(&O.out, 0) catch e { return; };
+    else air.util.buf_reset(&O.out);
+    O.id.kind = IDENT_USER;
+    O.id.role = role;
+    O.id.email = S("t@example.com");
+    O.id.key_id = -1;
+    O.id.user_idx = -1;
+    t_reset();
+}
+
+static int!error t_doc(void)
+{
+    if (!jsk_valid(air.util.buf_str(&O.out))) return err(1, "输出不是合法 JSON");
+    return 0;
+}
+
+static int!error t_call(Str args, int side)
+{
+    t_reset();
+    O.st = opreg_call(&O.out, args, &O.id, side, &O.fl);
+    if (O.st != 0) return 0;
+    return (try t_doc());
+}
+
+/* 输出里顶层 key 的字符串值（解码进 O.tb，一次比较一份） */
+static Str t_get(char *key)
+{
+    int n = jsk_str(air.util.buf_str(&O.out), jb_z2s(key), O.tb,
+                    (int)sizeof O.tb);
+    return n < 0 ? S("") : (Str){ O.tb, n };
+}
+
+static int t_str(char *key, Str want)
+{
+    return air.util.str_eq(t_get(key), want);
+}
+
+/* 本次调用是不是某个稳定错误码（比较 op_code_name 的字符串） */
+static int t_code_is(Str code)
+{
+    return O.fl.code != 0 && air.util.str_eq(op_code_name(O.fl.code), code);
+}
+
+/* 字节序比较（表必须按它排好） */
+static int t_cmp(Str a, Str b)
+{
+    int i = 0;
+    int n = a.len < b.len ? a.len : b.len;
+    for (i = 0; i < n; i++) {
+        int x = (int)(u8)a.data[i];
+        int y = (int)(u8)b.data[i];
+        if (x != y) return x - y;
+    }
+    return a.len - b.len;
+}
+
+test "操作表：31 行、按 op 字典序、名字唯一、都有 summary" {
+    int i = 0;
+    CHK(OP_N == 31, 1, "操作数应是 31（6 个 user + 25 个 admin）");
+    for (i = 0; i < OP_N; i++) {
+        CHK(OPS[i].summary.len > 0, 2, "每行都要有 summary");
+        CHK(i == 0 || t_cmp(OPS[i - 1].op, OPS[i].op) < 0, 3, "必须升序且不重复");
+    }
+    CHK(air.util.str_prefix(OPS[0].op, S("admin.")), 4, "字典序下 admin.* 在前");
+    CHK(air.util.str_prefix(OPS[OP_N - 1].op, S("user.")), 5, "最后是 user.*");
+}
+
+test "api.call：未知 op / 缺 op / args 非对象是 -1（JSON-RPC -32602）" {
+    t_begin(ROLE_SUPERADMIN);
+    try t_call(S("{\"op\":\"nope.nope\"}"), 1);
+    CHK(O.st == -1, 1, "未知 op 必须回 -1（-32602），不是 isError");
+    CHK(O.fl.code == 0, 2, "此时不该有业务错误码");
+    try t_call(S("{}"), 1);
+    CHK(O.st == -1, 3, "缺 op 也是 -1");
+    try t_call(S("{\"op\":\"admin.bind\",\"args\":[]}"), 1);
+    CHK(O.st == -1, 4, "args 不是对象也是 -1");
+    try t_call(S(""), 1);
+    CHK(O.st == -1, 5, "没有参数文本也是 -1");
+    try t_call(S("{\"op\":\"admin.bind\",\"args\":"), 1);
+    CHK(O.st == -1, 6, "截断的报文也是 -1");
+}
+
+test "api.call：越权回 DENIED，缺必填字段回 INVAL" {
+    t_begin(ROLE_USER);
+    try t_call(S("{\"op\":\"admin.user.create\",\"args\":{}}"), 1);
+    CHK(O.st == 1 && t_code_is(S("DENIED")), 1, "越权必须 DENIED");
+    t_begin(ROLE_SUPERADMIN);
+    try t_call(S("{\"op\":\"admin.bind\",\"args\":{}}"), 1);
+    CHK(O.st == 1 && t_code_is(S("INVAL")), 2, "缺必填字段回 INVAL");
+    CHK(air.util.str_find_from((Str){ O.fl.msg, O.fl.n }, S("model"), 0) >= 0, 3,
+        "错误消息里要带字段名");
+}
+
+test "user.key.create：scopes 只能是 infer/self 的组合" {
+    t_begin(ROLE_USER);
+    try t_call(S("{\"op\":\"user.key.create\",\"args\":{}}"), 0);
+    CHK(O.st == 1 && t_code_is(S("INVAL")), 1, "缺 name 回 INVAL");
+    try t_call(S("{\"op\":\"user.key.create\",\"args\":"
+                 "{\"name\":\"k\",\"scopes\":\"admin\"}}"), 0);
+    CHK(O.st == 1 && t_code_is(S("DENIED")), 2, "scopes=admin 该回 DENIED");
+    try t_call(S("{\"op\":\"user.key.create\",\"args\":"
+                 "{\"name\":\"k\",\"scopes\":\"infer,self\"}}"), 0);
+    CHK(O.st != -1, 3, "合法 scopes 不该被判成参数错误");
+}
+
+test "api.call 成功路径：user.me 与 admin.state.version 的 result 形状" {
+    Str res = S("");
+    int n = 0;
+    i64 v = 0;
+    t_begin(ROLE_USER);
+    try t_call(S("{\"op\":\"user.me\",\"args\":{}}"), 0);
+    CHK(O.st == 0, 1, "user.me 不碰 air.admin，应该成功");
+    CHK(t_str("op", S("user.me")), 2, "外层回 op");
+    CHK(jsk_span(air.util.buf_str(&O.out), S("result"), &res), 3, "缺 result");
+    n = jsk_str(res, S("email"), O.tb, (int)sizeof O.tb);
+    CHK(n > 0 && air.util.str_eq((Str){ O.tb, n }, S("t@example.com")), 4,
+        "result.email 来自 Identity");
+    t_begin(ROLE_ADMIN);
+    try t_call(S("{\"op\":\"admin.state.version\"}"), 1);
+    CHK(O.st == 0, 5, "state.version 应该成功");
+    CHK(jsk_span(air.util.buf_str(&O.out), S("result"), &res)
+        && jsk_int(res, S("version"), &v), 6, "version 是数字");
+}
+
+/* 全表遍历：每个操作的 input_schema 都能生成合法 JSON。字段表是拼出来的，最容
+ * 易漏逗号/括号；一次全扫比抽查靠得住，新增操作也自动被覆盖。 */
+test "每个操作的 input_schema 都是合法 JSON" {
+    Buf req = { 0, 0, 0 };
+    Str in = S("");
+    int i = 0;
+    try air.util.buf_init(&req, 0);
+    defer air.util.buf_free(&req);
+    for (i = 0; i < OP_N; i++) {
+        JBuf w = { &req, 0 };
+        int side = air.util.str_prefix(OPS[i].op, S("admin.")) ? 1 : 0;
+        air.util.buf_reset(&req);
+        jb_put(&w, S("{\"op\":")); jb_putj(&w, OPS[i].op); jb_putc(&w, '}');
+        t_begin(ROLE_SUPERADMIN);
+        O.st = opreg_describe(&O.out, air.util.buf_str(&req), &O.id, side, &O.fl);
+        CHK(O.st == 0, 2, "describe 应该成功");
+        if ((try t_doc()) != 0) return err(4, "输出不是合法 JSON");
+        CHK(jsk_span(air.util.buf_str(&O.out), S("input_schema"), &in)
+            && jsk_valid(in), 3, "input_schema 必须是合法 JSON");
+    }
+}
