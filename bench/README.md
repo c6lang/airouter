@@ -98,7 +98,7 @@ bench/run_bench.sh --spawn-fake=./build/fake_upstream --spawn-workers 1 --direct
 依赖只要 `hey`（`apt install hey` 或
 `go install github.com/rakyll/hey@latest`）和 `curl`。
 
-## 两个后端与运行时版本（2026-02 实测）
+## 两个后端与运行时版本（2026-02 实测；C99 的 async 帧已于 c6c `7099dcb` 修复）
 
 **C99 后端（`--emit-c`）到底能不能用**，取决于两件事，都和本文件无关：
 
@@ -127,7 +127,14 @@ bench/run_bench.sh --spawn-fake=./build/fake_upstream --spawn-workers 1 --direct
    | 0.7.0 native（v2） | 2 | epoll_wait/epoll_ctl，无 futex | 76k / 77k / 62k |
 
    结论：**gcc 有没有 epoll 不重要**，运行时根本不用 libc 的 epoll
-   （v2 走 `syscall(232/233/291)`，v1 根本没有 epoll 路径）。而且 0.7.0 的
-   C99 后端对 `async` 直接报「async 帧在任务里，该后端未实现；请用 native
-   x64」——所以**今天没有一条 C99/release 路径能到达 epoll 调度器**，
-   要吞吐就用 0.7.0 native 后端配 v2 `rt.c6`。
+   （v2 走 `syscall(232/233/291)`，v1 根本没有 epoll 路径）。
+
+   上一条「0.7.0 的 C99 后端对 `async` 直接报『async 帧在任务里，该后端未实现』」
+   是**修复前**的观测；c6c 提交 `7099dcb`（改 `c6c/src/c99.c6` 与
+   `c6c/src/parse_toplevel.c6`，重建 `c6c/build/c6c`）补齐了 C99 后端的 async
+   帧（任务帧 ABI `uint64_t f(p0,p1,p2,...)`、`rbp=(unsigned char*)p1`、写槽
+   `rbp-16/-32/-48`、`if(p2) goto L<async_dispatch>`），所以 `make release-c99`
+   与 `make release` 现在用**同一对工具链**（0.7.0 + v2 `rt.c6`）：C99 产物
+   （约 3,659,328 字节静态 ELF，构建约 250 s）实测能跑 `/healthz` 与同连接两次
+   keep-alive。默认交付与性能门禁仍走 native（约 2,670,120 字节、构建快）；
+   LLVM 与汇编后端的 async 仍被拒绝。

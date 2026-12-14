@@ -1,6 +1,6 @@
 # airouter 详细设计
 
-> 状态：现行 · 语言：C6（c6c 0.6.7） · 部署：单文件静态 ELF
+> 状态：现行 · 语言：C6（c6c 0.7.0 + 运行时 v2） · 部署：单文件静态 ELF（默认 native 后端；`make release-c99` 为同工具链备用/对照）
 > 相关：[AGENTS.md](../AGENTS.md) · [TODO.md](../TODO.md) · [MCP 工具表](MCP.md)
 
 ## 1. 目标与非目标
@@ -19,7 +19,7 @@
 | R8 | **md5(alt+pwd)** 登录 | 每用户随机 `pwd_alt`（缺省用全局 alt），存 `md5_hex(alt||pwd)` |
 | R9 | 支持 **JWT** | HS256，claims: sub/uid/role/iss/iat/exp/jti；每 worker 令牌缓存 |
 | R10 | 用 C6 **异步编程** | 语言级 `async`/`await c6_io`/`co`/`task`，见 §3 |
-| R11 | **静态二进制** | debug = native x86 后端（静态 ELF）；release = C99 后端 + `gcc -O2 -static` |
+| R11 | **静态二进制** | debug / release 默认 = native x86 后端（静态 ELF）；`make release-c99` = C99 后端 + `gcc -O2 -static`（同一对工具链，备用/对照） |
 | R12 | **大规模集群** | 节点无状态；State 在共享 Store（file/redis），版本轮询 + CAS 写入；心跳/排空/指标；见 §11 |
 
 ### 1.2 非目标（本期明确不做）
@@ -30,7 +30,7 @@
 - 不做请求内容录制（只留计数与可选审计）；
 - 不做进程内 TLS 入站（见 §13 限制，TLS 在 LB/Ingress 终止）。
 
-## 2. 事实基线（C6 0.6.7，都已在源码/文档核对）
+## 2. 事实基线（C6 0.7.0 + 运行时 v2，都已在源码/文档核对）
 
 | 能力 | 现状 | 我们的用法 |
 |---|---|---|
@@ -50,7 +50,7 @@
 | `std.encoding.{md5,sha256,base64,random}` | 齐备 | 口令摘要、key 摘要、JWT、随机 |
 | `std.net.redis` | 只有 RESP 编解码 | 自写最小 Redis 客户端（GET/SET/DEL/EXPIRE/INCRBY/锁） |
 | 超时/定时 | `await` 只能等 fd | 自研 `air.timer` reaper 线程（`shutdown(fd)` 唤醒） |
-| C99 后端 | 支持 async/spawn/module/interface；**不支持内联汇编** | release 走它 → 全仓禁止 `__asm__` |
+| C99 后端 | 支持 async/spawn/module/interface（async 帧已由 c6c `7099dcb` 补齐）；**不支持内联汇编** | `make release-c99` 走它（备用/对照，门禁仍按 native）→ 全仓禁止 `__asm__` |
 
 ## 3. 总体架构
 
@@ -780,10 +780,15 @@ State 轮询：每 `state_poll_ms`（默认 2000）读 `version`（Redis 只读�
 make debug      # JOBS=$(nproc)（钳到 16）→ c6c build -j $JOBS
                 #   c6c.yaml: dev_flags [-g -O1], parallel: 16
 
-# release：c6c 的 C99 后端 + 系统 cc 优化 + 静态链接
-#   三阶段并行：逐 TU 出 C（xargs -P）→ 逐 TU gcc -c（xargs -P）→ 一次链接
-make release    # JOBS 同左 → scripts/build_c99.sh -j $JOBS
+# release（默认交付/门禁）：c6c 的 native x86 后端 + release_flags(-O2) → 静态 ELF
+#   c6c build --release 按 import DAG 做模块级并行编译，产物约 2.7 MB
+make release    # JOBS=$(nproc) 钳到 16 → c6c build --release -j $JOBS
                 #   产物 build/airouter-release
+
+# release-c99（备用/对照）：同一对工具链（0.7.x + v2）的 C99 后端 + gcc 优化 + 静态链接
+#   三阶段并行：逐 TU --emit-c（xargs -P）→ 逐 TU gcc -c（xargs -P）→ 一次链接
+make release-c99  # JOBS 同左 → scripts/build_c99.sh -j $JOBS
+                  #   产物 build/airouter-release（约 250 s，约 3.7 MB）
 ```
 
 判据（`make link-audit`）：两个产物都 `statically linked`；`readelf -dW` 无
@@ -846,9 +851,11 @@ K8s：Deployment（3+ 副本，`/readyz` 探针）、Service、Ingress 终止 TL
    是单线程 epoll 状态机（64 连接仍 2 线程，hey c=64 74k / c=256 59k）；
    PATH 里的 c6c 0.6.7 + `~/.local/lib/c6/rt.c6` v1 是每协程一条 OS 线程
    （64 连接 69 线程，c=256 1k）。工程已在 `Makefile` 钉死 0.7.0+v2
-   （`make toolchain` 错配即失败）。**0.7.0 的 C99 后端未实现 async 帧**，
-   所以 `make release` 走 native 0.7.0 + `-O2`（仍是静态 ELF）；原 C99 流程
-   保留为 `make release-c99` 仅作对照（0.6.7+v1，不能作性能门禁）。
+   （`make toolchain` 错配即失败）。C99 后端的 async 帧缺口已由 c6c 提交
+   `7099dcb` 补齐（v2 运行时 + `--emit-c` 产物实测可跑 `/healthz` 与
+   keep-alive），所以 `make release-c99` 与 `make release` 用**同一对工具链**；
+   默认交付与性能门禁仍走 native（构建快、约 2.7 MB），C99 路径（约 250 s、
+   约 3.7 MB）作备用/对照。两种产物都是静态 ELF。
 
 ## 14. 里程碑
 
