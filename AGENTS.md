@@ -3,7 +3,8 @@
 本文件是**所有**改动的前置约定。任何提交先过 §0，再过 §7 的四道门禁。
 
 airouter 是一个 C6 写的 OpenAI 兼容推理网关：数据面转发 `/v1/chat/completions`
-与 `/v1/responses`（含 SSE 流式透传），控制面只有 MCP（普通用户面 + 超管面），
+与 `/v1/responses`（含 SSE 流式透传），控制面只有 MCP（普通用户面 + 超管面；
+内置 Web 控制台只是 MCP 与数据面的浏览器客户端，见 `docs/WEB.md`），
 模型与供应商多对多，多用户、JWT、静态二进制、可水平扩展。
 
 ---
@@ -127,8 +128,18 @@ C6 的强项是**语言级**的：错误传播、清理、容器、协程、模�
 | `air.admin` | 用户/密钥/供应商/模型/绑定的变更 + 审计 | 不做 JSON-RPC |
 | `air.mcp` | MCP 协议、JSON-RPC、工具表、参数校验 | 不直接改 State（走 admin） |
 | `air.cluster` | 监听、worker 线程、state 轮询、心跳、指标、排空 | 不做业务 |
+| `air.web` | Web 控制台静态资源路由（`/`、`/ui/*`）与启动期解压 | 不做业务/管理 REST |
+| `air.web_assets` | 生成的内嵌资源表与解压加载器（生成物，勿手改） | 不含业务逻辑 |
 | `air.app` | 组装根：连接循环 + 路由 switch + 优雅退出 | 不含业务分支 |
 | `main.c6` | `main()`：解析配置 → `app_run` | 不含逻辑 |
+
+Web 控制台：前端源文件在 `web/`（`index.html`、`css/`、`js/`、`vendor/`，
+Bootstrap 5.3.3 内嵌，无 CDN）；`scripts/gen_web_assets.py` 从 `web/` 生成
+`src/air/web_assets.c6` 与 `src/air/web_asset_{boot,core,views1,views2,views3}.c6`。
+**这些生成物禁止手改**，改 `web/` 后运行 `make web-assets`（`make test` 用
+`make web-assets-check` 校验一致）。`web/` 前端文件不受 C6 lint 的行数/函数
+限制，但必须保持无内联脚本与内联事件处理器（`index.html` 的 CSP 为
+`script-src 'self'`）。
 
 ## 3. 异步与线程规则
 
@@ -240,8 +251,8 @@ v1 运行时，**不许**用来构建或跑性能数字。Makefile 已把这对�
 worker 是 `workers + 3` 个线程，不随连接数涨）。
 
 **release 默认 native 0.7.0 + `-O2`**：交付与性能门禁走 `make release`
-（`c6c build --release`，仍静态 ELF，产物 **5,363,848 字节**，缓存热构建约
-0.55 s）。C99 后端在 0.7.0 + v2 这一对下**已支持任务帧 async**，
+（`c6c build --release`，仍静态 ELF，Web 控制台合入后产物 **5,724,896 字节**，
+缓存热构建约 0.5 s）。C99 后端在 0.7.0 + v2 这一对下**已支持任务帧 async**，
 `make release-c99`（同一套 `C6C` / `C6C_RT`，经 `scripts/build_c99.sh` 调
 `gcc -O2 -static`）可作 native 之外的备用/对照路径（构建约 454 s、
 产物 5,512,664 字节）。性能门禁仍一律在 `make release` 产物上测。
@@ -271,7 +282,7 @@ C6C=/path/c6c/build/c6c C6C_RT=/path/c6c/lib/rt.c6 make debug
 ```sh
 make debug      # c6c native x86 后端（模块 DAG 并行 + 缓存）：-g -O1，静态 ELF
 make release    # c6c native 0.7.0 + -O2 → 静态 ELF（C99 备用路径见 §6.2）
-make test       # lint + 逐模块 -test（并行）
+make test       # lint + web-assets-check + 逐模块 -test（并行）
 make e2e        # 真进程端到端（含 MCP 与流式）
 ```
 

@@ -1,0 +1,207 @@
+/* 自动生成：勿手改，改 web/ 后运行 make web-assets（scripts/gen_web_assets.py） */
+#include <stdlib.h>
+#include <string.h>
+
+module air.web_assets;
+import air.web_asset_boot;
+import air.web_asset_core;
+import air.web_asset_views1;
+import air.web_asset_views2;
+import air.web_asset_views3;
+import std.core.types;
+import std.encoding.base64;
+import std.encoding.gzip;
+
+/* 槽号由 errbase.def 钉在 0x6116 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* 内嵌静态资源表：grp 选择数据模块（0 boot / 1 core / 2..4 views1..3），
+ * idx 是全局资源 id（与 web_aN_lines 的 N 一致），raw_len 是解压
+ * 后字节数。路径/类型长度在生成期算死，查表零分配。 */
+struct WebAsset {
+    char *path;
+    int path_len;
+    char *ctype;
+    int ctype_len;
+    int grp;
+    int idx;
+    int raw_len;
+};
+
+static struct WebAsset web_tab[] = {
+    { "/ui/vendor/bootstrap.min.css", 28,
+      "text/css; charset=utf-8", 23, 0, 0, 232803 },
+    { "/ui/vendor/bootstrap.bundle.min.js", 34,
+      "text/javascript; charset=utf-8", 30, 0, 1, 80721 },
+    { "/ui/", 4,
+      "text/html; charset=utf-8", 24, 1, 2, 2146 },
+    { "/ui/css/app.css", 15,
+      "text/css; charset=utf-8", 23, 1, 3, 55485 },
+    { "/ui/js/dom.js", 13,
+      "text/javascript; charset=utf-8", 30, 1, 4, 48657 },
+    { "/ui/js/api.js", 13,
+      "text/javascript; charset=utf-8", 30, 1, 5, 38205 },
+    { "/ui/js/app.js", 13,
+      "text/javascript; charset=utf-8", 30, 1, 6, 24014 },
+    { "/ui/css/user.css", 16,
+      "text/css; charset=utf-8", 23, 4, 7, 9727 },
+    { "/ui/css/playground.css", 22,
+      "text/css; charset=utf-8", 23, 3, 8, 13190 },
+    { "/ui/css/admin.css", 17,
+      "text/css; charset=utf-8", 23, 2, 9, 6374 },
+    { "/ui/css/explorer.css", 20,
+      "text/css; charset=utf-8", 23, 4, 10, 18590 },
+    { "/ui/js/views-auth.js", 20,
+      "text/javascript; charset=utf-8", 30, 2, 11, 13702 },
+    { "/ui/js/views-dashboard.js", 25,
+      "text/javascript; charset=utf-8", 30, 3, 12, 31768 },
+    { "/ui/js/views-user.js", 20,
+      "text/javascript; charset=utf-8", 30, 4, 13, 39565 },
+    { "/ui/js/views-playground.js", 26,
+      "text/javascript; charset=utf-8", 30, 4, 14, 44344 },
+    { "/ui/js/views-admin.js", 21,
+      "text/javascript; charset=utf-8", 30, 2, 15, 119417 },
+    { "/ui/js/views-explorer.js", 24,
+      "text/javascript; charset=utf-8", 30, 3, 16, 86901 },
+};
+
+int web_assets_n(void)
+{
+    return (int)(sizeof web_tab / sizeof web_tab[0]);
+}
+
+char[:] web_assets_path(int id)
+{
+    if (id < 0 || id >= web_assets_n())
+        return (char[:]){ (char *)0, 0 };
+    return (char[:]){ web_tab[id].path, web_tab[id].path_len };
+}
+
+char[:] web_assets_ctype(int id)
+{
+    if (id < 0 || id >= web_assets_n())
+        return (char[:]){ (char *)0, 0 };
+    return (char[:]){ web_tab[id].ctype, web_tab[id].ctype_len };
+}
+
+/* 按全局资源 id 分派到对应数据模块（每个 id 只属于一个模块） */
+static int web_chunk_count(int id)
+{
+    switch (id) {
+    case 0: return air.web_asset_boot.boot_count(id);
+    case 1: return air.web_asset_boot.boot_count(id);
+    case 2: return air.web_asset_core.core_count(id);
+    case 3: return air.web_asset_core.core_count(id);
+    case 4: return air.web_asset_core.core_count(id);
+    case 5: return air.web_asset_core.core_count(id);
+    case 6: return air.web_asset_core.core_count(id);
+    case 7: return air.web_asset_views3.views3_count(id);
+    case 8: return air.web_asset_views2.views2_count(id);
+    case 9: return air.web_asset_views1.views1_count(id);
+    case 10: return air.web_asset_views3.views3_count(id);
+    case 11: return air.web_asset_views1.views1_count(id);
+    case 12: return air.web_asset_views2.views2_count(id);
+    case 13: return air.web_asset_views3.views3_count(id);
+    case 14: return air.web_asset_views3.views3_count(id);
+    case 15: return air.web_asset_views1.views1_count(id);
+    case 16: return air.web_asset_views2.views2_count(id);
+    default: return 0;
+    }
+}
+
+static char[:] web_chunk(int id, int i)
+{
+    switch (id) {
+    case 0: return air.web_asset_boot.boot_chunk(id, i);
+    case 1: return air.web_asset_boot.boot_chunk(id, i);
+    case 2: return air.web_asset_core.core_chunk(id, i);
+    case 3: return air.web_asset_core.core_chunk(id, i);
+    case 4: return air.web_asset_core.core_chunk(id, i);
+    case 5: return air.web_asset_core.core_chunk(id, i);
+    case 6: return air.web_asset_core.core_chunk(id, i);
+    case 7: return air.web_asset_views3.views3_chunk(id, i);
+    case 8: return air.web_asset_views2.views2_chunk(id, i);
+    case 9: return air.web_asset_views1.views1_chunk(id, i);
+    case 10: return air.web_asset_views3.views3_chunk(id, i);
+    case 11: return air.web_asset_views1.views1_chunk(id, i);
+    case 12: return air.web_asset_views2.views2_chunk(id, i);
+    case 13: return air.web_asset_views3.views3_chunk(id, i);
+    case 14: return air.web_asset_views3.views3_chunk(id, i);
+    case 15: return air.web_asset_views1.views1_chunk(id, i);
+    case 16: return air.web_asset_views2.views2_chunk(id, i);
+    default: return (char[:]){ (char *)0, 0 };
+    }
+}
+
+/* 拼接 base64 → 解码 → gzip 解压 → 校验长度。成功 *out 归调用方 free；
+ * 任一步失败释放全部中间缓冲并返回 -1（不留半截输出）。 */
+int web_assets_load(int id, char **out, int *len)
+{
+    struct WebAsset *e = 0;
+    int n = 0;
+    int i = 0;
+    int total = 0;
+    int off = 0;
+    int m = 0;
+    int got = 0;
+    char *b64 = 0;
+    char *dec = 0;
+    char *raw = 0;
+
+    if (!out || !len)
+        return -1;
+    *out = 0;
+    *len = 0;
+    if (id < 0 || id >= web_assets_n())
+        return -1;
+    e = &web_tab[id];
+    n = web_chunk_count(id);
+    if (n <= 0)
+        return -1;
+    for (i = 0; i < n; i++) {
+        char[:] ch = web_chunk(id, i);
+        if (ch.len <= 0 || !ch.data)
+            return -1;
+        total += ch.len;
+    }
+    b64 = (char *)malloc((usize)total + 1);
+    if (!b64)
+        return -1;
+    for (i = 0; i < n; i++) {
+        char[:] ch = web_chunk(id, i);
+        memcpy(b64 + off, ch.data, (usize)ch.len);
+        off += ch.len;
+    }
+    b64[total] = 0;
+    dec = (char *)malloc((usize)total + 1);
+    if (!dec) {
+        free(b64);
+        return -1;
+    }
+    m = std.encoding.base64.b64_decode((char[:]){ b64, total },
+                                       dec, total);
+    free(b64);
+    if (m < 0) {
+        free(dec);
+        return -1;
+    }
+    raw = (char *)malloc((usize)e->raw_len + 1);
+    if (!raw) {
+        free(dec);
+        return -1;
+    }
+    got = std.encoding.gzip.gzip_decompress(dec, m, raw, e->raw_len);
+    free(dec);
+    if (got != e->raw_len) {
+        free(raw);
+        return -1;
+    }
+    raw[got] = 0;
+    *out = raw;
+    *len = got;
+    return 0;
+}

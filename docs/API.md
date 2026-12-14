@@ -1,6 +1,8 @@
 # 数据面 API（OpenAI 兼容）
 
-> 管理面只有 MCP（见 [MCP.md](MCP.md)）；本文件只描述**推理数据面**与登录。
+> 管理面只有 MCP（见 [MCP.md](MCP.md)）；内置 Web 控制台只是 MCP 与数据面的
+> 浏览器客户端（见 [WEB.md](WEB.md)）。本文件描述**推理数据面**、登录、运维
+> 端点与 Web 控制台静态资源。
 > 所有转发语义是「客户端 ↔ 供应商等价路径」：除 `model` 名与鉴权头外不改报文。
 
 ## 1. 通用
@@ -102,7 +104,24 @@
 | `GET /version` | 无 | `{name,version,role,node_id,pid,started_ms,state_version,workers}` |
 | `GET /metrics` | 无 | Prometheus 文本（见 DESIGN §11.6） |
 
-## 7. 示例
+## 7. Web 控制台静态资源
+
+内置 Web 控制台的静态资源，不新增 REST 管理端点（控制台只调用
+`/auth/login`、`/v1/*`、`/mcp`、`/admin/mcp`、`/healthz` 等现有接口，详见
+[WEB.md](WEB.md)）：
+
+| 路径 | 方法 | 说明 |
+|---|---|---|
+| `/`、`/ui`、`/ui/`、`/ui/index.html` | GET | 同一份 `index.html`（`text/html; charset=utf-8`） |
+| `/ui/css/*`、`/ui/js/*`、`/ui/vendor/*` | GET | 内嵌静态资源（Bootstrap 5.3.3 + 自定义 CSS/JS，正确 `Content-Type`；启动期解压到只读内存，无 CDN） |
+| 其他 `/ui/...` | GET | `404`（未知路径与 `..` / `%2e` 等越界路径均拒绝） |
+
+- GET-only：对上述路径的 `POST` 等非 GET 请求 → `405`；
+- 无需认证（登录页本身需要）；排空期间静态 UI 仍可访问（与探针同级），
+  数据面与 MCP 仍按排空返回 `503`；
+- 资源清单（17 项）、前端契约与安全约束见 [WEB.md](WEB.md)。
+
+## 8. 示例
 
 ```sh
 # 登录

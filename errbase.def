@@ -1,4 +1,4 @@
-# airouter 错误码号段（slot 0x6100..0x6114）。格式：<模块名> <slot>
+# airouter 错误码号段（slot 0x6100..0x6116）。格式：<模块名> <slot>
 # 号段一旦钉住就不再变；新增模块先加一行再写代码（AGENTS.md §4）。
 # 成员值 = (area<<27)|(slot<<12)|code，所以同一个 code 在不同模块不会撞。
 
@@ -24,3 +24,5 @@ air.app         0x6110
 air.opreg       0x6112
 air.tlsa        0x6113
 air.tlsa_rec    0x6114
+air.web         0x6115
+air.web_assets  0x6116

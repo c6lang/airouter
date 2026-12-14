@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'">
+  <title>airouter · 控制台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23070b14'/%3E%3Cpath d='M8 23L16 8l8 15h-4.4L16 15.8 12.4 23z' fill='%2322d3ee'/%3E%3Ccircle cx='16' cy='25' r='2' fill='%238b5cf6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/ui/vendor/bootstrap.min.css">
+  <link rel="stylesheet" href="/ui/css/app.css">
+  <link rel="stylesheet" href="/ui/css/user.css">
+  <link rel="stylesheet" href="/ui/css/playground.css">
+  <link rel="stylesheet" href="/ui/css/admin.css">
+  <link rel="stylesheet" href="/ui/css/explorer.css">
+</head>
+<body>
+  <div class="air-bg" aria-hidden="true"></div>
+  <div class="air-bg-grid" aria-hidden="true"></div>
+
+  <div id="app">
+    <div class="air-boot" role="status" aria-live="polite">
+      <div class="air-boot-inner">
+        <div class="air-boot-ring" aria-hidden="true"></div>
+        <div class="air-boot-brand">airouter</div>
+        <div class="air-boot-text">正在加载控制台…</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-root" class="toast-container position-fixed top-0 end-0 p-3"></div>
+  <div id="modal-root"></div>
+
+  <script src="/ui/vendor/bootstrap.bundle.min.js"></script>
+  <script src="/ui/js/dom.js"></script>
+  <script src="/ui/js/api.js"></script>
+  <script src="/ui/js/app.js"></script>
+  <script src="/ui/js/views-auth.js"></script>
+  <script src="/ui/js/views-dashboard.js"></script>
+  <script src="/ui/js/views-user.js"></script>
+  <script src="/ui/js/views-playground.js"></script>
+  <script src="/ui/js/views-admin.js"></script>
+  <script src="/ui/js/views-explorer.js"></script>
+</body>
+</html>
