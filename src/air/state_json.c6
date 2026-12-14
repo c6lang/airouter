@@ -21,7 +21,7 @@ import std.core.types;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x6106 */
 enum Error {
@@ -31,7 +31,7 @@ enum Error {
 };
 
 /* 把 doc 解析进 out；arena_buf 是调用方给的 State Arena 内存 */
-int!error state_decode(Str doc, State *out, u8 *arena_buf, int cap)
+int!error state_decode(StrS doc, State *out, u8 *arena_buf, int cap)
 {
     if (!out || !arena_buf || cap <= 0)
         return err(INVAL, "state_json: bad arg");

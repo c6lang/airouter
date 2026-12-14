@@ -10,11 +10,11 @@
  * 静默返回零或常量会把不安全的值当密钥继续用下去 —— 那是不可安全继续的状态，
  * 只能当场停（abort）。调用方不许把它当可恢复错误。
  *
- * Str 的唯一定义在这里（其它模块 import air.base 后直接用）：
- *     typedef char[:] Str;
+ * StrS 的唯一定义在这里（其它模块 import air.base 后直接用）：
+ *     typedef char[:] StrS;
  * 它是**视图**，不拥有内存；S("lit") 给出不含结尾 NUL 的长度。用切片别名
- * 而不是 std.text.str 的 struct Str，是因为 DESIGN §5 的签名一律按值传
- * `Str email` / `Str *out`：包一层结构体就得处处写 { S("x") }。
+ * 而不是 std.text.str 的 struct Str（同名则 import 文本包含就会撞车），
+ * 是因为 DESIGN §5 的签名一律按值传 `StrS email` / `StrS *out`：包一层就得多写 {}。
  * 宏不跨 import 稳定传递，所以每个用到 S() 的文件都自己写一遍同名同义宏。
  */
 #include <stdlib.h>
@@ -36,7 +36,7 @@ import std.encoding.random;
  * 超过它的输入一定不是角色名，直接拒掉，不读越界。 */
 #define AIR_ROLE_MAX 10
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 enum Role {
     ROLE_ANON = 0,
@@ -61,8 +61,8 @@ enum Error {
 struct Identity {
     int kind;        /* IdentKind */
     int role;        /* Role */
-    Str email;       /* 视图：调用方持有 StateRef 期间有效 */
-    Str key_prefix;
+    StrS email;       /* 视图：调用方持有 StateRef 期间有效 */
+    StrS key_prefix;
     i64 key_id;      /* -1 */
     i64 user_idx;    /* State.users 下标，-1 */
     i64 exp_ms;      /* JWT 过期；0 = 无 */
@@ -80,7 +80,7 @@ static int base_lower(int c)
 /* 角色名 -> Role 码；未知（含 "anon"）返回 -1。大小写不敏感。
  * "anon" 不是可以「解析出来」的角色：它只作 Identity.role 的缺省值。
  * 不做 trim：带空白的输入是调用方的错，这里一律当未知（-1）。 */
-int role_parse(Str s)
+int role_parse(StrS s)
 {
     char lc[AIR_ROLE_MAX] = { 0 };
     int i = 0;
@@ -100,7 +100,7 @@ int role_parse(Str s)
 
 /* 静态串，调用方直接拿去比 / 打日志。
  * 每个分支各返回一块独立的字面量（不是同一块缓冲），可以长期持有视图。 */
-Str role_name(int role)
+StrS role_name(int role)
 {
     switch (role) {
     case ROLE_USER:

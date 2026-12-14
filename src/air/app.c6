@@ -42,9 +42,9 @@ import std.net.tcp;
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
 /* 静态 JSON（NUL 结尾但让 Str 不含它） */
-#define APP_JSON(arr) ((Str){ (char *)(arr), (int)(sizeof(arr) - 1) })
+#define APP_JSON(arr) ((StrS){ (char *)(arr), (int)(sizeof(arr) - 1) })
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x6110 */
 enum Error {
@@ -114,7 +114,7 @@ static async int app_write_all(int fd, const char *p, int n)
 }
 
 /* 定长 JSON 响应（Content-Length 明确 + Connection: close） */
-static async int app_reply_json(int fd, int status, Str body)
+static async int app_reply_json(int fd, int status, StrS body)
 {
     char head[256] = { 0 };
     int hn = snprintf(head, sizeof head,
@@ -149,7 +149,7 @@ static int app_find_head(const char *b, int n)
 }
 
 /* 请求行：method SP target SP version */
-static int app_parse_line(char *b, int n, Str *method, Str *target)
+static int app_parse_line(char *b, int n, StrS *method, StrS *target)
 {
     int i = 0;
     int a = 0;
@@ -162,14 +162,14 @@ static int app_parse_line(char *b, int n, Str *method, Str *target)
         i++;
     if (i >= n || i == a)
         return -1;
-    *method = (Str){ b + a, i - a };
+    *method = (StrS){ b + a, i - a };
     i++;
     t = i;
     while (i < n && b[i] != ' ' && b[i] != '\r' && b[i] != '\n')
         i++;
     if (i == t)
         return -1;
-    *target = (Str){ b + t, i - t };
+    *target = (StrS){ b + t, i - t };
     return 0;
 }
 
@@ -180,14 +180,14 @@ static int app_content_length(const char *b, int n)
 
     while (i < n) {
         int e = i;
-        Str name = S("content-length:");
+        StrS name = S("content-length:");
 
         while (e < n && b[e] != '\n')
             e++;
         if (e - i > name.len
-            && air.util.str_ieq((Str){ (char *)b + i, name.len }, name)) {
-            Str v = air.util.str_trim(
-                (Str){ (char *)b + i + name.len, e - i - name.len });
+            && air.util.str_ieq((StrS){ (char *)b + i, name.len }, name)) {
+            StrS v = air.util.str_trim(
+                (StrS){ (char *)b + i + name.len, e - i - name.len });
             int ok = 0;
             int cl = air.util.str_to_i64(v, &ok);
 
@@ -201,17 +201,17 @@ static int app_content_length(const char *b, int n)
 }
 
 /* target 去掉 ?query */
-static Str app_path_of(Str target)
+static StrS app_path_of(StrS target)
 {
     int q = air.util.str_find_from(target, S("?"), 0);
 
     if (q < 0)
         return target;
-    return (Str){ target.data, q };
+    return (StrS){ target.data, q };
 }
 
 /* 路由 switch：M0 全是桩，handler 自己写响应是 M5/M7/M8 的事 */
-static async int app_route(int fd, Str path)
+static async int app_route(int fd, StrS path)
 {
     int rc = -1;
 
@@ -250,8 +250,8 @@ async int app_serve_conn(void *arg)
     int len = 0;
     int head = -1;
     int cl = -1;
-    Str method = S("");
-    Str target = S("");
+    StrS method = S("");
+    StrS target = S("");
     int rc = 0;
 
     if (fd < 0)
@@ -350,7 +350,7 @@ static async int app_accept_loop(int lfd)
 }
 
 /* "host:port" -> 监听 fd（非阻塞）。启动期调用一次，允许阻塞解析。 */
-static int app_listen(Str addr, int backlog)
+static int app_listen(StrS addr, int backlog)
 {
     char host[64] = { 0 };
     int port = 0;
@@ -365,7 +365,7 @@ static int app_listen(Str addr, int backlog)
             host[i] = addr.data[i];
         host[i] = 0;
         port = air.util.str_to_i64(
-            (Str){ addr.data + colon + 1, addr.len - colon - 1 }, &ok);
+            (StrS){ addr.data + colon + 1, addr.len - colon - 1 }, &ok);
         if (!ok)
             port = 0;
     } else {
@@ -425,8 +425,8 @@ test "请求头边界：CRLFCRLF 之后的下标" {
 test "请求行解析：method 与 target（含 query）" {
     char req[64] = "POST /v1/chat/completions?x=1 HTTP/1.1\r\n";
     int n = (int)strlen(req);
-    Str m = S("");
-    Str t = S("");
+    StrS m = S("");
+    StrS t = S("");
 
     if (app_parse_line(req, n, &m, &t) != 0)
         return err(1, "解析失败");

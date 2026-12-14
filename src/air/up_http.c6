@@ -19,7 +19,7 @@ import std.core.types;
 #define UP_T(n, msg, cond) if (!(cond)) return err(n, msg)
 #define UP_BODY_MAX ((i64)1 << 40)  /* 1 TiB：再大不是合法 body */
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x6111 */
 enum Error { OK = 0, INVAL = 1, NOMEM = 2, LIMIT = 9 };
@@ -33,8 +33,8 @@ enum {
 /* 上游响应头（零分配：status_line/headers 都是连接缓冲里的视图） */
 struct UpHead {
     int status;
-    Str status_line;
-    Str headers;
+    StrS status_line;
+    StrS headers;
     int chunked;
     int keep_alive;
     i64 content_length;
@@ -42,7 +42,7 @@ struct UpHead {
 
 /* ---- 自带的小工具（不 import air.util，理由见文件头） ---- */
 
-static int up_ieq(Str a, Str b)
+static int up_ieq(StrS a, StrS b)
 {
     if (a.len != b.len || a.len <= 0 || !a.data || !b.data) return 0;
     for (int i = 0; i < a.len; i++) {
@@ -56,14 +56,14 @@ static int up_ieq(Str a, Str b)
 }
 
 /* 只去空格和制表符：HTTP 头值两端的 OWS 就这两种 */
-static Str up_trim(Str s)
+static StrS up_trim(StrS s)
 {
     int a = 0, b = s.len;
 
-    if (!s.data) return (Str){ 0, 0 };
+    if (!s.data) return (StrS){ 0, 0 };
     while (a < b && (s.data[a] == ' ' || s.data[a] == '\t')) a++;
     while (b > a && (s.data[b - 1] == ' ' || s.data[b - 1] == '\t')) b--;
-    return (Str){ s.data + a, b - a };
+    return (StrS){ s.data + a, b - a };
 }
 
 /* ---- 字符串扫描（零分配） ---- */
@@ -84,7 +84,7 @@ static int up_find_head(const char *p, int n)
 }
 
 /* 取下一行：1 取到 / 0 结束 / -1 坏行 */
-static int up_hdr_next(Str hs, int *off, Str *name, Str *val)
+static int up_hdr_next(StrS hs, int *off, StrS *name, StrS *val)
 {
     if (!off || *off < 0 || *off >= hs.len || !hs.data) return 0;
     int start = *off;
@@ -95,31 +95,31 @@ static int up_hdr_next(Str hs, int *off, Str *name, Str *val)
     for (int i = 0; i < end; i++)
         if (hs.data[start + i] == ':') { colon = i; break; }
     if (colon <= 0) return -1;
-    *name = up_trim((Str){ hs.data + start, colon });
-    *val = up_trim((Str){ hs.data + start + colon + 1, end - colon - 1 });
+    *name = up_trim((StrS){ hs.data + start, colon });
+    *val = up_trim((StrS){ hs.data + start + colon + 1, end - colon - 1 });
     *off = start + end + 2;
     return 1;
 }
 
 /* 逗号分隔 token 里有没有 tok（大小写不敏感） */
-static int up_tok_has(Str list, Str tok)
+static int up_tok_has(StrS list, StrS tok)
 {
     int start = 0;
 
     if (list.len <= 0 || !list.data) return 0;
     for (int i = 0; i <= list.len; i++) {
         if (i < list.len && list.data[i] != ',') continue;
-        if (up_ieq(up_trim((Str){ list.data + start, i - start }), tok))
+        if (up_ieq(up_trim((StrS){ list.data + start, i - start }), tok))
             return 1;
         start = i + 1;
     }
     return 0;
 }
 
-static int up_has_hdr(Str hs, Str name)
+static int up_has_hdr(StrS hs, StrS name)
 {
     int off = 0;
-    Str n = { 0 }, v = { 0 };
+    StrS n = { 0 }, v = { 0 };
 
     while (up_hdr_next(hs, &off, &n, &v) == 1)
         if (up_ieq(n, name)) return 1;
@@ -127,7 +127,7 @@ static int up_has_hdr(Str hs, Str name)
 }
 
 /* 十进制；空串/溢出都算坏 */
-static int up_parse_dec(Str v, i64 *out)
+static int up_parse_dec(StrS v, i64 *out)
 {
     i64 n = 0;
 
@@ -168,7 +168,7 @@ static int up_parse_hex(const char *p, int n, i64 *out)
 }
 
 /* 0 坏 / 10 HTTP/1.0 / 11 HTTP/1.1（要求版本、3 位状态、原因短语三段） */
-static int up_parse_status(Str line, UpHead *h)
+static int up_parse_status(StrS line, UpHead *h)
 {
     int sp = -1, code = 0;
 
@@ -196,7 +196,7 @@ static int up_parse_status(Str line, UpHead *h)
 int up_head_parse(const char *p, int n, UpHead *h)
 {
     int off = 0, http = 0;
-    Str hs = { 0 }, nm = { 0 }, v = { 0 };
+    StrS hs = { 0 }, nm = { 0 }, v = { 0 };
 
     if (!h || !p || n <= 0) return 0;
     memset(h, 0, sizeof *h);
@@ -207,10 +207,10 @@ int up_head_parse(const char *p, int n, UpHead *h)
     int le = up_find_crlf(p, idx + 4);
 
     if (le < 0) return -1;
-    http = up_parse_status((Str){ (char *)p, le }, h);
+    http = up_parse_status((StrS){ (char *)p, le }, h);
     if (http == 0) return -1;
     /* 头块 = 状态行之后到最后一个头行 CRLF（含各行 CRLF，不含空行） */
-    hs = h->headers = (Str){ (char *)p + le + 2, idx - le };
+    hs = h->headers = (StrS){ (char *)p + le + 2, idx - le };
     h->keep_alive = http >= 11;
     while (up_hdr_next(hs, &off, &nm, &v) == 1) {
         if (up_ieq(nm, S("Transfer-Encoding"))) {
@@ -245,8 +245,8 @@ static int up_add(char *dst, int cap, int *off, const char *p, int n)
 /* 请求 = 请求行 + 调用方头（原样）+ 补 Host/Content-Length + 空行 + body。
  * headers 是 "Name: value\r\n" 序列，可以不带最后的空行；已有的不重复补。
  * 返回写出的字节数，-1 = 放不下。零分配：缓冲由调用方（连接）持有。 */
-int up_req_build(char *dst, int cap, Str method, Str path, Str headers,
-                 Str body, const char *host, int port)
+int up_req_build(char *dst, int cap, StrS method, StrS path, StrS headers,
+                 StrS body, const char *host, int port)
 {
     char line[UP_HOST_MAX + 24] = { 0 };
     int off = 0, n = 0;

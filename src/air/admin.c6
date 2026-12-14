@@ -26,7 +26,7 @@ import std.core.types;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x610d */
 enum Error {
@@ -36,7 +36,7 @@ enum Error {
 };
 
 /* 角色白名单：admin 能建 user/admin，superadmin 才能建 superadmin（调用方判定） */
-static int admin_role_ok(Str role)
+static int admin_role_ok(StrS role)
 {
     int r = air.base.role_parse(role);
 
@@ -44,7 +44,7 @@ static int admin_role_ok(Str role)
 }
 
 /* 口令策略（DESIGN §7.1）：8..128 字节、非空、不许等于 email */
-static int admin_pwd_ok(Str email, Str pwd)
+static int admin_pwd_ok(StrS email, StrS pwd)
 {
     if (pwd.len < 8 || pwd.len > 128)
         return 0;
@@ -53,7 +53,7 @@ static int admin_pwd_ok(Str email, Str pwd)
     return 1;
 }
 
-int!error admin_user_create(Str email, Str name, Str pwd, Str role,
+int!error admin_user_create(StrS email, StrS name, StrS pwd, StrS role,
                             i64 quota_micro, i64 *uid)
 {
     if (email.len <= 0 || !uid)
@@ -66,8 +66,8 @@ int!error admin_user_create(Str email, Str name, Str pwd, Str role,
     return err(UNSUP, "admin_user_create: M8");
 }
 
-int!error admin_user_update(Str email, int enabled, Str role, i64 quota,
-                            Str note)
+int!error admin_user_update(StrS email, int enabled, StrS role, i64 quota,
+                            StrS note)
 {
     if (email.len <= 0)
         return err(INVAL, "admin: email required");
@@ -78,14 +78,14 @@ int!error admin_user_update(Str email, int enabled, Str role, i64 quota,
     return err(UNSUP, "admin_user_update: M8");
 }
 
-int!error admin_user_delete(Str email)
+int!error admin_user_delete(StrS email)
 {
     if (email.len <= 0)
         return err(INVAL, "admin: email required");
     return err(UNSUP, "admin_user_delete: M8");
 }
 
-int!error admin_user_reset_pwd(Str email, Str pwd)
+int!error admin_user_reset_pwd(StrS email, StrS pwd)
 {
     if (email.len <= 0)
         return err(INVAL, "admin: email required");
@@ -94,7 +94,7 @@ int!error admin_user_reset_pwd(Str email, Str pwd)
     return err(UNSUP, "admin_user_reset_pwd: M8");
 }
 
-int!error admin_key_create(Str email, Str name, Str scopes, i64 expires_ms,
+int!error admin_key_create(StrS email, StrS name, StrS scopes, i64 expires_ms,
                            Buf *secret_out, i64 *kid)
 {
     if (email.len <= 0 || !secret_out || !kid)
@@ -112,35 +112,35 @@ int!error admin_key_revoke(i64 kid)
     return err(UNSUP, "admin_key_revoke: M8");
 }
 
-int!error admin_provider_upsert(Str json_record)
+int!error admin_provider_upsert(StrS json_record)
 {
     if (json_record.len <= 0)
         return err(INVAL, "admin: empty record");
     return err(UNSUP, "admin_provider_upsert: M8");
 }
 
-int!error admin_provider_delete(Str id)
+int!error admin_provider_delete(StrS id)
 {
     if (id.len <= 0)
         return err(INVAL, "admin: id required");
     return err(UNSUP, "admin_provider_delete: M8");
 }
 
-int!error admin_model_upsert(Str json_record)
+int!error admin_model_upsert(StrS json_record)
 {
     if (json_record.len <= 0)
         return err(INVAL, "admin: empty record");
     return err(UNSUP, "admin_model_upsert: M8");
 }
 
-int!error admin_model_delete(Str name)
+int!error admin_model_delete(StrS name)
 {
     if (name.len <= 0)
         return err(INVAL, "admin: name required");
     return err(UNSUP, "admin_model_delete: M8");
 }
 
-int!error admin_bind(Str model, Str provider, int weight, int priority)
+int!error admin_bind(StrS model, StrS provider, int weight, int priority)
 {
     if (model.len <= 0 || provider.len <= 0)
         return err(INVAL, "admin: model+provider required");
@@ -149,7 +149,7 @@ int!error admin_bind(Str model, Str provider, int weight, int priority)
     return err(UNSUP, "admin_bind: M8");
 }
 
-int!error admin_unbind(Str model, Str provider)
+int!error admin_unbind(StrS model, StrS provider)
 {
     if (model.len <= 0 || provider.len <= 0)
         return err(INVAL, "admin: model+provider required");
@@ -157,7 +157,7 @@ int!error admin_unbind(Str model, Str provider)
 }
 
 /* 审计：环形上限 4096，随 State 持久化（M8） */
-int!error admin_audit_append(Str actor, Str action, Str target, Str detail)
+int!error admin_audit_append(StrS actor, StrS action, StrS target, StrS detail)
 {
     if (action.len <= 0 || target.len <= 0)
         return err(INVAL, "admin: action+target required");

@@ -26,7 +26,7 @@ import std.core.types;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
-typedef char[:] Str;
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
 /* 槽号由 errbase.def 钉在 0x6105 */
 enum Error {
@@ -37,12 +37,12 @@ enum Error {
 
 struct User {
     i64 uid;
-    Str email;
-    Str name;
-    Str role;
-    Str pwd_alt;
-    Str pwd_md5;
-    Str note;
+    StrS email;
+    StrS name;
+    StrS role;
+    StrS pwd_alt;
+    StrS pwd_md5;
+    StrS note;
     int enabled;
     i64 created_ms;
     i64 quota_micro;
@@ -50,31 +50,31 @@ struct User {
 
 struct ApiKey {
     i64 id;
-    Str email;
-    Str name;
-    Str prefix;
-    Str sha256;
-    Str scopes;
+    StrS email;
+    StrS name;
+    StrS prefix;
+    StrS sha256;
+    StrS scopes;
     int enabled;
     i64 created_ms;
     i64 expires_ms;
 };
 
 struct Bind {
-    Str provider;
+    StrS provider;
     int weight;
     int priority;
 };
 
 struct Provider {
-    Str id;
-    Str kind;
-    Str base_url;
-    Str api_key;
-    Str sni;
-    Str pin_sha256;
-    Str *hdr_name;
-    Str *hdr_val;
+    StrS id;
+    StrS kind;
+    StrS base_url;
+    StrS api_key;
+    StrS sni;
+    StrS pin_sha256;
+    StrS *hdr_name;
+    StrS *hdr_val;
     int nhdr;
     int tls_verify;
     int enabled;
@@ -87,18 +87,18 @@ struct Provider {
 };
 
 struct Model {
-    Str name;
-    Str upstream;
-    Str kind;
+    StrS name;
+    StrS upstream;
+    StrS kind;
     int enabled;
     Bind *binds;
     int nbinds;
 };
 
 struct AuthCfg {
-    Str jwt_secret;
-    Str jwt_issuer;
-    Str pwd_alt;
+    StrS jwt_secret;
+    StrS jwt_issuer;
+    StrS pwd_alt;
     i64 jwt_ttl_s;
 };
 
@@ -191,7 +191,7 @@ void state_free(State *st)
     /* TODO(M2): Arena 整体释放 + 索引释放 */
 }
 
-int state_find_user(State *st, Str email)
+int state_find_user(State *st, StrS email)
 {
     if (!st || email.len <= 0)
         return -1;
@@ -199,21 +199,21 @@ int state_find_user(State *st, Str email)
     return -1;
 }
 
-int state_find_provider(State *st, Str id)
+int state_find_provider(State *st, StrS id)
 {
     if (!st || id.len <= 0)
         return -1;
     return -1;
 }
 
-int state_find_model(State *st, Str name)
+int state_find_model(State *st, StrS name)
 {
     if (!st || name.len <= 0)
         return -1;
     return -1;
 }
 
-int state_find_key(State *st, Str prefix)
+int state_find_key(State *st, StrS prefix)
 {
     if (!st || prefix.len <= 0)
         return -1;
@@ -247,7 +247,7 @@ i64 state_version(void)
 }
 
 test "结构体布局：切片是两字、State 里索引齐全" {
-    if (sizeof(Str) != 2 * sizeof(void *))
+    if (sizeof(StrS) != 2 * sizeof(void *))
         return err(1, "Str 应为两个机器字");
     if (sizeof(StateRef) != sizeof(void *))
         return err(2, "StateRef 只有一个指针");
