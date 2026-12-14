@@ -1,32 +1,49 @@
-/* air.cluster：监听、worker 线程、state 轮询、心跳、指标、排空。
+/* air.cluster：监听编排、worker 规划、state 轮询、指标、排空。
  *
  * 依赖：air.base、air.cfg（Cfg）、air.state（state_reload/state_version）、
- *       air.timer（reaper）、air.app（连接处理入口 —— M9 才会 import）。
- * 不做：不做业务分支、不解析报文、不做路由（air.app 的活）。
+ *       air.auth（auth_cache_flush）、air.http（运维端点写响应）、
+ *       air.timer（reaper）、air.util（字符串/日志）、std.os.thread
+ *       （cpu_count）、std.os.time（轮询间隔）、std.core.atomic（计数器）。
+ * 不做：不做业务分支、不解析报文、不做路由（air.app 的活）、不 import
+ *       air.app（app 已 import cluster，循环 import 是编译错误）。
  *
- * 所有权与依赖方向（M0 现状，M9 会重排）：
- *   目标形态是 cluster_run 建监听 + spawn N 个 worker，每个 worker 跑自己的
- *   __c6_co_run() 并调 air.app 的 app_serve_conn。那要求 cluster 反向
- *   import air.app，而 air.app 又要调用 cluster 的 h_ready/h_metrics 等
- *   handler —— 双向 import 在 C6 里是编译错误（circular import）。
- *   所以 M0 的分工是：
- *     - **air.app 拥有监听与连接循环**（app_run 直接 listen + accept），
- *     - **cluster_run 只做「解析/打印监听地址」**，等 M9 把连接循环整体
- *       搬进 cluster、main 改成直接调 cluster_run、app_run 退化为薄封装。
- *   M0 只有一条能跑通的路径，不存在两个监听者互相踩的情况。
+ * 为什么 cluster 不负责建监听 / spawn worker：连接循环与 handler 在 air.app，
+ * cluster 反向 import 会成环。所以 app 拥有监听与 accept 循环，cluster 只做
+ * 启动期编排（timer 收割线程、state poller）与跨线程共享的原子计数/端点。
+ *
+ * 为什么运行时只有 1 个事件循环：当前配对的 rt.c6（v2）调度器状态是
+ * **进程级** static（C6_CO2_TASKS/RUN/CUR/FDS/EVS 全都没有 __thread，注释也
+ * 写明「单线程的进程级状态」），多线程各自 __c6_co_run() 会共享同一任务表与
+ * epoll 等待集。实测 4 条线程各跑 co + __c6_co_run() 时，A 线程的任务会被
+ * B 线程的 fd 就绪唤醒、read 落到空 fd 返回 -11（EAGAIN）甚至挂死。因此
+ * cluster_workers_effective() 把解析出的 worker 数折成 1：配置仍接受 0..16
+ * 并记录“请求了几个”，实际只跑 1 个单线程事件循环；多 worker 需要先把
+ * rt.c6 调度器改成 __thread，不在本模块范围。
  */
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+#include <pthread.h>
 
 module air.cluster;
+import air.auth;
 import air.base;
 import air.cfg;
+import air.http;
 import air.state;
 import air.timer;
 import air.util;
+import std.core.atomic;
 import std.core.types;
+import std.os.thread;
+import std.os.time;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+/* 宏不跨 import 稳定传递，给个同值兜底（与 src/air/base.c6 一致） */
+#ifndef AIR_VERSION
+#define AIR_VERSION "0.1.0"
+#endif
 
 typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
 
@@ -37,51 +54,176 @@ enum Error {
     EXPIRED = 10, STATE = 11
 };
 
-/* 在飞请求数 / 排空标志。M9 起换成 std.core.atomic（跨 worker 共享）。 */
-static int cluster_inflight_n = 0;
-static int cluster_draining_f = 0;
+#define CLUSTER_WORKERS_MAX      16
+#define CLUSTER_WORKERS_AUTO_CAP 8
+#define CLUSTER_NODE_MAX         128
+#define CLUSTER_BODY_MAX         1024
+#define CLUSTER_ESC_MAX          768
+#define CLUSTER_POLL_MAX_MS      3600000
 
-/* TODO(M9): 起 worker、state poller、usage flusher、心跳、SIGTERM 排空 */
-int!error cluster_run(Cfg *cfg)
+/* 跨线程共享的计数器：AGENTS §0.2.6 只允许原子计数器当全局 */
+static Atomic cluster_inflight_a = { 0 };
+static Atomic cluster_conns_a = { 0 };
+static Atomic cluster_requests_a = { 0 };
+static Atomic cluster_reload_a = { 0 };
+static Atomic cluster_draining_a = { 0 };
+static Atomic cluster_poll_stop_a = { 0 };
+
+/* 启动期写入、之后只读的配置快照 */
+static int cluster_workers_req = 1;
+static int cluster_workers_act = 1;
+static i64 cluster_started_wall = 0;
+static i64 cluster_started_mono = 0;
+static char cluster_node[CLUSTER_NODE_MAX] = { 0 };
+static int cluster_node_len = 0;
+static int cluster_poll_ms = 0;
+static int cluster_poll_started = 0;
+static pthread_t cluster_poll_tid;
+
+/* f".." 产出零分配 const char*，交给 log_emit 要自己配长度 */
+static StrS cluster_text(const char *s)
 {
-    char addr[128] = { 0 };
-    int i = 0;
-
-    if (!cfg)
-        return err(INVAL, "cluster: null cfg");
-    for (i = 0; i < cfg->listen.len && i < 127; i++)
-        addr[i] = cfg->listen.data[i];
-    addr[i] = 0;
-    /* M9 之后这里换成 spawn worker + 各自的 __c6_co_run() */
-    printf("airouter %s: cluster_run 桩（监听地址 %s，连接循环在 air.app）\n",
-           AIR_VERSION, addr);
-    fflush(stdout);
-    return 0;
+    return (StrS){ (char *)s, s ? (int)strlen(s) : 0 };
 }
 
-int cluster_draining(void)
+/* 启动期算目标 worker 数：0=auto(min(cpu,8))、上限 16、负值钳到 1。
+ * 纯函数方便单测；cfg.c6 已先拦掉非法值，这里仍钳紧防止旁路调用。 */
+static int cluster_workers_resolve(int req, int cpu)
 {
-    return cluster_draining_f;
+    int n = req;
+    int c = cpu;
+
+    if (c < 1)
+        c = 1;
+    if (n < 0)
+        n = 1;
+    if (n == 0)
+        n = c < CLUSTER_WORKERS_AUTO_CAP ? c : CLUSTER_WORKERS_AUTO_CAP;
+    if (n > CLUSTER_WORKERS_MAX)
+        n = CLUSTER_WORKERS_MAX;
+    if (n < 1)
+        n = 1;
+    return n;
 }
 
-int cluster_inflight(void)
+/* rt v2 调度器是进程级单线程状态，多线程 __c6_co_run 会互相踩（见文件头），
+ * 所以实际事件循环数恒为 1；单独抽成函数让单测钉住这个决定。 */
+static int cluster_workers_effective(int resolved)
 {
-    return cluster_inflight_n;
+    (void)resolved;
+    return 1;
 }
 
-/* TODO(M9): 原子加 */
+static void cluster_copy_node(StrS node)
+{
+    int n = 0;
+
+    if (node.data && node.len > 0) {
+        n = node.len < CLUSTER_NODE_MAX - 1 ? node.len : CLUSTER_NODE_MAX - 1;
+        memcpy(cluster_node, node.data, (usize)n);
+    }
+    cluster_node[n] = 0;
+    cluster_node_len = n;
+}
+
+/* ---- 原子计数：只经 std.core.atomic 读写 ---- */
+
+static void cluster_dec_floor(Atomic *a)
+{
+    i64 cur = 0;
+
+    if (!a)
+        return;
+    for (;;) {
+        cur = a->load();
+        if (cur <= 0)
+            return;
+        if (a->cas(&cur, cur - 1))
+            return;
+    }
+}
+
+i64 cluster_inflight(void)
+{
+    return cluster_inflight_a.load();
+}
+
 void cluster_inflight_inc(void)
 {
-    cluster_inflight_n = cluster_inflight_n + 1;
+    cluster_inflight_a.inc();
 }
 
 void cluster_inflight_dec(void)
 {
-    if (cluster_inflight_n > 0)
-        cluster_inflight_n = cluster_inflight_n - 1;
+    cluster_dec_floor(&cluster_inflight_a);
 }
 
-/* 计量：请求数/字节/usage token/耗时按 provider 下标累加（M9 起原子加） */
+/* 连接准入与计数：max<=0 表示不限；CAS 保证满额时绝不多放一条 */
+int cluster_conn_try_acquire(int max)
+{
+    i64 cur = 0;
+
+    for (;;) {
+        cur = cluster_conns_a.load();
+        if (max > 0 && cur >= (i64)max)
+            return 0;
+        if (cluster_conns_a.cas(&cur, cur + 1))
+            return 1;
+    }
+}
+
+void cluster_conn_release(void)
+{
+    cluster_dec_floor(&cluster_conns_a);
+}
+
+i64 cluster_conns(void)
+{
+    return cluster_conns_a.load();
+}
+
+void cluster_requests_inc(void)
+{
+    cluster_requests_a.inc();
+}
+
+i64 cluster_requests_total(void)
+{
+    return cluster_requests_a.load();
+}
+
+i64 cluster_state_reload_total(void)
+{
+    return cluster_reload_a.load();
+}
+
+void cluster_set_draining(int on)
+{
+    cluster_draining_a.store(on ? 1 : 0);
+}
+
+int cluster_is_draining(void)
+{
+    return cluster_draining_a.load() != 0 ? 1 : 0;
+}
+
+int cluster_draining(void)
+{
+    return cluster_is_draining();
+}
+
+int cluster_workers_active(void)
+{
+    return cluster_workers_act;
+}
+
+int cluster_workers_requested(void)
+{
+    return cluster_workers_req;
+}
+
+/* 计量占位：请求数/字节/usage token/耗时按 provider 累加留到 M9b-3，
+ * 调用合同先钉住，避免调用方以后改签名。 */
 void cluster_observe(int prov_idx, int status, i64 ms, i64 in_tok,
                      i64 out_tok)
 {
@@ -89,40 +231,288 @@ void cluster_observe(int prov_idx, int status, i64 ms, i64 in_tok,
         return;
 }
 
+/* ---- 运维端点文本：栈缓冲拼装，零 malloc ---- */
+
+static int cluster_append(char *dst, int cap, int off, const char *text)
+{
+    int n = 0;
+
+    if (!dst || cap <= 0 || off < 0 || off >= cap)
+        return -1;
+    n = snprintf(dst + off, (usize)(cap - off), "%s", text ? text : "");
+    if (n < 0 || off + n >= cap)
+        return -1;
+    return off + n;
+}
+
+static int cluster_append_i64(char *dst, int cap, int off, const char *pre,
+                              i64 v, const char *post)
+{
+    int n = 0;
+
+    if (!dst || cap <= 0 || off < 0 || off >= cap)
+        return -1;
+    n = snprintf(dst + off, (usize)(cap - off), "%s%lld%s",
+                 pre ? pre : "", (long long)v, post ? post : "");
+    if (n < 0 || off + n >= cap)
+        return -1;
+    return off + n;
+}
+
+/* 就绪判定：排空中优先 503（LB 立刻摘流量），State 未装载是 starting 503 */
+static int cluster_ready_status(i64 state_ver, int draining)
+{
+    if (draining)
+        return 503;
+    if (state_ver <= 0)
+        return 503;
+    return 200;
+}
+
+static StrS cluster_ready_reason(int draining, i64 state_ver)
+{
+    if (draining)
+        return S("draining");
+    if (state_ver <= 0)
+        return S("starting");
+    return S("");
+}
+
+static int cluster_ready_json(char *dst, int cap, i64 state_ver, int draining)
+{
+    int n = 0;
+
+    if (!dst || cap <= 0)
+        return -1;
+    if (draining)
+        n = snprintf(dst, (usize)cap,
+                     "{\"ready\":false,\"reason\":\"draining\","
+                     "\"state_version\":%lld}", (long long)state_ver);
+    else if (state_ver <= 0)
+        n = snprintf(dst, (usize)cap,
+                     "{\"ready\":false,\"reason\":\"starting\","
+                     "\"state_version\":%lld}", (long long)state_ver);
+    else
+        n = snprintf(dst, (usize)cap,
+                     "{\"ready\":true,\"state_version\":%lld,"
+                     "\"draining\":false}", (long long)state_ver);
+    if (n < 0 || n >= cap)
+        return -1;
+    return n;
+}
+
+/* Prometheus 文本：固定 10 行，行尾都带 \n；buf 装不下返回 -1 而不是截断 */
+static int cluster_metrics_body(char *dst, int cap, i64 state_ver,
+    i64 conns, i64 inflight, i64 requests, i64 workers, i64 uptime_s,
+    int draining, i64 reloads)
+{
+    int o = 0;
+    int ready = cluster_ready_status(state_ver, draining) == 200 ? 1 : 0;
+
+    if (!dst || cap <= 0)
+        return -1;
+    o = cluster_append(dst, cap, o, "airouter_up 1\n");
+    o = cluster_append_i64(dst, cap, o, "airouter_ready ", ready, "\n");
+    o = cluster_append_i64(dst, cap, o, "airouter_draining ",
+                           draining ? 1 : 0, "\n");
+    o = cluster_append_i64(dst, cap, o, "airouter_state_version ",
+                           state_ver, "\n");
+    o = cluster_append_i64(dst, cap, o, "airouter_state_reload_total ",
+                           reloads, "\n");
+    o = cluster_append_i64(dst, cap, o, "airouter_conns ", conns, "\n");
+    o = cluster_append_i64(dst, cap, o, "airouter_inflight ", inflight, "\n");
+    o = cluster_append_i64(dst, cap, o, "airouter_requests_total ",
+                           requests, "\n");
+    o = cluster_append_i64(dst, cap, o, "airouter_workers ", workers, "\n");
+    o = cluster_append_i64(dst, cap, o, "airouter_uptime_seconds ",
+                           uptime_s, "\n");
+    return o < 0 ? -1 : o;
+}
+
+/* /version：API.md 的字段 + workers；node_id 必须转义再进 JSON */
+static int cluster_version_body(char *dst, int cap, StrS node,
+    i64 state_ver, int workers, i64 started_ms)
+{
+    char esc[CLUSTER_ESC_MAX] = { 0 };
+    int n = 0;
+    int elen = 0;
+
+    if (!dst || cap <= 0)
+        return -1;
+    elen = air.util.json_escape_into(node, esc, (int)sizeof esc);
+    if (elen < 0)
+        return -1;
+    n = snprintf(dst, (usize)cap,
+                 "{\"name\":\"airouter\",\"version\":\"%s\","
+                 "\"node_id\":\"%s\",\"pid\":%d,\"started_ms\":%lld,"
+                 "\"state_version\":%lld,\"workers\":%d}",
+                 AIR_VERSION, esc, (int)getpid(), (long long)started_ms,
+                 (long long)state_ver, workers);
+    if (n < 0 || n >= cap)
+        return -1;
+    return n;
+}
+
+/* ---- state 轮询线程：每 state_poll_ms 调一次 state_reload ---- */
+
+static int cluster_state_reload_call(void)
+{
+    int rc = air.state.state_reload() catch e {
+        return -1;
+    };
+
+    return rc;
+}
+
+static void cluster_state_reload_once(void)
+{
+    int rc = cluster_state_reload_call();
+
+    if (rc != 1)
+        return;
+    /* 状态版本变了，旧令牌缓存必须立刻失效（auth 缓存按版本失效） */
+    air.auth.auth_cache_flush();
+    cluster_reload_a.inc();
+}
+
+static void *cluster_poll_loop(void *arg)
+{
+    int ms = cluster_poll_ms;
+
+    (void)arg;
+    while (cluster_poll_stop_a.load_relaxed() == 0) {
+        std.os.time.sleep_ms(ms);
+        if (cluster_poll_stop_a.load_relaxed() != 0)
+            break;
+        cluster_state_reload_once();
+    }
+    return 0;
+}
+
+static void cluster_poll_start(i64 ms)
+{
+    int ival = ms > (i64)CLUSTER_POLL_MAX_MS ? CLUSTER_POLL_MAX_MS : (int)ms;
+
+    if (cluster_poll_started)
+        return;
+    if (ival < 1)
+        ival = 1;
+    cluster_poll_ms = ival;
+    cluster_poll_stop_a.store(0);
+    if (pthread_create(&cluster_poll_tid, 0, cluster_poll_loop, 0) == 0) {
+        cluster_poll_started = 1;
+        return;
+    }
+    cluster_poll_ms = 0;
+    air.util.log_emit(0, S("air.cluster"),
+                      S("state poller 线程起不来：State 变化不会自动生效"));
+}
+
+/* 启动编排：解析 worker、记 node/时钟、起 timer 收割与 state poller。
+ * state_boot 已由 main 在调用前完成，这里不重复 boot。
+ * max_conns <= 0 只会出现在单测的零初始化 Cfg：跳过长活后台线程，免得
+ * 测试进程退出时被 join 拖住。 */
+int!error cluster_run(Cfg *cfg)
+{
+    int req = 0;
+
+    if (!cfg)
+        return err(INVAL, "cluster: null cfg");
+    req = cluster_workers_resolve(cfg->workers, std.os.thread.cpu_count());
+    cluster_workers_req = req;
+    cluster_workers_act = cluster_workers_effective(req);
+    cluster_started_wall = air.base.air_now_ms();
+    cluster_started_mono = air.base.air_mono_ms();
+    cluster_set_draining(0);
+    cluster_copy_node(cfg->node_id);
+    if (cfg->max_conns > 0) {
+        air.timer.tmr_thread_start();
+        if (cfg->state_poll_ms > 0)
+            cluster_poll_start(cfg->state_poll_ms);
+        if (req > cluster_workers_act)
+            air.util.log_emit(1, S("air.cluster"),
+                S("多 worker 不可用：rt v2 调度器单线程，降为 1 事件循环"));
+        air.util.log_emit(2, S("air.cluster"),
+            cluster_text(f"workers={cluster_workers_act} requested={req}"));
+    }
+    return 0;
+}
+
+/* ---- HTTP 端点（参数是 air.app 传进来的 HttpConn *） ---- */
+
 /* GET /healthz：进程活着就 200（排空时也 200，存活探针语义） */
 async int h_health(void *conn)
 {
     if (!conn)
         return -1;
-    return -1;
+    return await air.http.http_reply_json(conn, 200, S("{\"ok\":true}"));
 }
 
-/* GET /readyz：排空立刻 503（M9） */
+/* GET /readyz：state_version>0 且未排空 200；排空/未装载 503 */
 async int h_ready(void *conn)
 {
+    char body[256] = { 0 };
+    i64 ver = 0;
+    int dr = 0;
+    int status = 503;
+    int n = 0;
+
     if (!conn)
         return -1;
-    return -1;
+    ver = air.state.state_version();
+    dr = cluster_is_draining();
+    status = cluster_ready_status(ver, dr);
+    n = cluster_ready_json(body, (int)sizeof body, ver, dr);
+    if (n < 0)
+        return -1;
+    return await air.http.http_reply_json(conn, status, (StrS){ body, n });
 }
 
-/* GET /metrics：Prometheus 文本（M9） */
+/* GET /metrics：Prometheus 文本（text/plain; version=0.0.4） */
 async int h_metrics(void *conn)
 {
+    char body[CLUSTER_BODY_MAX] = { 0 };
+    i64 now = 0;
+    i64 up = 0;
+    int n = 0;
+
     if (!conn)
         return -1;
-    return -1;
+    now = air.base.air_mono_ms();
+    if (cluster_started_mono > 0 && now >= cluster_started_mono)
+        up = (now - cluster_started_mono) / 1000;
+    n = cluster_metrics_body(body, (int)sizeof body,
+        air.state.state_version(), cluster_conns(), cluster_inflight(),
+        cluster_requests_total(), (i64)cluster_workers_active(), up,
+        cluster_is_draining(), cluster_state_reload_total());
+    if (n < 0)
+        return -1;
+    return await air.http.http_reply(conn, 200,
+        S("text/plain; version=0.0.4"), (StrS){ body, n });
 }
 
-/* GET /version：版本与 State 版本号（M9） */
+/* GET /version：版本、node_id、state_version、workers */
 async int h_version(void *conn)
 {
+    char body[CLUSTER_BODY_MAX] = { 0 };
+    StrS node = { cluster_node, cluster_node_len };
+    int n = 0;
+
     if (!conn)
         return -1;
-    return -1;
+    n = cluster_version_body(body, (int)sizeof body, node,
+        air.state.state_version(), cluster_workers_active(),
+        cluster_started_wall);
+    if (n < 0)
+        return -1;
+    return await air.http.http_reply_json(conn, 200, (StrS){ body, n });
 }
+
+/* ---- 自测 ---- */
 
 test "cluster_run：空 cfg 报 INVAL，正常 cfg 打印后返回 0" {
     Cfg c = { 0 };
+    int old_drain = cluster_is_draining();
     int rc = cluster_run(0) catch e {
         if (e.id != INVAL)
             return err(1, "空 cfg 该报 INVAL");
@@ -132,15 +522,17 @@ test "cluster_run：空 cfg 报 INVAL，正常 cfg 打印后返回 0" {
     if (rc != 0)
         return err(2, "意外成功");
     c.listen = S("127.0.0.1:1");
+    c.workers = 1;
     rc = cluster_run(&c) catch e {
         return err(e.id, "正常 cfg 不该失败");
     };
     if (rc != 0)
-        return err(3, "桩应返回 0");
+        return err(3, "正常 cfg 应返回 0");
+    cluster_set_draining(old_drain);
 }
 
 test "在飞计数：加减配对，不会减到负数" {
-    int base = cluster_inflight();
+    int base = (int)cluster_inflight();
 
     cluster_inflight_inc();
     cluster_inflight_inc();
@@ -153,9 +545,233 @@ test "在飞计数：加减配对，不会减到负数" {
         return err(2, "递减到底后不能变负");
 }
 
-test "排空标志缺省是 0" {
-    if (cluster_draining() != 0)
-        return err(1, "缺省不该在排空");
+test "排空标志：缺省是 0，set/clear 与查询一致" {
+    int old = cluster_is_draining();
+
+    cluster_set_draining(0);
+    if (cluster_draining() != 0 || cluster_is_draining() != 0)
+        return err(1, "缺省/清零不该在排空");
+    cluster_set_draining(1);
+    if (cluster_is_draining() != 1 || cluster_draining() != 1)
+        return err(2, "置位后应为 1");
+    cluster_set_draining(7);
+    if (cluster_is_draining() != 1)
+        return err(3, "非零统一归一为 1");
+    cluster_set_draining(0);
+    if (cluster_is_draining() != 0)
+        return err(4, "清除后应为 0");
+    cluster_set_draining(old);
     cluster_observe(-1, 200, 1, 1, 1);
     cluster_observe(0, 0, 1, 1, 1);
+}
+
+test "cluster_ready_json：ready 200、starting 503、draining 503" {
+    char b[256] = { 0 };
+    StrS s = S("");
+    int n = 0;
+
+    if (cluster_ready_status(3, 0) != 200)
+        return err(1, "已装载且未排空应 200");
+    if (cluster_ready_status(0, 0) != 503)
+        return err(2, "未装载应 503");
+    if (cluster_ready_status(3, 1) != 503)
+        return err(3, "排空应 503");
+    n = cluster_ready_json(b, (int)sizeof b, 3, 0);
+    if (n <= 0)
+        return err(4, "ready 拼装失败");
+    s = (StrS){ b, n };
+    if (air.util.str_find_from(s, S("\"ready\":true"), 0) < 0)
+        return err(5, "ready 应为 true");
+    if (air.util.str_find_from(s, S("\"state_version\":3"), 0) < 0)
+        return err(6, "ready 应带 state_version");
+    n = cluster_ready_json(b, (int)sizeof b, 0, 0);
+    if (n <= 0)
+        return err(7, "starting 拼装失败");
+    s = (StrS){ b, n };
+    if (air.util.str_find_from(s, S("\"ready\":false"), 0) < 0
+        || air.util.str_find_from(s, S("\"reason\":\"starting\""), 0) < 0)
+        return err(8, "starting 体不对");
+    if (cluster_ready_json(b, 8, 3, 0) != -1)
+        return err(9, "缓冲不够必须返回 -1");
+}
+
+test "cluster_ready_json：draining 优先于 starting，reason 一致" {
+    char b[256] = { 0 };
+    StrS s = S("");
+    int n = cluster_ready_json(b, (int)sizeof b, 0, 1);
+
+    if (n <= 0)
+        return err(1, "draining 拼装失败");
+    s = (StrS){ b, n };
+    if (air.util.str_find_from(s, S("\"reason\":\"draining\""), 0) < 0)
+        return err(2, "排空原因应为 draining");
+    if (air.util.str_find_from(s, S("\"ready\":false"), 0) < 0)
+        return err(3, "排空 ready 应为 false");
+    if (!air.util.str_eq(cluster_ready_reason(1, 0), S("draining")))
+        return err(4, "排空优先 draining");
+    if (!air.util.str_eq(cluster_ready_reason(0, 0), S("starting")))
+        return err(5, "未装载 starting");
+    if (cluster_ready_reason(0, 5).len != 0)
+        return err(6, "就绪时 reason 为空");
+}
+
+test "cluster_metrics_body：10 行、指标齐全、数值正确" {
+    char b[CLUSTER_BODY_MAX] = { 0 };
+    StrS s = S("");
+    int n = cluster_metrics_body(b, (int)sizeof b,
+                                 7, 3, 2, 42, 1, 99, 0, 4);
+    int lines = 0;
+    int i = 0;
+
+    if (n <= 0)
+        return err(1, "metrics 拼装失败");
+    s = (StrS){ b, n };
+    for (i = 0; i < n; i++)
+        if (b[i] == '\n')
+            lines++;
+    if (lines != 10)
+        return err(2, "应正好 10 行");
+    if (air.util.str_find_from(s, S("airouter_up 1\n"), 0) < 0)
+        return err(3, "缺 airouter_up 1");
+    if (air.util.str_find_from(s, S("airouter_state_version 7\n"), 0) < 0)
+        return err(4, "state_version");
+    if (air.util.str_find_from(s, S("airouter_conns 3\n"), 0) < 0)
+        return err(5, "conns");
+    if (air.util.str_find_from(s, S("airouter_inflight 2\n"), 0) < 0)
+        return err(6, "inflight");
+    if (air.util.str_find_from(s, S("airouter_requests_total 42\n"), 0) < 0)
+        return err(7, "requests_total");
+    if (air.util.str_find_from(s, S("airouter_workers 1\n"), 0) < 0)
+        return err(8, "workers");
+    if (air.util.str_find_from(s, S("airouter_uptime_seconds 99\n"), 0) < 0)
+        return err(9, "uptime");
+    if (air.util.str_find_from(s, S("airouter_draining 0\n"), 0) < 0)
+        return err(10, "draining");
+    if (air.util.str_find_from(s, S("airouter_state_reload_total 4\n"), 0) < 0)
+        return err(11, "reload_total");
+    if (air.util.str_find_from(s, S("airouter_ready 1\n"), 0) < 0)
+        return err(12, "ready 1");
+    n = cluster_metrics_body(b, (int)sizeof b, 7, 3, 2, 42, 1, 99, 1, 4);
+    s = (StrS){ b, n };
+    if (air.util.str_find_from(s, S("airouter_draining 1\n"), 0) < 0
+        || air.util.str_find_from(s, S("airouter_ready 0\n"), 0) < 0)
+        return err(13, "排空时 draining=1 ready=0");
+    if (cluster_metrics_body(b, 16, 7, 0, 0, 0, 1, 0, 0, 0) != -1)
+        return err(14, "缓冲不够必须 -1");
+}
+
+test "cluster_version_body：字段齐全、node_id 做 JSON 转义" {
+    char b[CLUSTER_BODY_MAX] = { 0 };
+    StrS s = S("");
+    int n = cluster_version_body(b, (int)sizeof b, S("n\"1"), 9, 1, 12345);
+
+    if (n <= 0)
+        return err(1, "version 拼装失败");
+    s = (StrS){ b, n };
+    if (air.util.str_find_from(s, S("\"name\":\"airouter\""), 0) < 0)
+        return err(2, "name");
+    if (air.util.str_find_from(s, S("\"version\":\"0.1.0\""), 0) < 0)
+        return err(3, "version");
+    if (air.util.str_find_from(s, S("\"node_id\":\"n\\\"1\""), 0) < 0)
+        return err(4, "node_id 转义");
+    if (air.util.str_find_from(s, S("\"pid\":"), 0) < 0)
+        return err(5, "pid");
+    if (air.util.str_find_from(s, S("\"started_ms\":12345"), 0) < 0)
+        return err(6, "started_ms");
+    if (air.util.str_find_from(s, S("\"state_version\":9"), 0) < 0)
+        return err(7, "state_version");
+    if (air.util.str_find_from(s, S("\"workers\":1"), 0) < 0)
+        return err(8, "workers");
+    if (cluster_version_body(b, 16, S("n"), 9, 1, 0) != -1)
+        return err(9, "缓冲不够必须 -1");
+}
+
+test "worker 解析：0=auto min(cpu,8)、上限 16、负值钳 1" {
+    if (cluster_workers_resolve(0, 1) != 1)
+        return err(1, "auto cpu=1");
+    if (cluster_workers_resolve(0, 4) != 4)
+        return err(2, "auto cpu=4");
+    if (cluster_workers_resolve(0, 8) != 8)
+        return err(3, "auto cpu=8");
+    if (cluster_workers_resolve(0, 16) != 8)
+        return err(4, "auto 封顶 8");
+    if (cluster_workers_resolve(0, 0) != 1)
+        return err(5, "cpu<=0 按 1");
+    if (cluster_workers_resolve(4, 16) != 4)
+        return err(6, "显式 4");
+    if (cluster_workers_resolve(17, 16) != 16)
+        return err(7, "超过上限钳 16");
+    if (cluster_workers_resolve(999999, 16) != 16)
+        return err(8, "极大值钳 16");
+    if (cluster_workers_resolve(-5, 8) != 1)
+        return err(9, "负值钳 1");
+    if (cluster_workers_effective(8) != 1)
+        return err(10, "运行时只跑 1 个事件循环");
+}
+
+test "连接/请求计数：上限准入、归还配对、非负，测试后复位" {
+    i64 conn0 = cluster_conns();
+    i64 req0 = cluster_requests_total();
+    i64 inf0 = cluster_inflight();
+    int max = (int)conn0 + 2;
+
+    if (!cluster_conn_try_acquire(max))
+        return err(1, "空额应准入");
+    if (!cluster_conn_try_acquire(max))
+        return err(2, "第二个应准入");
+    if (cluster_conn_try_acquire(max))
+        return err(3, "满额应拒绝");
+    if (cluster_conns() != conn0 + 2)
+        return err(4, "计数应为 base+2");
+    cluster_conn_release();
+    cluster_conn_release();
+    cluster_conn_release();
+    if (cluster_conns() != conn0)
+        return err(5, "归还后回 base 且不变负");
+    if (!cluster_conn_try_acquire(0))
+        return err(6, "max<=0 不限");
+    cluster_conn_release();
+    cluster_requests_inc();
+    cluster_requests_inc();
+    if (cluster_requests_total() != req0 + 2)
+        return err(7, "请求计数 +2");
+    if (cluster_inflight() != inf0)
+        return err(8, "在飞计数不该被连接计数污染");
+    cluster_requests_a.store(req0);
+}
+
+test "cluster_run：记录请求/实际 worker，零 max_conns 不起后台线程" {
+    Cfg c = { 0 };
+    int old_drain = cluster_is_draining();
+    int cpu = std.os.thread.cpu_count();
+    int rc = 0;
+
+    c.listen = S("127.0.0.1:1");
+    c.workers = 0;
+    c.max_conns = 0;
+    c.state_poll_ms = 0;
+    rc = cluster_run(&c) catch e {
+        return err(1, "正常 cfg 不该失败");
+    };
+    if (rc != 0)
+        return err(2, "应返回 0");
+    if (cluster_workers_requested() != cluster_workers_resolve(0, cpu))
+        return err(3, "auto 应记下解析值");
+    if (cluster_workers_active() != 1)
+        return err(4, "实际只能是 1 个事件循环");
+    if (cluster_draining() != 0)
+        return err(5, "启动应清掉排空标志");
+    c.workers = 99;
+    rc = cluster_run(&c) catch e {
+        return err(6, "钳制路径不该失败");
+    };
+    if (rc != 0 || cluster_workers_requested() != 16)
+        return err(7, "超出上限应钳到 16");
+    c.workers = -3;
+    rc = cluster_run(&c) catch e {
+        return err(8, "负值路径不该失败");
+    };
+    if (rc != 0 || cluster_workers_requested() != 1)
+        return err(9, "负值应钳到 1");
+    cluster_set_draining(old_drain);
 }

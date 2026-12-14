@@ -1,13 +1,17 @@
-/* main：解析配置 → 资源预算 → app_run。main 里不做逻辑（AGENTS §2 边界表）。
+/* main：解析配置 → 资源预算 → Store/State → cluster 编排 → app_run。
+ * main 里不做逻辑（AGENTS §2 边界表）。
  *
  * 依赖：air.cfg（配置）、air.base（fd 软限 / 可用内存）、air.timer（deadline
- *       表容量）、air.app（组装根）、air.util（日志）。
- * 不做：不路由、不鉴权、不碰 State、不建监听 —— 那些都在模块里。
+ *       表容量）、air.store（打开后端）、air.state（引导快照）、
+ *       air.cluster（后台编排/指标）、air.app（组装根）、air.util（日志）。
+ * 不做：不路由、不鉴权、不建监听、不写连接循环 —— 那些都在模块里。
  *
  * 启动顺序是固定的，不是随手排的：
  *   1. 抬 fd 软限：后面的连接预算要按**真实**软限算，所以先抬后算；
  *   2. 定 deadline 表容量：容量由 max_conns 和 fd 数共同决定，必须在 1 之后；
- *   3. 内存告警：只是告警，放最后，不许它挡住任何**能跑起来**的启动。
+ *   3. Store → State：/readyz 取决于 state_version，必须在 cluster/app 前；
+ *   4. cluster：起 timer 收割与 state poller（用已定好的 timer 容量）；
+ *   5. app_run：建监听并进事件循环。
  * 每一步失败都说清「当前是多少、需要多少、怎么改」——容器里常常只有 stderr
  * 可看，只说「失败」等于没说。
  */
@@ -29,6 +33,9 @@
 import air.app;
 import air.base;
 import air.cfg;
+import air.cluster;
+import air.state;
+import air.store;
 import air.timer;
 import air.util;
 import std.core.types;
@@ -102,6 +109,7 @@ static int main_budget(Cfg *cfg)
 int main(int argc, char **argv)
 {
     Cfg cfg = { 0 };
+    Store store = { 0 };
     int rc = 0;
 
     rc = air.cfg.cfg_parse(argc, argv, &cfg) catch e {
@@ -122,11 +130,30 @@ int main(int argc, char **argv)
     }
     air.util.log_init(cfg.log_level);
     if (cfg.check_only) {
-        /* --check 只校验配置，不抬软限、不建表：校验不该有副作用 */
-        printf("airouter %s: 配置 OK（State/Store 校验是 M2）\n", AIR_VERSION);
+        /* --check 只校验配置，不抬软限、不建表、不打开 Store：校验不该有副作用 */
+        printf("airouter %s: 配置 OK（--check 不打开 Store/State）\n",
+               AIR_VERSION);
         return 0;
     }
     if (!main_budget(&cfg))
         return 1;
+    if (!air.store.store_open(&cfg, &store)) {
+        fprintf(stderr, "airouter: Store 打不开（检查 --store/--dir 与权限）\n");
+        return 1;
+    }
+    defer air.store.store_destroy(&store);
+    rc = air.state.state_boot(&store, &cfg) catch e {
+        fprintf(stderr, "airouter: State 引导失败（error %d）：%s\n",
+                e.id, e.msg);
+        return 1;
+    };
+    (void)rc;
+    rc = air.cluster.cluster_run(&cfg) catch e {
+        fprintf(stderr, "airouter: cluster 启动失败（error %d）：%s\n",
+                e.id, e.msg);
+        return 1;
+    };
+    (void)rc;
+    main_log(2, f"workers={air.cluster.cluster_workers_active()}");
     return air.app.app_run(&cfg);
 }
