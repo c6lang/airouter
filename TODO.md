@@ -204,8 +204,11 @@ handler 能拿到正确状态与 body。
   全部验收点；一条命令跑完，失败打印响应
 - [ ] [sub-005] `bench/fake_upstream.c6`：单文件假上游（keep-alive、JSON + SSE、
   `--latency-ms`/`--fail-every`/`--chunks`，热路径零 malloc）
-- [ ] [sub-005] `bench/run_bench.sh` + `bench/post.lua`：直连 vs 代理 `--rounds`
-  轮中位数，ratio < 0.95 退出 2；网关未就绪时 SKIP 且 exit 0
+- [ ] [sub-005] `bench/bench_client.c6`：原生 C6 压测客户端（同一二进制打直连与
+  代理，热循环零分配、keep-alive、p50/p99 直方图）
+- [ ] [sub-005] `bench/run_bench.sh`：两端各 `--rounds` 轮取中位数，ratio < 0.95
+  退出 2；网关未就绪时 SKIP 且 exit 0；`wrk` 仅作可选对照（**不用 wrk+Lua 做
+  门禁**：Lua 每请求赋值会成为客户端瓶颈，把网关开销掩盖成 ratio≈1.0）
 - [ ] `docs/BENCH.md`：机器、commit、数字、p99、CPU/RSS、口径
 - [ ] `docs/API.md`（数据面 + 登录）、`docs/MCP.md`（工具表）、
   `docs/CONFIG.md`（全参数）、`docs/DEPLOY.md`（systemd/k8s/ingress）
