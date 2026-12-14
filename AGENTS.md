@@ -168,11 +168,19 @@ C6 的强项是**语言级**的：错误传播、清理、容器、协程、模�
 ## 7. 提交门禁（四条全绿才提交）
 
 ```sh
-make debug      # c6c native x86 后端：-g -O1，静态 ELF
-make release    # c6c c99 后端 + gcc -O2 -static：单文件、无 PT_INTERP/NEEDED
-make test       # lint + 逐模块 -test
+make debug      # c6c native x86 后端（模块 DAG 并行 + 缓存）：-g -O1，静态 ELF
+make release    # c6c c99 后端（逐 TU 并行出 C → 并行 gcc -O2 -static）→ 静态 ELF
+make test       # lint + 逐模块 -test（并行）
 make e2e        # 真进程端到端（含 MCP 与流式）
 ```
+
+并行编译约定：
+
+- 并行度用 `JOBS=N`（默认 `nproc`，c6c 侧钳到 16）：`JOBS=16 make debug`；
+- 不要用 `make -j` 并行跑多个构建目标（c6c 工程锁会串行化，且会抢
+  `build/`）；`make test` 已经内部并行；
+- 新增源文件必须同时加进 `c6c.yaml` 的 `sources:`——否则 `c6c build`
+  看不到它（`make debug` 会缺符号，属于门禁失败）。
 
 提交信息写清用了哪些 C6 特性，例：
 

@@ -776,14 +776,27 @@ State 轮询：每 `state_poll_ms`（默认 2000）读 `version`（Redis 只读�
 
 ```sh
 # debug：c6c 的 x86 native 后端，带调试信息，静态 ELF
-make debug      # c6c -I src -I $(C6_ROOT) -g -O1 -o build/airouter-debug src/*.c6
+#   c6c build 按 import DAG 做模块级并行编译 + 内容寻址缓存（-j 1..16）
+make debug      # JOBS=$(nproc)（钳到 16）→ c6c build -j $JOBS
+                #   c6c.yaml: dev_flags [-g -O1], parallel: 16
 
 # release：c6c 的 C99 后端 + 系统 cc 优化 + 静态链接
-make release    # 逐 TU: c6c --emit-c / -c --emit-c → gcc -O2 -static -pthread
+#   三阶段并行：逐 TU 出 C（xargs -P）→ 逐 TU gcc -c（xargs -P）→ 一次链接
+make release    # JOBS 同左 → scripts/build_c99.sh -j $JOBS
+                #   产物 build/airouter-release
 ```
 
-判据（`make link-audit`）：`file` 显示 `statically linked`；`readelf -dW`
-无 `NEEDED`；`readelf -lW` 无 `INTERP`。
+判据（`make link-audit`）：两个产物都 `statically linked`；`readelf -dW` 无
+`NEEDED`；`readelf -lW` 无 `INTERP`。
+
+并行度约定：
+
+- `JOBS ?= $(shell nproc)`，c6c 的 `-j` 上限 16，脚本自行钳位；
+- `make test` 逐模块并行（`xargs -P $JOBS`），失败按模块名汇总；
+- 顶层 **不要** `make -j` 同时跑多个构建目标（c6c 的工程锁会串行化，
+  收益为零）；并行度用 `JOBS=N make debug/release/test` 表达；
+- 增量：debug 路径命中 `build/.c6cache`，release 路径按 TU 的 `.o` mtime
+  跳过未变源文件（脚本先比 `.c` 与 `.c6` 时间戳）。
 
 ### 12.2 运行
 

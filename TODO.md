@@ -19,16 +19,22 @@
 - [ ] `Makefile`：`debug`（c6c x86 后端，`-g -O1`）、`release`（c6c c99 后端 +
   `gcc -O2 -static -pthread`）、`test`、`lint`、`link-audit`、`e2e`、`bench`、
   `install`、`clean`
-- [ ] `c6c.yaml`（工程管理清单）+ `errbase.def`（模块错误号段 0x6100+）
+- [ ] `c6c.yaml`（`c6c init` 生成后修正）+ `errbase.def`（模块错误号段 0x6100+）
+- [ ] **并行编译**：`JOBS ?= nproc`（c6c 钳 16）；debug 走 `c6c build -j $JOBS`
+  （模块 DAG 并行 + 内容寻址缓存）；`scripts/build_c99.sh` 三阶段并行
+  （逐 TU 出 C → 逐 TU gcc -c → 一次链接），两段都用 `xargs -P $JOBS`；
+  `make test` 逐模块并行；README 写明用 `JOBS=N` 而不是 `make -j`
 - [ ] `scripts/lint.py`：文件 ≤1200 行、函数 ≤80 行、行宽 ≤88、禁 tab、禁 `__asm__`
 - [ ] `src/main.c6` + `src/air/*.c6` 全部模块的**可编译桩**（签名 = 设计文档 §5）
 - [ ] `src/air/app.c6` 最小可用连接循环 + 路由 switch（调桩 handler）
 - [ ] `make debug` 产出静态 ELF；`make release` 产出静态 ELF（无 NEEDED/INTERP）
-- [ ] `./build/airouter-debug --version` / `--help` 可用
+- [ ] `./build/airouter --version` / `--help` 可用
 - [ ] 首个 `test "..."` 块通过，`make test` 绿
+- [ ] `c6c init/env/list/build/test/check/package/install/clean/doctor` 均可用
 
-**验收**：`make debug && make release && make test && make link-audit` 全绿；
-`file build/airouter` 含 `statically linked`。
+**验收**：`make lint && make debug && make check && make test && make release &&
+make link-audit` 全绿；`file build/airouter` 含 `statically linked`；
+`time make debug` 二次构建命中缓存、`time make release` 打印并行度与三段耗时。
 
 ## 2. M1 — 基础层（base/util/cfg）
 
