@@ -99,7 +99,20 @@ state_version:7}`。`ops_visible` 是当前身份可见的操作数。
 
 入参 `{"op":"admin.user.create","args":{...}}`。
 出参：`content[0].text` = `{"op":"admin.user.create","result":{...}}`，
-`isError:false`；失败 `isError:true` + `"CODE: message"`。
+`isError:false`；业务失败 `isError:true` + `"CODE: message"`。
+
+**两条错误通道必须分清**（`tests/e2e.py` 的 `mcp-unknown-op` 用例按此断言）：
+
+| 情形 | 通道 | 形态 |
+|---|---|---|
+| `op` 名字不存在 / 未注册 | **JSON-RPC 错误** | `{"jsonrpc":"2.0","id":N,"error":{"code":-32602,...}}` |
+| `op` 存在但参数不合 schema | **JSON-RPC 错误** | `-32602` |
+| `op` 存在、参数合法，但业务拒绝/查不到 | `result.isError` | `result.isError=true`，`text = "CODE: message"` |
+| `op` 存在、参数合法、业务成功 | `result.isError` | `result.isError=false`，`text = {...}` |
+
+理由：操作名不属于「业务数据」，它是协议层面的 `params`；把它当业务错误会让
+客户端无法区分「我调错了工具」和「工具执行结果是不存在」。MCP 规范里
+`tools/call` 找不到工具同样是 invalid params。
 
 - `args` 必须过 `input_schema` 校验（未知字段拒绝，类型/枚举/范围严格）；
 - `mutating:true` 的操作成功后写审计（失败也记 `DENIED`/`INVAL` 的尝试）；
