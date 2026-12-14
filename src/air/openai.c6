@@ -620,51 +620,16 @@ static async int openai_pump_stream(void *conn, void *up, int status,
     }
     rc = await air.http.http_stream_end(conn); return rc < 0 ? 2 : 0;
 }
-/* 0 已投递 / 1 上游读失败可重试 / 2 已回错误或客户端断开。 */
-static async int openai_deliver_buffered(void *conn, void *up, int status,
-    StrS ctype, int keep_alive, int pidx, i64 t0, Buf *rbody)
-{
-    HttpConn *c = (HttpConn *)conn; int rbrc = 0, wrc = 0, cls = 0;
-    i64 lat = 0, in_tok = 0, out_tok = 0, tot_tok = 0;
-    air.util.buf_reset(rbody);
-    rbrc = await openai_read_body(up, rbody, OPENAI_RESP_MAX);
-    if (rbrc == 0) {
-        cls = air.up.up_error_class(up);
-        air.reg.reg_note_err(pidx, cls == 0 ? 2 : cls);
-        air.up.up_release(up, 0); return 1;
-    }
-    if (rbrc != 1) {
-        air.up.up_release(up, 0);
-        if (rbrc == 2)
-            (void)await openai_reply_err(conn, 502, S("upstream_error"),
-                                         S("upstream response too large"));
-        else
-            (void)await openai_reply_err(conn, 500, S("internal_error"),
-                                         S("out of memory"));
-        return 2;
-    }
-    wrc = await air.http.http_reply(conn, status, ctype,
-                                    air.util.buf_str(rbody));
-    if (wrc < 0) {
-        air.http.hc_mark_close(c); air.up.up_release(up, 0);
-        return 2;
-    }
-    lat = air.base.air_mono_ms() - t0; air.reg.reg_note_ok(pidx, lat);
-    openai_account_request();
-    openai_usage_extract(air.util.buf_str(rbody), &in_tok, &out_tok,
-                         &tot_tok);
-    openai_account_usage(in_tok, out_tok, tot_tok);
-    air.cluster.cluster_observe(pidx, status, lat, in_tok, out_tok);
-    air.up.up_release(up, keep_alive ? 1 : 0); return 0;
-}
-/* 0 完成 / 1 可重试 / 2 终止。 */
+/* 0 完成 / 1 可重试 / 2 终止。非流式整包读回与投递同帧完成，少建子任务。 */
 static async int openai_handle_upstream(void *conn, void *up, UpHead *h,
     int pidx, i64 t0, Buf *rbody, Buf *last, int *have_last,
     int *last_status, char *last_ct, int *last_ct_len)
 {
     int status = h->status, keep = h->keep_alive, drc = 0, prc = 0, cls = 0;
-    int ctn = 0; StrS ctype = openai_resp_ctype(h);
-    i64 lat = 0;
+    int ctn = 0, rbrc = 1, wrc = 0, n = 0;
+    StrS ctype = openai_resp_ctype(h);
+    i64 lat = 0, in_tok = 0, out_tok = 0, tot_tok = 0;
+    char chunk[4096] = { 0 };
     if (status == 429 || status >= 500) {
         cls = air.up.up_error_class(up);
         air.reg.reg_note_err(pidx, cls == 0 ? (status == 429 ? 1 : 2) : cls);
@@ -695,8 +660,43 @@ static async int openai_handle_upstream(void *conn, void *up, UpHead *h,
         air.up.up_release(up, 0); air.http.hc_mark_close((HttpConn *)conn);
         return 2;
     }
-    return await openai_deliver_buffered(conn, up, status, ctype, keep,
-                                         pidx, t0, rbody);
+    air.util.buf_reset(rbody);
+    for (;;) {
+        n = await air.up.up_read_some(up, chunk, (int)sizeof chunk);
+        if (n == 0) { rbrc = 1; break; }
+        if (n < 0) { rbrc = 0; break; }
+        if (n > OPENAI_RESP_MAX - rbody->len) { rbrc = 2; break; }
+        wrc = air.util.buf_put(rbody, chunk, n) catch e { rbrc = -1; break; };
+        if (wrc != 0) { rbrc = -1; break; }
+    }
+    if (rbrc == 0) {
+        cls = air.up.up_error_class(up);
+        air.reg.reg_note_err(pidx, cls == 0 ? 2 : cls);
+        air.up.up_release(up, 0); return 1;
+    }
+    if (rbrc != 1) {
+        air.up.up_release(up, 0);
+        if (rbrc == 2)
+            (void)await openai_reply_err(conn, 502, S("upstream_error"),
+                                         S("upstream response too large"));
+        else
+            (void)await openai_reply_err(conn, 500, S("internal_error"),
+                                         S("out of memory"));
+        return 2;
+    }
+    wrc = await air.http.http_reply(conn, status, ctype,
+                                    air.util.buf_str(rbody));
+    if (wrc < 0) {
+        air.http.hc_mark_close((HttpConn *)conn);
+        air.up.up_release(up, 0); return 2;
+    }
+    lat = air.base.air_mono_ms() - t0; air.reg.reg_note_ok(pidx, lat);
+    openai_account_request();
+    openai_usage_extract(air.util.buf_str(rbody), &in_tok, &out_tok,
+                         &tot_tok);
+    openai_account_usage(in_tok, out_tok, tot_tok);
+    air.cluster.cluster_observe(pidx, status, lat, in_tok, out_tok);
+    air.up.up_release(up, keep ? 1 : 0); return 0;
 }
 /* 单次上游尝试：同步取快照/选路/拼 path 与头/up_connect，release 后才
  * await。返回 0 读到响应头 / 1 无候选 / 2 可重试失败 / 3 构造失败。 */
@@ -824,8 +824,7 @@ static async int openai_forward(void *conn, struct OpenaiPlan *plan,
                                 StrS up_tail)
 {
     HttpConn *c = (HttpConn *)conn; Request *rq = air.http.hc_req(c);
-    Buf rbody = { 0, 0, 0 };
-    Buf last = { 0, 0, 0 };
+    Buf rbody = { 0, 0, 0 }; Buf last = { 0, 0, 0 };
     char last_ct[OPENAI_CTYPE_MAX] = { 0 };
     u8 tried[OPENAI_TRIED_MAX] = { 0 };
     int ntried = (int)sizeof tried, picked = 0, have_last = 0;
@@ -861,28 +860,29 @@ static async int openai_forward(void *conn, struct OpenaiPlan *plan,
     return await openai_reply_err(c, 502, S("upstream_unreachable"),
                                   S("all upstream attempts failed"));
 }
-static async int openai_proxy(void *conn, StrS up_tail)
+async int h_chat(void *conn)
 {
-    HttpConn *c = (HttpConn *)conn;
-    Buf rewritten = { 0, 0, 0 };
-    struct OpenaiPlan plan = { 0 };
-    int rc = 0; if (!c) return -1;
+    HttpConn *c = (HttpConn *)conn; Buf rewritten = { 0, 0, 0 };
+    struct OpenaiPlan plan = { 0 }; int rc = 0; if (!c) return -1;
     plan.rate_slot = -1; openai_prepare(conn, &rewritten, &plan);
     defer air.util.buf_free(&rewritten);
     if (plan.status != 0)
         return await openai_reply_err(conn, plan.status, plan.code,
                                       plan.msg);
-    rc = await openai_forward(c, &plan, up_tail);
+    rc = await openai_forward(c, &plan, S("/chat/completions"));
     openai_rate_leave(plan.rate_slot); return rc;
-}
-async int h_chat(void *conn)
-{
-    if (!conn) return -1;
-    return await openai_proxy(conn, S("/chat/completions"));
 }
 async int h_responses(void *conn)
 {
-    if (!conn) return -1; return await openai_proxy(conn, S("/responses"));
+    HttpConn *c = (HttpConn *)conn; Buf rewritten = { 0, 0, 0 };
+    struct OpenaiPlan plan = { 0 }; int rc = 0; if (!c) return -1;
+    plan.rate_slot = -1; openai_prepare(conn, &rewritten, &plan);
+    defer air.util.buf_free(&rewritten);
+    if (plan.status != 0)
+        return await openai_reply_err(conn, plan.status, plan.code,
+                                      plan.msg);
+    rc = await openai_forward(c, &plan, S("/responses"));
+    openai_rate_leave(plan.rate_slot); return rc;
 }
 async int h_models(void *conn)
 {

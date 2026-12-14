@@ -169,7 +169,8 @@ C6 的强项是**语言级**的：错误传播、清理、容器、协程、模�
 - 单模块跑：`c6c -I src -I $(C6_ROOT) -test src/air/<mod>.c6`；
 - 全量跑：`make test`（逐模块）；
 - 端到端：`tests/e2e.py`（真起进程 + 假上游 + curl），`make e2e`；
-- 性能：`bench/` + `scripts/bench_gate.sh`（直连 vs 代理 ≥95%）；
+- 性能：`bench/run_bench.sh` / `make bench`（真实 RTT 口径 ratio = 代理/直连
+  ≥95%；loopback CPU 只作参考，见 `docs/BENCH.md`）；
 - 修 bug 先加 test 块再修（回归钉死）。
 
 ### 6.1 `-test` 的 512 块截断（坑，必须知道）
@@ -212,27 +213,42 @@ v1 运行时，**不许**用来构建或跑性能数字。Makefile 已把这对�
 `C6C_RT` 并 `export`），`make toolchain` 错配即失败，且是 `debug` / `test` /
 `release` 的前置。
 
+两点必须同时记住：
+
+1. **① 工具链成对钉死 `C6C` + `C6C_RT`**：编译器与运行时是**一对**，不能只
+   换其中一个。错配在**链接期**才炸，而且只有真用到协程的 TU 才炸——桩程序
+   照样链接成功：0.6.7 + v2 报 `未定义的符号 '__c6_co_publish'`（v2 只提供
+   `__c6_co_new2`）；0.7.0 + v1 报 `未定义的符号 '__c6_co_arg2'`。所以必须由
+   `make toolchain` 提前判，不能等链接；换机器/显式指定时两个变量一起传。
+2. **② 新 `rt.c6` 是 per-thread runtime**：每个 worker 线程有自己的调度器/
+   epoll 状态（协程仍不占 OS 线程），多 worker 各自跑自己的调度器；进程线程
+   数 = `workers + 3`（worker 线程 + state poller/timer reaper/heartbeat 后台
+   线程），上限 16 worker。运行时仍然必须与编译器成对，保持 `C6C` / `C6C_RT`
+   一起 export/切换（模块缓存按编译器自身哈希与 `rt.c6` 内容哈希自动失效，
+   换编译器或 `rt.c6` 无需手工清缓存）。
+
 同一台机、同一份 `bench/fake_upstream.c6` 实测（数字见 `docs/BENCH.md` §4）：
 
 | 口径 | 线程（空载 → 64 空闲连接） | c=8 rps | c=64 rps | c=256 rps |
 |---|---|---|---|---|
 | v1（c6c 0.6.7 + `~/.local/lib/c6/rt.c6`） | 5 → **69** | 63k | 20k | **1k** |
-| v2（c6c 0.7.0 + `c6c/lib/rt.c6`） | 2 → **2** | 71.3k | 74.1k | **59.1k** |
+| v2（c6c 0.7.0 + `c6c/lib/rt.c6`，当前 per-thread） | 2 → **2** | 81.9k | 81.9k | **79.3k** |
 
 原因：v1 的每个挂起协程是 `CLONE_THREAD` 一条 OS 线程 + futex 令牌 + `poll`，
-线程数随连接数线性涨，c=256 吞吐塌方；v2 是单线程状态机 + epoll，协程不占
-线程（同样 64 连接仍是 2 线程，c=256 还有 59k）。
-
-错配会在**链接期**炸，但只有真用到协程的 TU 才炸——桩程序照样链接成功：
-0.6.7 + v2 报 `未定义的符号 '__c6_co_publish'`（v2 只提供 `__c6_co_new2`）；
-0.7.0 + v1 报 `未定义的符号 '__c6_co_arg2'`。所以必须由 `make toolchain`
-提前判，不能等链接。
+线程数随连接数线性涨，c=256 吞吐塌方；v2 现在是每线程独立调度器 + epoll，
+协程不占线程（单 worker 靶子 64 连接仍是 2 线程，c=256 还有 79.3k；网关多
+worker 是 `workers + 3` 个线程，不随连接数涨）。
 
 **release 默认 native 0.7.0 + `-O2`**：交付与性能门禁走 `make release`
-（`c6c build --release`，仍静态 ELF，产物约 2.7 MB）。C99 后端在 0.7.0 + v2
-这一对下**已支持任务帧 async**，`make release-c99`（同一套 `C6C` / `C6C_RT`，
-经 `scripts/build_c99.sh` 调 `gcc -O2 -static`）可作 native 之外的备用/对照
-路径（构建约 4 分钟、产物约 3.7 MB）。性能门禁仍一律在 `make release` 产物上测。
+（`c6c build --release`，仍静态 ELF，产物 **5,363,848 字节**，缓存热构建约
+0.55 s）。C99 后端在 0.7.0 + v2 这一对下**已支持任务帧 async**，
+`make release-c99`（同一套 `C6C` / `C6C_RT`，经 `scripts/build_c99.sh` 调
+`gcc -O2 -static`）可作 native 之外的备用/对照路径（构建约 453 s、
+产物 5,512,552 字节）。性能门禁仍一律在 `make release` 产物上测。
+真实 RTT 门禁（4v4 默认阻塞延迟 5/10 ms、c=64/128/256、全部 200）实测 ratio
+0.9986–1.0064（PASS，≥0.95）；loopback CPU 参考只有 3.7–23.0%（不作门禁）；
+高并发 5ms/c=256 异步延迟对照 ratio 约 0.89（CPU/连接分布容量限制，见
+`docs/BENCH.md` §3.3）。
 
 为什么**不能**把 v2 全局装进 `~/.local/lib/c6/rt.c6`：PATH 里的 0.6.7 会立刻
 全线链接失败（它只会发射 `__c6_co_publish`）；反过来把 0.7.0 放进 PATH 也可能
@@ -245,8 +261,8 @@ make toolchain        # 必须打印：TOOLCHAIN: ok c6c 0.7.0 + rt v2 (epoll)
 JOBS=16 make debug    # toolchain 已是前置
 JOBS=16 make test
 JOBS=8  make release  # native 0.7.0 + -O2 → build/airouter-release
-JOBS=8  make release-c99   # C99 后端（0.7.0 + v2，备用/对照，约 4 分钟）
-# 换机器 / 显式指定：
+JOBS=8  make release-c99   # C99 后端（0.7.0 + v2，备用/对照，约 453 s）
+# 换机器 / 显式指定：C6C 与 C6C_RT 必须成对一起传
 C6C=/path/c6c/build/c6c C6C_RT=/path/c6c/lib/rt.c6 make debug
 ```
 

@@ -360,44 +360,17 @@ static int app_keep_alive(HttpConn *c)
     return r->keep_alive ? 1 : 0;
 }
 
-/* 派发到各模块 handler：返回 0 表示响应已写；<0 表示未写（桩或失败），
- * 由 app_handle 统一回 501 */
-static async int app_dispatch(int rt, HttpConn *c)
-{
-    switch (rt) {
-    case APP_RT_HEALTHZ:
-        return await air.cluster.h_health(c);
-    case APP_RT_READYZ:
-        return await air.cluster.h_ready(c);
-    case APP_RT_METRICS:
-        return await air.cluster.h_metrics(c);
-    case APP_RT_VERSION:
-        return await air.cluster.h_version(c);
-    case APP_RT_LOGIN:
-        return await air.auth.h_login(c);
-    case APP_RT_MCP:
-        return await air.mcp.h_mcp(c);
-    case APP_RT_ADMIN_MCP:
-        return await air.mcp.h_admin_mcp(c);
-    case APP_RT_CHAT:
-        return await air.openai.h_chat(c);
-    case APP_RT_RESPONSES:
-        return await air.openai.h_responses(c);
-    case APP_RT_MODELS:
-        return await air.openai.h_models(c);
-    default:
-        return -1;
-    }
-}
-
-/* 读完一个完整请求 → 校验方法 → 派发；返回 1 继续 keep-alive / 0 关闭 */
+/* 读完一个完整请求 → 校验方法 → 派发；返回 1 继续 keep-alive / 0 关闭。
+ * 为什么把路由 switch 直接放进这里而不是再包一层 async app_dispatch：
+ * `await f()` 每调用一次都建一个子任务，每请求多一层就是白付一次任务块。 */
 static async int app_handle(void *hp)
 {
     HttpConn *c = (HttpConn *)hp;
     Request *r = hc_req(c);
     StrS path = S("");
     int gate = 0;
-    int rc = 0;
+    int rc = -1;
+    int rt = 0;
 
     if (!c || !r)
         return 0;
@@ -416,19 +389,29 @@ static async int app_handle(void *hp)
                                      S("method not allowed"));
         return app_keep_alive(c) ? 1 : 0;
     }
+    rt = app_route_of(path);
     /* 排空中：探针与元数据照常回（/readyz 立刻 503 让 LB 摘流量），新数据
      * 请求直接 503 draining，不进入上游转发。 */
-    if (air.cluster.cluster_is_draining()) {
-        int rt = app_route_of(path);
-
-        if (rt != APP_RT_HEALTHZ && rt != APP_RT_READYZ
-            && rt != APP_RT_METRICS && rt != APP_RT_VERSION) {
-            (void)await http_reply_error(c, 503, S("draining"),
-                                         S("server is draining"));
-            return app_keep_alive(c) ? 1 : 0;
-        }
+    if (air.cluster.cluster_is_draining() && rt != APP_RT_HEALTHZ
+        && rt != APP_RT_READYZ && rt != APP_RT_METRICS
+        && rt != APP_RT_VERSION) {
+        (void)await http_reply_error(c, 503, S("draining"),
+                                     S("server is draining"));
+        return app_keep_alive(c) ? 1 : 0;
     }
-    rc = await app_dispatch(app_route_of(path), c);
+    switch (rt) {
+    case APP_RT_HEALTHZ: rc = await air.cluster.h_health(c); break;
+    case APP_RT_READYZ: rc = await air.cluster.h_ready(c); break;
+    case APP_RT_METRICS: rc = await air.cluster.h_metrics(c); break;
+    case APP_RT_VERSION: rc = await air.cluster.h_version(c); break;
+    case APP_RT_LOGIN: rc = await air.auth.h_login(c); break;
+    case APP_RT_MCP: rc = await air.mcp.h_mcp(c); break;
+    case APP_RT_ADMIN_MCP: rc = await air.mcp.h_admin_mcp(c); break;
+    case APP_RT_CHAT: rc = await air.openai.h_chat(c); break;
+    case APP_RT_RESPONSES: rc = await air.openai.h_responses(c); break;
+    case APP_RT_MODELS: rc = await air.openai.h_models(c); break;
+    default: rc = -1; break;
+    }
     if (rc < 0) {
         /* handler 返回 <0 且自己没写响应：保留 M0 的 501 语义 */
         (void)await http_reply_json(c, 501, APP_JSON(APP_501));

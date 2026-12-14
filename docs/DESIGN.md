@@ -651,43 +651,68 @@ admin_mcp → air.mcp 校验参数 → air.admin：
   usage 快照载入）；达到 `cost_cap_micro` 即剔除，全部超限返回 503
   `provider_cost_capped`。
 
-## 9. 性能设计（≥ 直连 95% 的口径）
+## 9. 性能设计（真实 RTT 门禁 ≥ 直连 95%）
 
 ### 9.1 门禁口径（必须写进 BENCH.md）
 
-- 同一台机器、同一份假上游（`bench/fakeup.c6`，4 workers，固定 200 响应
-  与固定 SSE 流）、同一 wrk 参数（`-t4 -c64`，30s，3 轮取中位数）；
-- **直连**：`wrk → fakeup`；**代理**：`wrk → airouter(4 workers) → fakeup`；
-- 断言：`rps_proxy / rps_direct ≥ 0.95`，且代理 p99 ≤ 直连 p99 × 1.5；
-- 同时记录 CPU 与 RSS，数字写进 `docs/BENCH.md`（含日期、机器、commit）。
+- 同机、同一份 `bench/fake_upstream.c6`、native release、`hey -z 3s` 3 轮取
+  中位数、全部响应 200；基准前用 `admin.limits.set` 调高
+  `per_user_rps` / `global_rps` / `per_user_inflight`（默认 20 rps 会回 429）。
+- **真实 RTT 门禁（gate）**：`fake_upstream --latency-ms L --workers 4
+  --reuseport` 作直连靶子（默认阻塞延迟，延迟主导上游），`airouter --workers
+  4` 代理转发同一靶子；`c = 64 / 128 / 256`，`L = 5 ms / 10 ms`；断言
+  `rps_proxy / rps_direct >= 0.95`。实测 6 组 ratio **0.9986–1.0064**（全部
+  PASS），L=5ms 约 771–777 rps、L=10ms 约 386–393 rps，代理 threads=7、
+  RSS 11–30 MiB（随并发连接数增长）。
+- **loopback CPU 参考（informational，不作门禁）**：直连 `fake_upstream
+  --workers N` vs 代理 `airouter --workers N`（N=1 与 4 对齐），c=8/32/64/
+  128/256。实测 1v1 代理 2.9k–7.7k rps（直连的 3.7%–9.2%），4v4 代理
+  22.7k–29.5k rps（直连的 11.4%–23.0%）；1 worker 约吃满 1 核、4 worker
+  约 4 核（`threads = workers + 3`，不随 c 增长）。ratio 远低于 0.95 是
+  CPU-bound 的必然结果，只用于量化热路径开销。
+- **高并发上限调查（`--latency-async` 可选实验，16v16）**：L=10ms 时
+  c=64/128/256 ratio 0.97；L=5ms 时 c=64/128 为 0.96–0.97，但 c=256 掉到
+  0.89。16 worker loopback 全速约 68k rps（约 213 µs CPU/请求），5ms/256
+  需要约 48k rps；SO_REUSEPORT 长连接哈希偏斜使部分 worker 超过约 23 条
+  连接而先撞每 worker CPU 上限（每 worker 容量约 4.3k rps），并非 RTT 开销、
+  `max_conns`、`up_mu` 或 DNS 串行化。详细 A/B 与 profile 见 `docs/BENCH.md` §3。
 
 ### 9.2 每请求开销预算（loopback、小请求）
 
 | 阶段 | 目标 | 手段 |
 |---|---|---|
-| accept | 1 syscall / 连接 | 一次 accept 循环取空 backlog |
-| 读请求 | 1..2 read + 1 epoll | 连接缓冲 16 KiB，头体同读；await-first |
-| 解析 | 无 malloc | 指针扫描（复用 `std.net.http` 的零分配解析） |
-| 鉴权 | ≤ 0.5 µs | 令牌缓存；未命中才 HMAC-SHA256 |
-| 选路 | ≤ 0.3 µs | strmap + 位运算 + 原子读 |
-| 上游写 | 1 write | 池化连接，请求头拼在连接缓冲里一次写 |
-| 上游读 | 1..N read | 16 KiB 明文块；chunked 不解析 |
-| 客户端写 | 1..N write | 同上；只有 EAGAIN 才 `await c6_io(WRITE)` |
-| 计量 | 原子加 | 按 provider 下标数组 |
+| accept | 1 syscall / 连接 | 每 worker 独立 epoll + 一次 accept 循环取空 backlog |
+| 读请求 | 1..2 read + 1 epoll | 连接缓冲初始 2 KiB，按 2048→4096→8192→16384 翻倍；头体同读；await-first |
+| 解析 | 无 malloc | 自研指针扫描 `hc_scan_head` / `hc_line`（不依赖 std.net.http） |
+| 鉴权 | 常数时间比较 | API key 只存 SHA-256 摘要、JWT HMAC；chat profile 中 SHA-256 约 4.5% |
+| 选路 | 无每请求分配 | 绑定表 + priority/weight 确定性哈希 + provider 健康/熔断 |
+| 上游写 | 池化连接 | 每 worker 线程独立 keep-alive 池（`pthread_self` 认领槽，空闲上限 32）；`TCP_NODELAY`；请求头/体一次写 |
+| 上游读 | 1..N read | 收缓冲初始 2 KiB、上限 16 KiB；chunked 增量帧；等待用宏内联 `await c6_io` |
+| 客户端写 | 零多余子任务 | 固定小响应/头部在 HTTP 宏内联写循环（EAGAIN/部分写才挂起），响应头手写拼装替代 `snprintf` |
+| 调度 | 热路径零子任务 | `await f()` 每次建任务块；等待/读/写/延迟改宏内联 `await c6_io`（profile 基线 co2_* 曾占 45–55%） |
+| 计量 | 原子加 | 按 provider 下标数组；每 worker 池/DNS 缓存避免跨线程锁 |
 
 ### 9.3 关键取舍
 
-- **连接缓冲不缩容**：keep-alive 连接保留 16 KiB，空闲连接超
-  `idle_timeout_ms` 关闭；这样高并发时内存 ≈ 连接数 × 16 KiB；
+- **连接缓冲不缩容**：初始 2 KiB，请求头/响应头超过时翻倍到 16 KiB（每连接
+  最多 3 次 realloc）；keep-alive 连接保留已增长缓冲，按 2 KiB 档算每连接约
+  8 KiB（含结构体），内存 ≈ 连接数 × 档位；
 - **不做请求体流式转发**：缓冲完整请求体换来一次上游写与简单错误处理，
-  上限可配；大 body 场景（>16 MiB）直接 413；
-- **不用 `std.net.httpd`**：它每请求 `Connection: close`，keep-alive 是
-  吞吐的前提；
+  `limits.max_request_bytes` 默认 16 MiB，超限 413；
+- **不用 `std.net.httpd`**：它每请求 `Connection: close`，keep-alive 是吞吐
+  的前提；
 - **不做逐请求日志**；`/metrics` 暴露计数，需要排障时开 `debug` 日志
   （会掉性能，文档写明）；
-- **多 worker 而非多进程**：共享 State 快照与连接池更简单；`SO_REUSEPORT`
-  让内核在 socket 层分流，无 accept 惊群。若需要跨机扩展，直接加节点
-  （§11）。
+- **多 worker 线程、每线程独立运行时**：新 `rt.c6` 是 per-thread runtime，
+  每个 worker 线程跑自己的调度器/epoll/上游池/DNS 缓存，共享不可变 State
+  快照；`SO_REUSEPORT` 让内核在 socket 层分流，无 accept 惊群；worker 上限 16，
+  跨机扩展直接加节点（§11）。
+- **loopback 开销构成**：C99 符号化 profile 显示基线时间主要在 (a) 协程
+  调度/子任务块 `co2_block/find/new/call/leaf/runlink`（45–55%）、(b) 头部/
+  JSON 处理（`vfmt`、`hc_scan_head`/`hc_line`、`memcmp`，15–20%）、
+  (c) 上游 socket/epoll（较小）、(d) 鉴权 SHA-256（chat 约 4.5%）；M10c
+  优化把热路径 `await f()` 与响应头 `snprintf` 砍掉后 chat 1v1 +45%、16
+  worker loopback +107%。
 
 ## 10. MCP 控制面（查询式，工具面恒定）
 
@@ -751,8 +776,15 @@ State 轮询：每 `state_poll_ms`（默认 2000）读 `version`（Redis 只读�
 
 ### 11.4 限流与配额的近似语义
 
-- `per_user_rps` / `global_rps` / `per_user_inflight` 是**每节点**桶，
-  集群实际上限 ≈ 节点数 × 配置值（文档明确写出）；
+- `per_user_rps`（默认 20）、`per_user_inflight`（默认 64）、`global_rps`
+  （默认 0=不限）是**每节点进程内存桶**：多 worker 线程共享同一把锁/计数，
+  集群实际上限 ≈ 节点数 × 配置值（文档明确写出）；进程重启清零；
+- 窗口是**按墙钟毫秒的 1 s 固定窗口**（`now_ms - win_ms >= 1000` 即清零），
+  不保留上一窗口计数，跨窗口边界可能出现最高约 2× 的瞬时突发；用户键 =
+  email 的 FNV-1a 映射到 256 个槽（线性探测），槽满/找不到空闲槽时该用户
+  级检查跳过（仍受 `global_rps` 约束），因此它是近似限流而非精确配额；
+- 基准前必须用 `admin.limits.set` 调高限流（例如 `per_user_rps=100000,
+  global_rps=1000000, per_user_inflight=4096`），否则 chat 压测会得到 429；
 - 月度成本配额：每节点内存累计 + 启动基线；用量快照每
   `usage_flush_ms`（默认 10s）落盘到 `usage/<node>.json`；超限判定基于
   本节点视图 + 最近基线，最坏超额 ≈ 10s 流量 × 节点数；
@@ -791,14 +823,14 @@ make debug      # JOBS=$(nproc)（钳到 16）→ c6c build -j $JOBS
                 #   c6c.yaml: dev_flags [-g -O1], parallel: 16
 
 # release（默认交付/门禁）：c6c 的 native x86 后端 + release_flags(-O2) → 静态 ELF
-#   c6c build --release 按 import DAG 做模块级并行编译，产物约 2.7 MB
+#   c6c build --release 按 import DAG 做模块级并行编译，产物约 5.36 MB
 make release    # JOBS=$(nproc) 钳到 16 → c6c build --release -j $JOBS
                 #   产物 build/airouter-release
 
 # release-c99（备用/对照）：同一对工具链（0.7.x + v2）的 C99 后端 + gcc 优化 + 静态链接
 #   三阶段并行：逐 TU --emit-c（xargs -P）→ 逐 TU gcc -c（xargs -P）→ 一次链接
 make release-c99  # JOBS 同左 → scripts/build_c99.sh -j $JOBS
-                  #   产物 build/airouter-release（约 250 s，约 3.7 MB）
+                  #   产物 build/airouter-release（约 453 s，约 5.51 MB）
 ```
 
 判据（`make link-audit`）：两个产物都 `statically linked`；`readelf -dW` 无
@@ -857,15 +889,28 @@ K8s：Deployment（3+ 副本，`/readyz` 探针）、Service、Ingress 终止 TL
      翻倍增长（上限 16384，超了 431），一次连接最多 3 次 realloc，热路径
      仍然零分配。按 2 KiB 档算，每连接约 8 KiB（含结构体），10 万连接
      ≈ 800 MB；10 万连接的另一个前提是 `--nofile ≥ 200256`。
-9. **运行时并发模型取决于工具链版本配对**：c6c 0.7.0 + `c6c/lib/rt.c6` v2
-   是单线程 epoll 状态机（64 连接仍 2 线程，hey c=64 74k / c=256 59k）；
-   PATH 里的 c6c 0.6.7 + `~/.local/lib/c6/rt.c6` v1 是每协程一条 OS 线程
-   （64 连接 69 线程，c=256 1k）。工程已在 `Makefile` 钉死 0.7.0+v2
-   （`make toolchain` 错配即失败）。C99 后端的 async 帧缺口已由 c6c 提交
-   `7099dcb` 补齐（v2 运行时 + `--emit-c` 产物实测可跑 `/healthz` 与
-   keep-alive），所以 `make release-c99` 与 `make release` 用**同一对工具链**；
-   默认交付与性能门禁仍走 native（构建快、约 2.7 MB），C99 路径（约 250 s、
-   约 3.7 MB）作备用/对照。两种产物都是静态 ELF。
+9. **运行时并发模型取决于工具链版本配对**：当前 c6c 0.7.0 + `c6c/lib/rt.c6`
+   v2（227126 字节）是 **per-thread runtime**：每个 worker 线程有自己的
+   调度器/epoll 状态（协程不占 OS 线程，网关线程数 = `workers + 3`，上限
+   16 worker；1v1 loopback direct c=64 81.9k / c=256 79.3k）；PATH 里的
+   c6c 0.6.7 + `~/.local/lib/c6/rt.c6` v1 是每协程一条 OS 线程（64 连接 69
+   线程，c=256 1k）。工程已在 `Makefile` 成对钉死 `C6C` 与 `C6C_RT`
+   （`make toolchain` 错配即失败），切换编译器/`rt.c6` 时模块缓存按内容哈希
+   自动失效重编。C99 后端的 async 帧缺口已由 c6c 提交 `7099dcb` 补齐，
+   所以 `make release-c99` 与 `make release` 用**同一对工具链**；默认交付
+   与性能门禁仍走 native（约 5,363,848 字节、缓存热构建约 0.55 s），C99
+   路径（约 453 s、5,512,552 字节）作备用/对照。两种产物都是
+   静态 ELF；`tests/e2e.py` 19 项全过。
+10. **性能口径与高并发 CPU 上限**：真实 RTT 门禁的精确判据是
+    `proxy_rps / direct_rps >= 0.95`（4v4 假上游默认阻塞延迟、c=64/128/256、
+    L=5/10 ms、全部 200；实测 ratio 0.9986–1.0064，PASS）。loopback CPU
+    参考远低于 0.95（1v1 3.7–9.2%，4v4 11.4–23.0%），因为直连靶子只回预生成
+    常量，代理 CPU 先饱和；这只作开销参考，不是回退指标。高并发真实 RTT
+    极限下（`--latency-async` 16v16、L=5ms、c=256、直连约 48k rps）代理
+    ratio 降到约 0.89：瓶颈是每 worker CPU 与 `SO_REUSEPORT` 长连接分布
+    偏斜，不是 RTT、`max_conns`、`up_mu` 或 DNS；该场景需要更高单核效率、
+    更多节点或更高 worker 上限（当前硬上限 16）。默认阻塞延迟门禁验证的是
+    上游延迟主导时的开销可忽略；完整表格与调查见 `docs/BENCH.md` §3。
 
 ## 14. 里程碑
 

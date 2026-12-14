@@ -136,10 +136,49 @@ link-audit:
 e2e: debug
 	$(PYTHON) tests/e2e.py --bin $(OUT)
 
-## bench：M10 才有基准，现在显式失败，别让 CI 误以为有性能门禁
-bench:
-	@echo "bench: M0 没有基准（M10 才做，见 TODO.md）；先 make e2e"
-	@exit 1
+## bench：走 bench/run_bench.sh 真实基准；默认 --spawn-fake --direct-only 自测直连，
+## 传 BENCH_TARGET（网关侧先起 airouter）后做 ratio>=0.95 的真实 RTT 门禁。
+## 常用覆盖：BENCH_DIRECT/BENCH_TARGET/BENCH_KEY/BENCH_C/BENCH_DURATION/BENCH_ROUNDS/
+## BENCH_SPAWN_FAKE/BENCH_SPAWN_WORKERS/BENCH_SPAWN_LATENCY_MS/BENCH_SPAWN_PORT。
+BENCH_DIRECT ?=
+BENCH_TARGET ?=
+BENCH_KEY ?=
+BENCH_C ?= 64
+BENCH_DURATION ?= 3s
+BENCH_ROUNDS ?= 3
+BENCH_SPAWN_FAKE ?=
+BENCH_SPAWN_PORT ?= 8899
+BENCH_SPAWN_WORKERS ?= 1
+BENCH_SPAWN_LATENCY_MS ?= 0
+BENCH_NO_HEALTHZ ?=
+bench: toolchain
+	@set -eu; \
+	args=""; \
+	need_fake=0; \
+	if [ -n "$(BENCH_SPAWN_FAKE)" ]; then need_fake=1; fi; \
+	if [ -z "$(BENCH_DIRECT)" ] && [ -z "$(BENCH_TARGET)" ]; then need_fake=1; fi; \
+	if [ "$$need_fake" -eq 1 ]; then \
+		if [ ! -x build/fake_upstream ]; then \
+			echo "bench: 编译 build/fake_upstream（c6c）"; \
+			mkdir -p build; \
+			$(C6C) -o build/fake_upstream bench/fake_upstream.c6; \
+		fi; \
+		args="$$args --spawn-fake=$$(pwd)/build/fake_upstream"; \
+		args="$$args --spawn-port $(BENCH_SPAWN_PORT)"; \
+		args="$$args --spawn-workers $(BENCH_SPAWN_WORKERS)"; \
+		args="$$args --spawn-latency-ms $(BENCH_SPAWN_LATENCY_MS)"; \
+	fi; \
+	if [ -n "$(BENCH_DIRECT)" ]; then args="$$args --direct $(BENCH_DIRECT)"; fi; \
+	if [ -n "$(BENCH_TARGET)" ]; then \
+		args="$$args --target $(BENCH_TARGET)"; \
+		if [ -n "$(BENCH_KEY)" ]; then args="$$args --key $(BENCH_KEY)"; fi; \
+		if [ -n "$(BENCH_NO_HEALTHZ)" ]; then args="$$args --no-healthz"; fi; \
+	else \
+		args="$$args --direct-only"; \
+	fi; \
+	args="$$args --c $(BENCH_C) --duration $(BENCH_DURATION) --rounds $(BENCH_ROUNDS)"; \
+	echo "bench: bench/run_bench.sh$$args"; \
+	bash bench/run_bench.sh $$args
 
 ## package：按 c6c.yaml 的 pkg_* 打 tgz（destdir=pkg, prefix=/usr）
 package:
