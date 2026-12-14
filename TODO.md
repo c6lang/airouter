@@ -1,0 +1,198 @@
+# TODO — airouter
+
+> 一个任务一个提交；验收不过不算完成。详细设计见 [docs/DESIGN.md](docs/DESIGN.md)，
+> 编码规范见 [AGENTS.md](AGENTS.md)。
+>
+> 派工标记：`[sub-NNN]` = 已派给 worker；无标记 = 尚未派工。
+> 状态：`[ ]` 未开始 · `[~]` 进行中 · `[x]` 完成（有证据）
+
+## 0. 仓库与规范（阻塞项）
+
+- [x] `git init` + 目录骨架（`src/air`、`docs`、`tests`、`bench`、`scripts`）
+- [x] `AGENTS.md`：C6 编码规范（语言特性优先表 + 本仓硬约束 + 门禁）
+- [x] `docs/DESIGN.md`：详细设计（需求映射、架构、数据模型、冻结接口、性能/集群）
+- [x] `TODO.md`：本文件
+- [ ] 首次提交（规范 + 设计文档）
+
+## 1. M0 — 骨架与双后端构建（阻塞后续）
+
+- [ ] `Makefile`：`debug`（c6c x86 后端，`-g -O1`）、`release`（c6c c99 后端 +
+  `gcc -O2 -static -pthread`）、`test`、`lint`、`link-audit`、`e2e`、`bench`、
+  `install`、`clean`
+- [ ] `c6c.yaml`（工程管理清单）+ `errbase.def`（模块错误号段 0x6100+）
+- [ ] `scripts/lint.py`：文件 ≤1200 行、函数 ≤80 行、行宽 ≤88、禁 tab、禁 `__asm__`
+- [ ] `src/main.c6` + `src/air/*.c6` 全部模块的**可编译桩**（签名 = 设计文档 §5）
+- [ ] `src/air/app.c6` 最小可用连接循环 + 路由 switch（调桩 handler）
+- [ ] `make debug` 产出静态 ELF；`make release` 产出静态 ELF（无 NEEDED/INTERP）
+- [ ] `./build/airouter-debug --version` / `--help` 可用
+- [ ] 首个 `test "..."` 块通过，`make test` 绿
+
+**验收**：`make debug && make release && make test && make link-audit` 全绿；
+`file build/airouter` 含 `statically linked`。
+
+## 2. M1 — 基础层（base/util/cfg）
+
+- [ ] `air.base`：Role/IdentKind/Error/Identity、时钟、随机
+- [ ] `air.util`：`Buf`、字符串比较/查找/切分、十六进制、`strmap`、
+  JSON 快扫（顶层 `"model"`/`"stream"`）、`json_escape_into`、日志
+- [ ] `air.cfg`：env + argv（`--listen/--workers/--store/--redis/--node-id/
+  --admin-email/--admin-password/--log-level/--version/--help`）
+- [ ] 单测：Buf 增长/溢出、strmap 碰撞与缺失、JSON 快扫（转义、嵌套、缺失）、
+  cfg 默认值与非法值
+- [ ] `scripts/lint.py` 覆盖新文件
+
+**验收**：`c6c -test src/air/util.c6 src/air/cfg.c6 src/air/base.c6` 全 PASS。
+
+## 3. M2 — 状态与存储（state/state_json/store/store_redis）
+
+- [ ] `air.state_json`：State 编解码（严格校验 role/email/hex/base_url/绑定
+  引用存在）、Arena 分配、未知字段容忍
+- [ ] `air.state`：不可变快照 + 引用计数、`state_boot`（空库引导超管+随机
+  JWT 密钥）、`state_reload`（版本比较）、`state_mutable`/`state_commit`（CAS）、
+  查找函数（strmap）
+- [ ] `air.store`：`interface Store` + FileStore（原子写 + flock + 版本比对 +
+  `files/` 子目录）
+- [ ] `air.store_redis`：最小 RESP 客户端（AUTH/SELECT/GET/SET/DEL/EXPIRE/
+  INCRBY/SET NX PX）+ RedisStore
+- [ ] `air.cfg` 补 store 相关字段解析
+- [ ] 单测：编解码往返、坏文档拒绝、CAS 冲突、并发引导只成功一次、
+  文件原子性（写一半不留残档）、Redis 用假服务端（python3 或 c6）
+- [ ] `--check` 子命令：加载配置与 State 并打印摘要（不监听）
+
+**验收**：`make test` 绿；`--check` 对临时 State 文件往返一致；两进程同时
+引导共享文件，只有一个成功。
+
+## 4. M3 — 鉴权（auth）
+
+- [ ] `auth_md5_hex` / `auth_password_ok`（常数时间、全局 alt 回退）
+- [ ] JWT 签发（HS256、claims 齐全）+ 校验（签名/exp/iss/用户存在/角色以
+  State 为准）
+- [ ] API key：生成、前缀+sha256 记录、常数时间校验、过期/禁用
+- [ ] `auth_identify`（Bearer 分支：JWT / sk-air key / 无）、`auth_allow`
+- [ ] 每 worker 令牌缓存（4096 直接映射，State 版本变化即失效）
+- [ ] `h_login`：`POST /auth/login`，统一错误文案，登录限速/退避
+- [ ] 单测：MD5 已知向量、错口令、篡改/过期/换密钥的 JWT、key 过期、
+  缓存命中与失效、限速
+
+**验收**：`c6c -test src/air/auth.c6` 全 PASS；e2e：admin 建号 → 登录拿
+JWT → 用 JWT 调 `/v1/models` 200，改一个字节 → 401。
+
+## 5. M4 — 注册表与路由（reg）
+
+- [ ] `reg_resolve`（未知模型 -1）、`reg_available`
+- [ ] `reg_pick`：优先级档 + 档内权重随机（确定性哈希）、attempt 跳过已试、
+  成本上限剔除、健康剔除
+- [ ] 健康表：按 provider id 哈希定位、连续失败熔断/半开/指数退避、
+  跨 State 重载保持
+- [ ] 单测：权重分布（10 万次抽样比例误差 <2%）、优先级顺序、全部 OPEN
+  时返回无候选、成本超限剔除、同 provider 多模型互不影响
+
+**验收**：`c6c -test src/air/reg.c6` 全 PASS。
+
+## 6. M5 — HTTP 数据面（http）
+
+- [ ] 零分配请求解析：请求行/头（大小写不敏感）/Content-Length/
+  `Transfer-Encoding: chunked` 请求体解码/`Expect: 100-continue`/
+  keep-alive/pipelining 余量
+- [ ] 上限：头 16 KiB、体 `max_request_bytes`、头字段 64 个 → 400/413/431
+- [ ] 响应写出：定长、chunked、流式（begin/write/end）、错误 JSON 形状
+- [ ] `hc_want_stream`/`hc_model` 顶层快扫（不做全量 JSON）
+- [ ] 单测：正常/分片读/超长头/坏请求行/chunked 请求/半关闭/keep-alive
+  两连发/16 KiB 边界；用 `pipe()` 做 fd 级测试
+- [ ] `http_status_text` 覆盖常用码
+
+**验收**：`c6c -test src/air/http.c6` 全 PASS；本地回环用 `curl` 打到桩
+handler 能拿到正确状态与 body。
+
+## 7. M6 — 上游与异步 TLS（up/tlsa）
+
+- [ ] 连接池：每 worker 每 provider 桶、空闲复用、上限、空闲超时回收、
+  `Connection: close` 不回收
+- [ ] 异步 TLS 1.3：ClientHello（ChaCha20 only）→ ServerHello → 密钥调度 →
+  Certificate（结构校验 + 可选 pin）→ Finished 验证 → 应用密钥；
+  复用 `std.net.quictls`/`tlsrec`/`x25519`/`tlskdf`
+- [ ] 请求编码：方法/路径/Host/头（去 hop-by-hop）/Content-Length/body
+- [ ] 响应头解析：状态码、`Transfer-Encoding`、`Content-Length`、keep-alive
+- [ ] `up_read_some`：TLS 记录解密 + 明文块返回；EOF/错误分类
+- [ ] 超时接入 `air.timer`（首字节/总超时）
+- [ ] 单测：明文回环往返、chunked/定长/EOF 三种 framing、池复用命中、
+  连接失败分类；TLS 用 `openssl s_server -tls1_3 -ciphersuites
+  TLS_CHACHA20_POLY1305_SHA256` 实测
+- [ ] 文档：TLS 限制与 pin 用法写进 `docs/DESIGN.md` §13 已列
+
+**验收**：`c6c -test src/air/up.c6` 全 PASS；对 `s_server` 完成一次
+真实 TLS 请求并打印响应头。
+
+## 8. M7 — OpenAI 兼容层（openai）
+
+- [ ] `/v1/models`：只列本用户可用模型（enabled + 有健康绑定）
+- [ ] `/v1/chat/completions` 与 `/v1/responses`：鉴权 → 限流/配额 →
+  选路 → 上游 → 透传
+- [ ] model 名重写（同名不复制；不同名时前缀+后缀拼接）
+- [ ] 非流式：定长转发；流式：SSE/chunked 字节透传 + 首字节立刻 flush
+- [ ] 错误映射：上游 4xx/5xx 透传（保留 body 与 `Retry-After`）；网关错误
+  用 OpenAI 形状；未知模型 404；无候选 503；超限 429
+- [ ] 故障转移：连接失败/429/5xx 换供应商，最多 `max_attempts`
+- [ ] 计量：请求数、字节、`usage` token、耗时、状态码（原子累加）
+- [ ] 单测：model 重写（含转义/同长/不同长）、错误映射表、流式分块边界
+
+**验收**：e2e 假上游：非流式 chat 与 responses 各 1 次、流式 SSE 3 个 chunk
+逐块到达（curl -N 时间戳）、未知模型 404、上游 500 触发转移到第二家。
+
+## 9. M8 — MCP 与管理员（admin/mcp）
+
+- [ ] `air.admin`：用户/密钥/供应商/模型/绑定/限额变更（唯一写路径）+ 审计
+  环形日志 + CAS 冲突重试一次
+- [ ] `air.mcp`：JSON-RPC 2.0、`initialize`/`tools/list`/`tools/call`/`ping`/
+  `notifications/*`；Streamable HTTP（`application/json`，`Mcp-Session-Id` 容忍）
+- [ ] 用户面工具（`/mcp`）：`user.me`、`user.models`、`user.usage`、
+  `user.key.list/create/revoke`
+- [ ] 超管面工具（`/admin/mcp`）：`admin.user.*`、`admin.key.*`、
+  `admin.provider.*`、`admin.model.*`、`admin.bind/unbind`、`admin.usage.list`、
+  `admin.stats`、`admin.cluster.nodes`、`admin.audit.list`
+- [ ] 授权矩阵（设计 §7.4）：admin 不能改供应商/模型
+- [ ] 参数校验：email 格式、role 白名单、权重/优先级范围、base_url 必须
+  http(s)、provider 引用必须存在
+- [ ] 单测：JSON-RPC 错误码、未知工具、权限拒绝、参数缺失、创建后能登录
+  （与 auth 联调）、审计条数
+
+**验收**：curl 打 `/admin/mcp`：initialize → tools/list（≥12 个工具）→
+`admin.user.create` → 新用户 `/auth/login` 成功 → 新用户 `/mcp`
+`user.me` 返回自己 → 越权调超管工具被拒。
+
+## 10. M9 — 运行时与集群（cluster/app/timer）
+
+- [ ] `air.timer`：deadline 小顶堆 + reaper 线程（100ms 扫描，到点
+  `shutdown`），`tmr_arm` 无锁/短锁
+- [ ] `air.cluster`：N 个 worker 线程（`SO_REUSEPORT`）、state poller、
+  usage flusher、心跳、SIGTERM/SIGHUP 处理、排空
+- [ ] `air.app`：连接循环（keep-alive、pipelining、超时、在飞计数）、
+  路由 switch、404、`Expect` 处理
+- [ ] 运维端点：`/healthz`、`/readyz`（排空即 503）、`/metrics`、`/version`
+- [ ] 多 worker 下无共享态竞争（`-race` 等价：逻辑评审 + 高压跑 1 小时）
+- [ ] 双进程共享文件 Store 集群：A 建号 → B 登录成功；A SIGTERM 排空
+
+**验收**：`wrk` 压 30s 无崩溃、无 fd 泄漏（`/proc/<pid>/fd` 稳定）、
+`/metrics` 数值单调；双进程集群用例通过。
+
+## 11. M10 — 端到端、性能门禁、文档
+
+- [ ] `tests/e2e.py`：假上游（明文）+ 真二进制 + curl，覆盖设计 §6/§7/§8
+  全部验收点；一条命令跑完，失败打印响应
+- [ ] `bench/fakeup.c6`：4 worker 假上游（JSON + SSE）
+- [ ] `scripts/bench_gate.sh`：直连 vs 代理 3 轮中位数，断言 ≥95%
+- [ ] `docs/BENCH.md`：机器、commit、数字、p99、CPU/RSS、口径
+- [ ] `docs/API.md`（数据面 + 登录）、`docs/MCP.md`（工具表）、
+  `docs/CONFIG.md`（全参数）、`docs/DEPLOY.md`（systemd/k8s/ingress）
+- [ ] `README.md`：5 分钟跑通（构建 → 引导 → 建号 → 调通 → MCP）
+
+**验收**：`make e2e && make bench` 全绿，`docs/BENCH.md` 有本次数字；
+`rps_proxy/rps_direct ≥ 0.95`。
+
+## 12. 已知未做（记录，不在本期验收内）
+
+- 入站 TLS 在进程内终止（需 Ed25519/ECDSA 签名）
+- 上游证书签名验证（需 RSA/ECDSA 验签；用 pin 缓解）
+- 严格全局限流（需 Redis INCR 热路径）
+- HTTP/2 入站、WebSocket、请求内容录制、计费结算
+- 管理面 Web UI（按需求只用 MCP）
