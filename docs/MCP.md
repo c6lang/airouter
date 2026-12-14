@@ -1,6 +1,10 @@
 # MCP 控制面（唯一管理接口，查询式工具）
 
-> 对外**只有** MCP：没有 REST 管理端点、没有 Web UI。
+> 对外**只有** MCP 作为管理协议：没有 REST 管理端点。内置 Web 控制台
+> （`GET /ui/`，见 [WEB.md](WEB.md)）只是现有 MCP（`/mcp`、`/admin/mcp`）与
+> 数据面的浏览器客户端，不新增 REST 管理端点；权限、审计与错误语义与 MCP
+> 完全一致。
+>
 > `tools/list` 只暴露 **4 个稳定的元工具**；所有管理能力是**操作注册表**
 > （operations）里的数据行，用「先 list、再 describe、最后 call」渐进披露。
 > 这样以后加 API 不会膨胀工具定义（agent 的 context 与 `tools/list` 体积恒定）。
@@ -9,6 +13,9 @@
 |---|---|---|---|
 | `POST /mcp` | 用户 | `Bearer <JWT>` 或 `Bearer sk-air-*` | `user.*` 自助操作 |
 | `POST /admin/mcp` | 管理员 / 超管 | 同上，要求 `role>=admin` | 管理操作（按角色过滤） |
+
+浏览器 Web 控制台（`/ui/`）是上述两个入口的客户端：它不新增接口，只按当前
+登录身份调用 `/mcp` 或 `/admin/mcp`。
 
 ## 1. 传输与协议
 
@@ -235,6 +242,8 @@ MCP tools/call              '"params":{"name":"api.call","arguments":{"op":"admi
   `admin.audit.list` 可读；`api_key` 一律脱敏。
 
 **本版未实现（返回 `UNSUP` 或按文档缺省处理，调用方需知）**：
+
+Web 控制台对这些操作显示未实现提示（`UNSUP`），不伪造数据。
 
 | 项 | 说明 |
 |---|---|

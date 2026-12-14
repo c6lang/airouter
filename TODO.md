@@ -242,7 +242,8 @@ handler 能拿到正确状态与 body。
 - 上游证书签名验证（需 RSA/ECDSA 验签；用 pin 缓解）
 - 严格全局限流（需 Redis INCR 热路径）
 - HTTP/2 入站、WebSocket、请求内容录制、计费结算
-- 管理面 Web UI（按需求只用 MCP）
+- [x] 管理面 Web UI（按需求只用 MCP）——**已完成**（内置 Web 控制台，见 §21；
+  仍不新增 REST 管理端点，只是 MCP 与数据面的浏览器客户端）
 
 ## 13. 派工看板（[sub-NNN] = 已派出的 worker）
 
@@ -483,6 +484,9 @@ sub-047+sub-045）；**在飞** admin(M8a) / 多 worker(sub-038+048) / up_http(s
 
 ## 20. 2026-12-15 最终交付状态（v0.1.0）
 
+> 增量更新（2026-12-15 第六轮）：内置 Web 控制台（`/ui/`）已落地，见 §21；
+> 以下 v0.1.0 既有验收记录保留。
+
 **验收全绿**（master `ada1226` 后）：
 
 - `make toolchain` → `TOOLCHAIN: ok c6c 0.7.0 + rt v2 (epoll)`；
@@ -513,3 +517,28 @@ sub-047+sub-045）；**在飞** admin(M8a) / 多 worker(sub-038+048) / up_http(s
   admin.stats/usage/cluster.nodes/probe/state.reload / user.models/usage / 审计持久化 /
   provider delete force / usage 快照落盘）。
 - 会话重启切官方供应商：`source ~/ds.conf && exec dsh`（本会话仍走 opencode 中转）。
+
+## 21. 2026-12-15 第六轮（Web 控制台）
+
+- **内置 Web 控制台已实现**（设计/契约见 [docs/WEB.md](docs/WEB.md)）：
+  - 入口 `GET /`、`/ui`、`/ui/` → 同一份 `index.html`；静态资源 `/ui/css/*`、
+    `/ui/js/*`、`/ui/vendor/*`（17 项，Bootstrap 5.3.3 vendored，无 CDN）；
+  - 后端只新增静态资源路由与启动期解压（`air.web` + 生成物 `air.web_assets` /
+    `air.web_asset_{boot,core,views}`），**不新增 REST 管理端点**：控制台是
+    现有 MCP（`/mcp`、`/admin/mcp`）与数据面（`/auth/login`、`/v1/*`、探针）的
+    浏览器客户端，权限/审计/错误语义与 MCP 一致；
+  - 科技风深色主题；覆盖登录、总览、Playground（chat / responses / 流式）、
+    模型、Key、用量、管理（用户、Key、供应商、模型与绑定、限额、审计、观测）、
+    MCP 操作浏览器与运维页（healthz / readyz / version / metrics）；
+  - 后端 7 个 `A_NONE` 操作（`admin.stats` / `admin.usage.list` /
+    `admin.cluster.nodes` / `admin.provider.probe` / `admin.state.reload` /
+    `user.models` / `user.usage`）仍返回 `UNSUP`，UI 显式展示未实现提示，
+    不伪造数据；`user.models` 在 UNSUP 时回退 `GET /v1/models`；
+  - 资源管线：`web/` 源文件 → `scripts/gen_web_assets.py`（gzip -9 + base64，
+    `--check` 只比对）→ 提交生成物；`make debug` / `make release` 自动生成/
+    校验，`make test` 先跑 `make web-assets-check`；
+  - 测试与验收（以实际运行结果为准）：`make lint`、`make check`、`make test`
+    （`air.web` ≥3 个 test 块 + `app` 路由/方法门测试）、`make debug`、
+    `make release`、`make web-assets-check`、`make e2e`（新增 `web-ui` 用例，
+    e2e 共 20 项）；可选浏览器冒烟：headless Chromium 打开 `/ui/` 确认登录页
+    渲染且无 JS 致命错误。

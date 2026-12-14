@@ -1,7 +1,7 @@
 # airouter 详细设计
 
 > 状态：现行 · 语言：C6（c6c 0.7.0 + 运行时 v2） · 部署：单文件静态 ELF（默认 native 后端；`make release-c99` 为同工具链备用/对照）
-> 相关：[AGENTS.md](../AGENTS.md) · [TODO.md](../TODO.md) · [MCP 工具表](MCP.md)
+> 相关：[AGENTS.md](../AGENTS.md) · [TODO.md](../TODO.md) · [MCP 工具表](MCP.md) · [Web 控制台](WEB.md)
 
 ## 1. 目标与非目标
 
@@ -11,7 +11,7 @@
 |---|---|---|
 | R1 | 兼容 OpenAI 的 chat / responses **HTTPS 转发** | 数据面 `/v1/chat/completions`、`/v1/responses`；上游用异步 TLS 1.3 客户端 |
 | R2 | 模型:供应商**多对多** | `models[].bindings[]`，一个模型挂 N 家，一家挂 N 个模型 |
-| R3 | 对外**只用 MCP 接口**（管理面） | `POST /mcp`（用户面）、`POST /admin/mcp`（超管面）；无 REST 管理端点 |
+| R3 | 对外**只用 MCP 接口**（管理面） | `POST /mcp`（用户面）、`POST /admin/mcp`（超管面）；无 REST 管理端点。内置 Web 控制台（`/ui/`，见 [WEB.md](WEB.md)）只是 MCP 与数据面的浏览器客户端，静态资源内嵌，不新增管理 REST |
 | R4 | 分**超级管理员**接口 | 独立路径 + 独立 scope 校验；超管工具只挂 `/admin/mcp` |
 | R5 | 多用户 | users/keys 存 State，按 email 唯一；每用户配额、RPS、并发 |
 | R6 | 高并发，**≥ 直连 95%** | 每 worker 一个 async 事件循环 + SO_REUSEPORT；热路径零分配；上游 keep-alive 池；见 §9 |
@@ -28,7 +28,9 @@
 - 不做计费结算/支付，只做用量计量与配额执行；
 - 不做供应商插件子进程（上游就是 HTTPS 端点）；
 - 不做请求内容录制（只留计数与可选审计）；
-- 不做进程内 TLS 入站（见 §13 限制，TLS 在 LB/Ingress 终止）。
+- 不做进程内 TLS 入站（见 §13 限制，TLS 在 LB/Ingress 终止）；
+- 不新增 REST 管理端点：内置 Web 控制台（`/ui/`）只作为 MCP 与数据面的
+  浏览器客户端（见 [WEB.md](WEB.md)）。
 
 ## 2. 事实基线（C6 0.7.0 + 运行时 v2，都已在源码/文档核对）
 
@@ -519,6 +521,24 @@ int  app_run(Cfg *cfg);            /* main 唯一入口 */
 async int app_serve_conn(void *arg);
 ```
 
+### 5.14 `air.web` / `air.web_assets`
+
+```c
+/* air.web（src/air/web.c6，错误槽 0x6115）：/、/ui、/ui/* 静态资源路由 */
+int  web_init(void);                 /* 启动期解压内嵌资源到只读内存；失败 UI 回 503 */
+async int h_web(void *conn);         /* GET-only；未知/越界 404；POST → 405 */
+
+/* air.web_assets（src/air/web_assets.c6，错误槽 0x6116，生成物）
+   web_assets_load(id, &buf, &len)：启动期 base64 + gzip 解压，malloc 只在启动期 */
+```
+
+- 生成物 `src/air/web_assets.c6`、`src/air/web_asset_{boot,core,views}.c6`
+  由 `scripts/gen_web_assets.py` 从 `web/` 生成，**禁止手改**；改前端后跑
+  `make web-assets`（`--check` 对应 `make web-assets-check`）；
+- `air.app` 新增 `APP_RT_WEB` 路由：`/`、`/ui`、`/ui/*` 为 GET-only，
+  排空期间仍可访问；不新增 REST 管理端点，前端只调用现有 MCP 与数据面
+  （详见 [WEB.md](WEB.md)）。
+
 ## 6. 请求生命周期
 
 ### 6.1 数据面（流式 chat）
@@ -900,7 +920,7 @@ K8s：Deployment（3+ 副本，`/readyz` 探针）、Service、Ingress 终止 TL
    所以 `make release-c99` 与 `make release` 用**同一对工具链**；默认交付
    与性能门禁仍走 native（约 5,363,848 字节、缓存热构建约 0.55 s），C99
    路径（约 454 s、5,512,664 字节）作备用/对照。两种产物都是
-   静态 ELF；`tests/e2e.py` 19 项全过。
+   静态 ELF；`tests/e2e.py` 共 20 项用例（含 Web 控制台 `web-ui`）。
 10. **性能口径与高并发 CPU 上限**：真实 RTT 门禁的精确判据是
     `proxy_rps / direct_rps >= 0.95`（4v4 假上游默认阻塞延迟、c=64/128/256、
     L=5/10 ms、全部 200；实测 ratio 0.9986–1.0064，PASS）。loopback CPU
@@ -911,6 +931,11 @@ K8s：Deployment（3+ 副本，`/readyz` 探针）、Service、Ingress 终止 TL
     偏斜，不是 RTT、`max_conns`、`up_mu` 或 DNS；该场景需要更高单核效率、
     更多节点或更高 worker 上限（当前硬上限 16）。默认阻塞延迟门禁验证的是
     上游延迟主导时的开销可忽略；完整表格与调查见 `docs/BENCH.md` §3。
+11. **Web 控制台无前端构建链**：前端是手写原生 JS + 内嵌 Bootstrap 5.3.3，
+    改 `web/` 后必须运行 `make web-assets` 重新生成 `src/air/web_asset_*.c6`
+    与 `src/air/web_assets.c6`（生成物提交，禁止手改）；后端 7 个 `A_NONE`
+    操作仍返回 `UNSUP`，UI 中显示 `UNSUP`/未实现提示，不伪造数据。控制台不
+    新增管理 REST 端点，权限/审计/错误语义与 MCP 一致（见 [WEB.md](WEB.md)）。
 
 ## 14. 里程碑
 
