@@ -934,7 +934,7 @@ test "JWT 篡改：签名/payload/alg=none/截断全部拒绝" {
     d1 = air.util.str_find_from(t, S("."), 0);
     d2 = air.util.str_find_from(t, S("."), d1 + 1);
     memcpy(bad, t.data, (usize)t.len);
-    bad[t.len - 1] = (bad[t.len - 1] == 'A') ? 'B' : 'A';
+    bad[d2 + 4] = (bad[d2 + 4] == 'A') ? 'B' : 'A';
     AUTH_CHK(auth_verify_jwt(&st, (StrS){ bad, t.len }, &id) == 0, 2, "改签名");
     memcpy(bad, t.data, (usize)t.len);
     bad[d1 + 2] = (bad[d1 + 2] == 'A') ? 'B' : 'A';
