@@ -191,12 +191,14 @@ static void tmr_warn_full(int evfd, i64 evd, int fd, int dropped_new)
 /* 按 cap 分配固定表 + 初始化锁。1 = 表可用，0 = 参数非法 / 分配失败 / 表里
  * 还有条目不能换容量。
  *
+ * 换容量的语义：**表空即可换**（配置重载/停机重启会走这条路），表非空且
+ * cap 不同一律返回 0 且不动现有表；容量相同则幂等成功，即使表里有条目。
+ * 没有「只能设一次」的限制，也不释放正在被 worker 索引的表。
+ *
  * **只能在启动/停机路径调用**（main 在 arm 之前、shutdown 之后），不与
  * tmr_arm 并发：这里为了能换表而不持锁，靠的就是「此刻没有 worker 在写表」
  * 这个前置条件。表里还有条目时宁可返回 0 也不换表 —— 换表就得在锁里释放
- * 一块正在被 worker 索引的内存，那是 UAF。
- *
- * 容量相同直接成功（幂等）：表可能已经是 live 的，重复 init 绝不清表。 */
+ * 一块正在被 worker 索引的内存，那是 UAF。 */
 int tmr_init_cap(int cap)
 {
     TmrSlot *tab = 0;
@@ -461,12 +463,80 @@ int tmr_count(void)
     return n;
 }
 
-/* ---- 测试 ---- */
+/* ---- 测试入口 ----
+ *
+ * 为什么这些函数必须是**非 static** 的公开符号：项目级 `c6c test` 把每个
+ * 源文件当一个 TU 处理，import air.timer 的 TU（cluster / main）会各自内联
+ * 一份 timer.c6；全局函数（tmr_arm / tmr_init / tmr_count / ...）最终都落到
+ * 最后一份内联副本，而 test 块里直接读 `tmr_tab` / `tmr_n` / `tmr_cap`
+ * 拿到的是 timer.c6 自己那个 TU 的 static 副本——两边不是同一张表。
+ * 所以 test 块只许走下面这些非 static 入口，和 tmr_arm 等看到同一份状态。
+ *
+ * 这些入口**只给 test 块用**，生产路径不调用。
+ */
 
-/* 测试用：fd 在不在表里（单线程断言，不持锁；生产代码不许这么用）。 */
-static int tmr_has(int fd)
+/* 重置成 tmr_init() 刚返回的初态：空表、4096 槽、计数归零、未起收割线程。
+ * 加了它是因为 test 块共享同一进程的全局表：前一块 arm 的 fd / 改过的容量
+ * 不能漏给下一块。本模块没有独立的 inited 布尔，tmr_tab 非空即已初始化；
+ * reset 保留已分配的锁并在空表上把容量重设回 TMR_SLOTS。 */
+void tmr_test_reset(void)
 {
-    return tmr_find(fd) >= 0;
+    tmr_shutdown();         /* 停线程 + 清空表/计数；表未建时为空操作 */
+    pthread_mutex_lock(&tmr_mu);
+    tmr_n = 0;
+    tmr_rej = 0;
+    tmr_warned = 0;
+    tmr_stop = 0;           /* 清掉 shutdown 置的退出标志 */
+    tmr_started = 0;
+    pthread_mutex_unlock(&tmr_mu);
+    tmr_init();             /* 空表重设回 TMR_SLOTS（容量已是 4096 时幂等） */
+}
+
+/* 测试用：fd 在不在表里。走非 static 入口，避免多 TU 下读到别的副本。 */
+int tmr_test_has(int fd)
+{
+    int found = 0;
+
+    pthread_mutex_lock(&tmr_mu);
+    found = tmr_find(fd) >= 0;
+    pthread_mutex_unlock(&tmr_mu);
+    return found;
+}
+
+/* 测试用：表当前容量 / 表是否已初始化（tmr_tab 非空）。 */
+int tmr_test_cap(void)
+{
+    return tmr_cap;
+}
+
+int tmr_test_ready(void)
+{
+    return tmr_tab != 0;
+}
+
+/* 测试用：槽 0 的 fd（表空返回 -1）与指定 fd 的 deadline（不在表返回 -1）。 */
+int tmr_test_first_fd(void)
+{
+    int fd = -1;
+
+    pthread_mutex_lock(&tmr_mu);
+    if (tmr_n > 0)
+        fd = tmr_tab[0].fd;
+    pthread_mutex_unlock(&tmr_mu);
+    return fd;
+}
+
+i64 tmr_test_deadline(int fd)
+{
+    int i = 0;
+    i64 d = -1;
+
+    pthread_mutex_lock(&tmr_mu);
+    i = tmr_find(fd);
+    if (i >= 0)
+        d = tmr_tab[i].deadline_ms;
+    pthread_mutex_unlock(&tmr_mu);
+    return d;
 }
 
 /* 测试用：一对连好的 AF_UNIX socket。1 = 成功。 */
@@ -492,8 +562,7 @@ static void tmr_test_rtimeout(int fd)
 }
 
 test "init 幂等；arm 三个 fd 计数为三；取消成对且不存在的也算成功" {
-    tmr_init();
-    tmr_shutdown();
+    tmr_test_reset();
     if (tmr_count() != 0)
         return err(1, "初始应为 0");
     tmr_arm(3, 5000);
@@ -502,7 +571,7 @@ test "init 幂等；arm 三个 fd 计数为三；取消成对且不存在的也�
     if (tmr_count() != 3)
         return err(2, "三个 deadline");
     tmr_arm(4, 0);
-    if (tmr_count() != 2 || tmr_has(4))
+    if (tmr_count() != 2 || tmr_test_has(4))
         return err(3, "取消一个");
     tmr_arm(4, 0);
     if (tmr_count() != 2)
@@ -516,26 +585,24 @@ test "init 幂等；arm 三个 fd 计数为三；取消成对且不存在的也�
 }
 
 test "重复 arm 同一个 fd 只更新 deadline，取最新那次" {
-    tmr_init();
-    tmr_shutdown();
+    tmr_test_reset();
     tmr_arm(7, 1111);
     if (tmr_count() != 1)
         return err(1, "应当只有一条");
     tmr_arm(7, 2222);
     if (tmr_count() != 1)
         return err(2, "更新后仍是一条");
-    if (tmr_n != 1 || tmr_tab[0].fd != 7)
+    if (tmr_test_first_fd() != 7)
         return err(3, "只该有一条 fd=7");
-    if (tmr_tab[0].deadline_ms != 2222)
+    if (tmr_test_deadline(7) != 2222)
         return err(4, "deadline 应取最新一次");
     tmr_arm(7, 333);
-    if (tmr_tab[0].deadline_ms != 333)
+    if (tmr_test_deadline(7) != 333)
         return err(5, "再更新一次也要生效");
 }
 
 test "表满：4097 条不崩，计数封顶 4096，最晚的新条目自己让位" {
-    tmr_init();
-    tmr_shutdown();
+    tmr_test_reset();
     /* rlimit -n 只有 1024，开不出 4096 个真 fd；表里只存编号，收割线程没
      * 起就不会去碰它们，所以用不存在的编号是安全的。 */
     foreach (int i = 0:4097) {
@@ -543,18 +610,17 @@ test "表满：4097 条不崩，计数封顶 4096，最晚的新条目自己让�
     }
     if (tmr_count() != 4096)
         return err(1, "计数应封顶在 4096");
-    if (!tmr_has(10000))
+    if (!tmr_test_has(10000))
         return err(2, "最早的那条不该被淘汰");
-    if (tmr_has(14096))
+    if (tmr_test_has(14096))
         return err(3, "最晚的新条目自己最晚，不该挤掉更早的");
-    if (!tmr_has(14095))
+    if (!tmr_test_has(14095))
         return err(4, "更紧迫的旧条目不该被动");
     tmr_shutdown();
 }
 
 test "表满时新条目更早：淘汰最晚的旧条目，最早的不动" {
-    tmr_init();
-    tmr_shutdown();
+    tmr_test_reset();
     foreach (int i = 0:4096) {
         tmr_arm(20000 + i, 6000000 + (i64)i);
     }
@@ -563,17 +629,17 @@ test "表满时新条目更早：淘汰最晚的旧条目，最早的不动" {
     tmr_arm(30000, 1);
     if (tmr_count() != 4096)
         return err(2, "淘汰加插入后仍是 4096");
-    if (!tmr_has(30000))
+    if (!tmr_test_has(30000))
         return err(3, "更紧迫的新条目必须进表");
-    if (tmr_has(24095))
+    if (tmr_test_has(24095))
         return err(4, "最晚的旧条目应当被淘汰");
-    if (!tmr_has(20000))
+    if (!tmr_test_has(20000))
         return err(5, "最早的旧条目不该被动");
     tmr_shutdown();
 }
 
 test "shutdown 清空表；未起线程时连调两次也不崩" {
-    tmr_init();
+    tmr_test_reset();
     tmr_arm(1, 10);
     tmr_arm(2, 20);
     tmr_shutdown();
@@ -585,8 +651,7 @@ test "shutdown 清空表；未起线程时连调两次也不崩" {
 }
 
 test "未 start 时 arm/cancel 都安全" {
-    tmr_init();
-    tmr_shutdown();
+    tmr_test_reset();
     tmr_arm(9, air.base.air_now_ms() + 5000);
     tmr_arm(9, 0);
     tmr_arm(-1, 0);
@@ -602,8 +667,7 @@ test "到点 shutdown 打断阻塞 read，耗时落在 [40,800]ms" {
     i64 dt = 0;
     int n = 0;
 
-    tmr_init();
-    tmr_shutdown();
+    tmr_test_reset();
     if (!tmr_test_pair(&a, &b))
         return err(1, "socketpair 失败");
     tmr_test_rtimeout(b);
@@ -629,8 +693,7 @@ test "arm 后立刻 cancel：这条连接不会被误杀" {
     i64 dt = 0;
     int rc = 0;
 
-    tmr_init();
-    tmr_shutdown();
+    tmr_test_reset();
     if (!tmr_test_pair(&a, &b))
         return err(1, "socketpair 失败");
     tmr_thread_start();
@@ -660,8 +723,7 @@ test "三条连接同时到期，三个 read 依次被打断" {
     int i = 0;
     int n = 0;
 
-    tmr_init();
-    tmr_shutdown();
+    tmr_test_reset();
     foreach (int k = 0:3) {
         if (!tmr_test_pair(&sp[k * 2], &sp[k * 2 + 1]))
             return err(1, "socketpair 失败");
@@ -699,8 +761,7 @@ test "deadline 已经过去：立刻收割，不用等一个周期" {
     i64 dt = 0;
     int n = 0;
 
-    tmr_init();
-    tmr_shutdown();
+    tmr_test_reset();
     if (!tmr_test_pair(&a, &b))
         return err(1, "socketpair 失败");
     tmr_test_rtimeout(b);
@@ -726,8 +787,7 @@ test "shutdown 幂等；重启后收割线程照常工作；kick 到不存在的
     i64 dt = 0;
     int n = 0;
 
-    tmr_init();
-    tmr_shutdown();
+    tmr_test_reset();
     tmr_thread_start();
     tmr_thread_start();                 /* 幂等：第二次是空操作 */
     /* 远超 rlimit -n 的编号，一定是无效 fd：故意走 kick 的 EBADF 分支 */
@@ -755,20 +815,13 @@ test "shutdown 幂等；重启后收割线程照常工作；kick 到不存在的
 
 /* ---- 运行期容量（tmr_init_cap）---- */
 
-/* 把表折腾回「4096 槽、空表」的起点：前面的测试留下什么状态都不影响下面。 */
-static void tmr_test_reset(void)
-{
-    tmr_init();
-    tmr_shutdown();
-}
-
 test "init_cap：17 槽能挂 17 条，第 18 条被拒且计入 rejected" {
     int rc = 0;
 
     tmr_test_reset();
     if (!tmr_init_cap(17))
         return err(1, "17 槽应当合法");
-    if (tmr_cap != 17)
+    if (tmr_test_cap() != 17)
         return err(2, "容量没落到 17");
     if (tmr_rejected() != 0)
         return err(3, "新表 rejected 应为 0");
@@ -782,7 +835,7 @@ test "init_cap：17 槽能挂 17 条，第 18 条被拒且计入 rejected" {
     rc = tmr_arm(50000, 9000000);
     if (rc != 0)
         return err(31, "表满且自己最晚时 arm 必须返回 0");
-    if (tmr_count() != 17 || tmr_has(50000))
+    if (tmr_count() != 17 || tmr_test_has(50000))
         return err(32, "被拒的条目不许进表");
     if (tmr_rejected() != 1)
         return err(33, "被拒次数应为 1");
@@ -800,17 +853,60 @@ test "init_cap：cap<16 拒绝，容量不变；tmr_init 仍是 4096 槽" {
         return err(1, "15 槽应当被拒");
     if (tmr_init_cap(0) != 0 || tmr_init_cap(-1) != 0)
         return err(2, "0/-1 槽应当被拒");
-    if (tmr_tab == 0 || tmr_cap != TMR_SLOTS)
+    if (!tmr_test_ready() || tmr_test_cap() != TMR_SLOTS)
         return err(3, "被拒的 init 不该动现有表");
-    if (tmr_init_cap(TMR_SLOTS_MIN) != 1 || tmr_cap != 16)
+    if (tmr_init_cap(TMR_SLOTS_MIN) != 1 || tmr_test_cap() != 16)
         return err(4, "16 是合法下限");
     /* tmr_init() 的语义保持不变：4096 槽、幂等、不清已有的条目 */
-    if (!tmr_init_cap(TMR_SLOTS) || tmr_cap != TMR_SLOTS)
+    if (!tmr_init_cap(TMR_SLOTS) || tmr_test_cap() != TMR_SLOTS)
         return err(5, "空表时可以换回 4096");
     tmr_arm(4242, 8000000);
     tmr_init();
-    if (tmr_count() != 1 || !tmr_has(4242))
+    if (tmr_count() != 1 || !tmr_test_has(4242))
         return err(6, "重复 tmr_init 不该清表");
+}
+
+test "init_cap：空表允许重设容量（配置重载路径）" {
+    tmr_test_reset();
+    if (tmr_test_cap() != TMR_SLOTS)
+        return err(1, "reset 后应为 TMR_SLOTS");
+    if (!tmr_init_cap(32) || tmr_test_cap() != 32)
+        return err(2, "空表从 4096 换到 32 应当成功");
+    foreach (int i = 0:32) {
+        if (tmr_arm(90000 + i, 8000000 + (i64)i) != 1)
+            return err(3 + i, "新容量下 32 条都该进表");
+    }
+    if (tmr_count() != 32)
+        return err(40, "应当刚好挂满 32 条");
+    foreach (int i = 0:32) {
+        tmr_arm(90000 + i, 0);
+    }
+    if (tmr_count() != 0)
+        return err(41, "解除后应为空表");
+    if (!tmr_init_cap(TMR_SLOTS) || tmr_test_cap() != TMR_SLOTS)
+        return err(42, "空表应能换回 TMR_SLOTS");
+}
+
+test "init_cap：表非空时换容量被拒且现有表不动" {
+    tmr_test_reset();
+    if (!tmr_init_cap(17) || tmr_test_cap() != 17)
+        return err(1, "先建 17 槽");
+    tmr_arm(91000, 1000);
+    tmr_arm(91001, 2000);
+    if (tmr_count() != 2)
+        return err(2, "应有两条");
+    if (tmr_init_cap(32) != 0 || tmr_init_cap(TMR_SLOTS) != 0)
+        return err(3, "非空表换到别的容量必须被拒");
+    if (tmr_test_cap() != 17)
+        return err(4, "被拒后容量不得改变");
+    if (tmr_count() != 2 || !tmr_test_has(91000) || !tmr_test_has(91001))
+        return err(5, "被拒后现有条目必须原样保留");
+    if (tmr_test_deadline(91000) != 1000
+        || tmr_test_deadline(91001) != 2000)
+        return err(6, "已有 deadline 不许被改");
+    /* 容量相同的幂等 init 仍成功且不清表（tmr_init 重复调用靠这一条） */
+    if (tmr_init_cap(17) != 1 || tmr_count() != 2)
+        return err(7, "同容量幂等 init 不该清表");
 }
 
 test "满表后 disarm 一条再 arm 能成功，被拒计数不涨" {
@@ -827,7 +923,7 @@ test "满表后 disarm 一条再 arm 能成功，被拒计数不涨" {
         return err(3, "解除应当返回成功");
     if (tmr_arm(70001, 9500001) != 1)
         return err(4, "腾出槽后应当收下");
-    if (tmr_count() != 16 || !tmr_has(70001))
+    if (tmr_count() != 16 || !tmr_test_has(70001))
         return err(5, "收下后仍是满表");
     if (tmr_rejected() != 1)
         return err(6, "成功入表不该累计被拒次数");
