@@ -46,6 +46,8 @@ struct Cfg {
     Str listen;            /* 0.0.0.0:8787 */
     int workers;           /* 0 = auto */
     int backlog;
+    int max_conns;         /* 进程级连接上限（≠ State 里 per-provider 的同名字段）*/
+    i64 nofile;            /* fd 软限目标；0 = 自动：max_conns*2+256，下限 4096 */
     int reuseport;
     Str store_kind;        /* file | redis */
     Str dir;
@@ -67,12 +69,17 @@ struct Cfg {
 
 /* ---- 边界（docs/CONFIG.md §1/§2） ---- */
 
-#define CFG_OPTS        16      /* 参数表容量，必须等于 cfg_bind 的条目数 */
+#define CFG_OPTS        18      /* 参数表容量，必须等于 cfg_bind 的条目数 */
 #define CFG_PATH_MAX    1024    /* state_file / node_id 拼接缓冲 */
 #define CFG_MSG_MAX     160     /* 带参数原文的错误消息 */
 
 #define CFG_WORKERS_MAX   16
 #define CFG_BACKLOG_MAX   65535         /* listen(2) 的 socklen 上界 */
+#define CFG_CONNS_MIN     16
+#define CFG_CONNS_MAX     1000000       /* 再高的连接数先受 fd 硬限约束 */
+#define CFG_NOFILE_MIN    1024ll        /* --nofile 非 0 时的下界 */
+#define CFG_NOFILE_MAX    4194304ll     /* 4M：Linux 的 nr_open 量级 */
+#define CFG_NOFILE_FLOOR  4096ll        /* 自动算式的结果下限 */
 #define CFG_REDIS_DB_MAX  15
 #define CFG_BODY_MIN      1024ll
 #define CFG_BODY_MAX      268435456ll   /* 256 MiB，CONFIG §2.2 上界 */
@@ -174,6 +181,12 @@ static int cfg_bind(struct CfgOpt *t, Cfg *c)
     i = cfg_opt(t, i, (char *)"backlog", (char *)"AIR_BACKLOG", CFG_INT,
                 &c->backlog, 1, CFG_BACKLOG_MAX,
                 (char *)"--backlog 需要 1..65535 的整数");
+    i = cfg_opt(t, i, (char *)"max-conns", (char *)"AIR_MAX_CONNS", CFG_INT,
+                &c->max_conns, CFG_CONNS_MIN, CFG_CONNS_MAX,
+                (char *)"--max-conns 需要 16..1000000 的整数");
+    i = cfg_opt(t, i, (char *)"nofile", (char *)"AIR_NOFILE", CFG_I64,
+                &c->nofile, 0, CFG_NOFILE_MAX,
+                (char *)"--nofile 需要 0（自动）或 1024..4194304");
     i = cfg_opt(t, i, (char *)"store", (char *)"AIR_STORE", CFG_STR,
                 &c->store_kind, 1, 0, (char *)"--store 只能是 file 或 redis");
     i = cfg_opt(t, i, (char *)"dir", (char *)"AIR_DIR", CFG_STR, &c->dir,
@@ -214,6 +227,8 @@ static void cfg_defaults(Cfg *c)
     c->listen = S("0.0.0.0:8787");
     c->workers = 0;           /* 0 = auto：cluster 取 min(cpu,8)，上限 16 */
     c->backlog = 1024;
+    c->max_conns = 10000;     /* 一条连接约 40 KiB 缓冲，默认值按「不吓人」取 */
+    c->nofile = 0;            /* 0 = 自动（cfg_nofile_want 算） */
     c->reuseport = 1;
     c->store_kind = S("file");
     c->dir = S("/var/lib/airouter");
@@ -438,11 +453,37 @@ static int cfg_listen_ok(Str s)
     return 1;
 }
 
+/* 进程该拿多少 fd：--nofile 显式给了就用它，否则按 max_conns 折算。
+ *
+ * 为什么是 max_conns*2+256：一条数据面连接同时占下游和上游两个 fd，再加
+ * 监听/日志/Store 那些常驻 fd 留 256。fd 软限只是个上限，多留不花钱；留少了
+ * 就是 accept 到 EMFILE 的死循环。
+ *
+ * 为什么有 4096 下限：max_conns 允许配到 16，16*2+256=288 会让最小的部署连
+ * 状态轮询都紧张；4096 是「再小也不该被 fd 卡住」的经验值。 */
+i64 cfg_nofile_want(Cfg *c)
+{
+    i64 want = 0;
+
+    if (!c)
+        return 0;
+    if (c->nofile > 0)
+        return c->nofile;
+    want = (i64)c->max_conns * 2 + 256;
+    if (want < CFG_NOFILE_FLOOR)
+        want = CFG_NOFILE_FLOOR;
+    return want;
+}
+
 /* 枚举型/语法型的跨字段校验。数值边界在 cfg_apply 里就查完了。 */
 static int!error cfg_check(Cfg *c)
 {
     if (!cfg_listen_ok(c->listen))
         return err(INVAL, "--listen 需要 host:port（port 1..65535）");
+    /* --nofile 的 0 = 自动，其余必须 ≥1024：三位数软限一定是写错，静默夹紧会
+     * 让人以为自己配的值生效了 */
+    if (c->nofile > 0 && c->nofile < CFG_NOFILE_MIN)
+        return err(INVAL, "--nofile 需要 0（自动）或 1024..4194304");
     if (!str_eq(c->store_kind, S("file"))
         && !str_eq(c->store_kind, S("redis")))
         return err(INVAL, "--store 只能是 file 或 redis");
@@ -577,6 +618,10 @@ void cfg_help(void)
     cfg_help_row((char *)"--workers N", (char *)"AIR_WORKERS",
                  (char *)"0 = auto（上限 16）");
     cfg_help_row((char *)"--backlog N", (char *)"AIR_BACKLOG", (char *)"1024");
+    cfg_help_row((char *)"--max-conns N", (char *)"AIR_MAX_CONNS",
+                 (char *)"10000（16..1000000）");
+    cfg_help_row((char *)"--nofile N", (char *)"AIR_NOFILE",
+                 (char *)"0 = 自动（max_conns*2+256）");
     cfg_help_row((char *)"--no-reuseport", (char *)"AIR_NO_REUSEPORT",
                  (char *)"关（默认开）");
     cfg_help_row((char *)"--store file|redis", (char *)"AIR_STORE",
@@ -610,6 +655,7 @@ void cfg_help(void)
     cfg_help_row((char *)"--help / -h", (char *)"-", (char *)"本帮助");
     printf("\nlog-level：error | warn | info | debug\n");
     printf("边界：workers 0..16、backlog 1..65535、redis-db 0..15、\n");
+    printf("      max-conns 16..1000000、nofile 0|1024..4194304、\n");
     printf("      max-request-bytes 1024..268435456、\n");
     printf("      state-poll-ms / usage-flush-ms 100..3600000\n");
 }
@@ -635,6 +681,8 @@ static void cfg_test_clear_env(void)
     cfg_test_env("AIR_LISTEN", 0);
     cfg_test_env("AIR_WORKERS", 0);
     cfg_test_env("AIR_BACKLOG", 0);
+    cfg_test_env("AIR_MAX_CONNS", 0);
+    cfg_test_env("AIR_NOFILE", 0);
     cfg_test_env("AIR_NO_REUSEPORT", 0);
     cfg_test_env("AIR_STORE", 0);
     cfg_test_env("AIR_DIR", 0);
@@ -1063,4 +1111,88 @@ test "--listen 语法：合法地址都放过，缺端口/坏端口都拒" {
         if (!str_eq(eq.listen, S("1.2.3.4:9")))
             return err(97, "等号形式的值没落进 listen");
     }
+}
+
+test "max-conns/nofile 默认值；--nofile 0 走自动算式（含 4096 下限）" {
+    Cfg c = { 0 };
+    char *argv[1] = { (char *)"airouter" };
+
+    cfg_test_clear_env();
+    if (cfg_test_parse(1, argv, &c) != 0)
+        return err(1, "空 argv 应该成功");
+    if (c.max_conns != 10000 || c.nofile != 0)
+        return err(2, "默认 max-conns=10000、nofile=0（自动）");
+    if (cfg_nofile_want(&c) != 20256ll)
+        return err(3, "自动算式应是 max_conns*2+256");
+    if (cfg_test_one((char *)"--nofile", (char *)"0") != 0)
+        return err(4, "--nofile 0 表示自动，应当合法");
+    c.max_conns = 16;       /* 最小连接数：算式结果要落到 4096 下限 */
+    if (cfg_nofile_want(&c) != 4096ll)
+        return err(5, "小配置要落到 4096 下限");
+    c.nofile = 2048;
+    if (cfg_nofile_want(&c) != 2048ll)
+        return err(6, "显式 nofile 优先于算式");
+    if (cfg_nofile_want(0) != 0)
+        return err(7, "空指针要返回 0");
+}
+
+test "max-conns/nofile：env 覆盖默认值，argv 压过 env" {
+    Cfg c = { 0 };
+    char *argv_env[1] = { (char *)"airouter" };
+    char *argv_win[] = { (char *)"airouter", (char *)"--max-conns",
+                         (char *)"2000", (char *)"--nofile",
+                         (char *)"8192", 0 };
+
+    cfg_test_clear_env();
+    cfg_test_env("AIR_MAX_CONNS", "500");
+    cfg_test_env("AIR_NOFILE", "2048");
+    if (cfg_test_parse(1, argv_env, &c) != 0) {
+        cfg_test_clear_env();
+        return err(1, "env 覆盖应该成功");
+    }
+    if (c.max_conns != 500 || c.nofile != 2048ll) {
+        cfg_test_clear_env();
+        return err(2, "env 没落到字段上");
+    }
+    if (cfg_test_parse(5, argv_win, &c) != 0) {
+        cfg_test_clear_env();
+        return err(3, "argv+env 应该成功");
+    }
+    if (c.max_conns != 2000 || c.nofile != 8192ll)
+        return err(4, "argv 应压过 env");
+    if (cfg_nofile_want(&c) != 8192ll)
+        return err(5, "显式 nofile 应当被采用");
+    cfg_test_clear_env();
+}
+
+test "max-conns 边界：16/1000000 通过，15/1000001 与非数字报错" {
+    cfg_test_clear_env();
+    if (cfg_test_one((char *)"--max-conns", (char *)"16") != 0)
+        return err(1, "16");
+    if (cfg_test_one((char *)"--max-conns", (char *)"1000000") != 0)
+        return err(2, "1000000");
+    if (cfg_test_one((char *)"--max-conns", (char *)"15") != INVAL)
+        return err(3, "15 越界必须报错，不许夹紧");
+    if (cfg_test_one((char *)"--max-conns", (char *)"1000001") != INVAL)
+        return err(4, "1000001 越界必须报错");
+    if (cfg_test_one((char *)"--max-conns", (char *)"abc") != INVAL)
+        return err(5, "非数字");
+    if (cfg_test_one((char *)"--max-conns", (char *)"") != INVAL)
+        return err(6, "空值");
+}
+
+test "nofile 边界：0/1024/4194304 通过，1023/4194305 与非数字报错" {
+    cfg_test_clear_env();
+    if (cfg_test_one((char *)"--nofile", (char *)"1024") != 0)
+        return err(1, "1024");
+    if (cfg_test_one((char *)"--nofile", (char *)"4194304") != 0)
+        return err(2, "4194304");
+    if (cfg_test_one((char *)"--nofile", (char *)"1023") != INVAL)
+        return err(3, "1023 越界必须报错，不许静默夹紧");
+    if (cfg_test_one((char *)"--nofile", (char *)"4194305") != INVAL)
+        return err(4, "4194305 越界");
+    if (cfg_test_one((char *)"--nofile", (char *)"-1") != INVAL)
+        return err(5, "负值");
+    if (cfg_test_one((char *)"--nofile", (char *)"2k") != INVAL)
+        return err(6, "非数字");
 }

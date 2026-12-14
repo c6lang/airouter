@@ -55,9 +55,18 @@ enum Error {
     EXPIRED = 10, STATE = 11
 };
 
-/* 表容量：同时挂 deadline 的连接上限。4096 × 16B = 64 KiB，tmr_init 一次
- * malloc 付清；之后 arm/cancel 只有内存操作（AGENTS §0.2-1）。 */
+/* 表容量：同时挂 deadline 的连接上限。4096 × 16B = 64 KiB，一次性 malloc
+ * 付清；之后 arm/cancel 只有内存操作（AGENTS §0.2-1）。
+ *
+ * 容量是**运行期参数**（tmr_init_cap）：一个进程能开多少条连接由 fd 软限决定，
+ * 表比连接少就有请求永远等不到超时，表比连接多只是白占几十 KiB。main 按
+ * min(max_conns, 有效fd数/2) 算出来传进来，这里的 4096 只是 tmr_init() 的
+ * 缺省值（测试和老调用点沿用）。 */
 #define TMR_SLOTS 4096
+
+/* 容量下限：再小的表和「没有超时」差不多，而且 16 是 tmr_init_cap 的合法性
+ * 门槛（cap<16 直接拒绝，让明显的算错当场暴露，而不是跑起来才发现）。 */
+#define TMR_SLOTS_MIN 16
 
 /* 一次唤醒最多摘多少条去 shutdown：到期的可能一大片，分批处理，免得收割
  * 线程的栈上放一个和表同大的数组。没摘完的下一轮接着摘。 */
@@ -77,10 +86,14 @@ struct TmrSlot {
 /* 全进程一张表 + 一把锁 + 一个条件变量。锁里只碰这张表；shutdown(fd) 一律
  * 在锁外做（内核里可能等在别的 socket 锁上，不能把所有人卡在 arm 上）。 */
 static TmrSlot *tmr_tab = 0;
+static int tmr_cap = 0;         /* 表容量（tmr_init_cap 定的，之后只读） */
 static int tmr_n = 0;           /* 已占用槽数：slot[0..n) 连续、无空洞 */
 static int tmr_stop = 0;        /* 收割线程的退出标志，只在锁里读写 */
 static int tmr_started = 0;     /* 线程在跑吗（决定 shutdown 要不要 join） */
 static int tmr_warned = 0;      /* 一个「表满」饱和周期只告警一次 */
+/* 最近一次 init 以来「因表满被拒」的 arm 次数。它是**正确性指标**，不是限流
+ * 指标：计数涨了说明有请求没有超时保护，调用方该把新连接 503 掉。 */
+static i64 tmr_rej = 0;
 static pthread_t tmr_tid;
 static pthread_mutex_t tmr_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t tmr_cv = PTHREAD_COND_INITIALIZER;
@@ -124,7 +137,7 @@ static void tmr_del(int i)
     tmr_n = tmr_n - 1;
     if (i != tmr_n)
         tmr_tab[i] = tmr_tab[tmr_n];
-    if (tmr_n < TMR_SLOTS)
+    if (tmr_n < tmr_cap)
         tmr_warned = 0;         /* 表不满了：饱和周期结束，下次满再告警 */
 }
 
@@ -165,7 +178,7 @@ static int tmr_evict(i64 deadline_ms, int *outfd, i64 *outd)
  * 阻塞，所有 worker 的 arm 都会被卡住）。一个饱和周期只告警一次。 */
 static void tmr_warn_full(int evfd, i64 evd, int fd, int dropped_new)
 {
-    int cap = TMR_SLOTS;
+    int cap = tmr_cap;
 
     if (dropped_new)
         tmr_log(1, f"表满{cap}槽:新条目 fd={fd}@{evd} 最晚，让位");
@@ -175,32 +188,70 @@ static void tmr_warn_full(int evfd, i64 evd, int fd, int dropped_new)
 
 /* ---- 冻结接口 ---- */
 
-/* 一次性预分配固定表 + 初始化锁。重复调用幂等（表可能已经是 live 的，
- * 所以绝不清表、不重开锁）。分配失败退化成「所有 arm 都是空操作」并打一条
- * 错误：签名是 void，没法上抛；少了超时只是慢，不值得 abort。 */
+/* 按 cap 分配固定表 + 初始化锁。1 = 表可用，0 = 参数非法 / 分配失败 / 表里
+ * 还有条目不能换容量。
+ *
+ * **只能在启动/停机路径调用**（main 在 arm 之前、shutdown 之后），不与
+ * tmr_arm 并发：这里为了能换表而不持锁，靠的就是「此刻没有 worker 在写表」
+ * 这个前置条件。表里还有条目时宁可返回 0 也不换表 —— 换表就得在锁里释放
+ * 一块正在被 worker 索引的内存，那是 UAF。
+ *
+ * 容量相同直接成功（幂等）：表可能已经是 live 的，重复 init 绝不清表。 */
+int tmr_init_cap(int cap)
+{
+    TmrSlot *tab = 0;
+
+    if (cap < TMR_SLOTS_MIN)
+        return 0;
+    if (tmr_tab && tmr_cap == cap)
+        return 1;
+    if (tmr_tab && tmr_n > 0) {
+        tmr_log(1, f"表里还有 {tmr_n} 条：不能把容量换成 {cap}");
+        return 0;
+    }
+    tab = (TmrSlot *)malloc((usize)sizeof(TmrSlot) * (usize)cap);
+    if (!tab) {
+        tmr_log(0, f"deadline 表分配失败 cap={cap}：超时收割不可用");
+        return 0;
+    }
+    if (!tmr_tab) {
+        /* 只有第一次分配才初始化同步对象；静态初始化本来也够用，但保持和
+         * 老 tmr_init 一样的初始化路径，免得两套语义。 */
+        pthread_mutex_init(&tmr_mu, 0);
+        pthread_cond_init(&tmr_cv, 0);
+    } else {
+        free(tmr_tab);          /* 走到这里必然 n == 0，没有读者 */
+    }
+    tmr_tab = tab;
+    tmr_cap = cap;
+    tmr_n = 0;
+    tmr_rej = 0;
+    tmr_warned = 0;
+    return 1;
+}
+
+/* 缺省容量（4096 槽）。保留它是因为测试与老调用点都按这个容量写断言；
+ * 生产路径由 main 用 tmr_init_cap 按 fd 预算定容量。 */
 void tmr_init(void)
 {
-    if (tmr_tab)
-        return;
-    tmr_tab = (TmrSlot *)malloc((usize)sizeof(TmrSlot) * (usize)TMR_SLOTS);
-    if (!tmr_tab) {
-        tmr_log(0, "deadline 表分配失败：超时收割不可用");
-        return;
-    }
-    pthread_mutex_init(&tmr_mu, 0);
-    pthread_cond_init(&tmr_cv, 0);
-    tmr_n = 0;
+    (void)tmr_init_cap(TMR_SLOTS);
 }
 
 /* arm/cancel：请求路径上调用，只有内存操作 + 一次 cond_signal。
- *   deadline_ms <= 0 → 解除（不存在也算成功）；
- *   fd 已在表里     → 就地更新 deadline（绝不插两条）；
- *   表满            → 淘汰最晚的那条（见 tmr_evict），并告警一次。
- * 为什么表满要丢最晚的：最晚的那条离生效最远，丢了也只损失「这条连接没有
- * 超时」——比丢掉眼下的、马上要生效的那些划算。而「当前这条自己最晚」时
- * 也该让它位：保留一堆更紧迫的旧 deadline 比保一条 60s 后的更有价值。两种
- * 情况都必须留下日志，不允许静默吞掉。 */
-void tmr_arm(int fd, i64 deadline_ms)
+ *   deadline_ms <= 0 → 解除（不存在也算成功），返回 1；
+ *   fd 已在表里     → 就地更新 deadline，返回 1；
+ *   表满且当前最晚  → **返回 0**，不入表（这条连接没有超时保护）；
+ *   表满且比别人早  → 淘汰最晚的旧条目，收下新的，返回 1。
+ *
+ * 为什么表满要返回失败而不是静默丢：这张表存在的唯一理由是「到点踢一脚」，
+ * 丢了 deadline 的连接会永远挂在 read 上（客户端不发数据也不断开时占着 fd 和
+ * 40 KiB 缓冲），比直接拒绝服务更糟 —— 拒绝是呼叫方看得见的错，静默丢是慢慢
+ * 把进程拖进 EMFILE。所以调用方拿到 0 必须回 503 并关连接。
+ *
+ * 为什么还留着「淘汰最晚的」这条路径：表满时新来的往往比旧的那条更要紧（旧的
+ * 可能是长轮询/慢客户端），让最晚的让位能把有限的槽用在离生效最近的那些上。
+ * 被淘汰的那条同样失去了超时，所以必须留日志 —— 两种结局都不许静默。 */
+int tmr_arm(int fd, i64 deadline_ms)
 {
     int i = 0;
     int evfd = -1;
@@ -208,7 +259,7 @@ void tmr_arm(int fd, i64 deadline_ms)
     int warn = 0;
 
     if (fd < 0 || !tmr_tab)
-        return;
+        return 0;
     pthread_mutex_lock(&tmr_mu);
     i = tmr_find(fd);
     if (deadline_ms <= 0) {
@@ -217,22 +268,23 @@ void tmr_arm(int fd, i64 deadline_ms)
         pthread_mutex_unlock(&tmr_mu);
         /* 解除不叫醒收割线程：它最多在旧 deadline 上白醒一次再重算，
          * 而这里少一次 futex 唤醒，连接关闭路径更快。 */
-        return;
+        return 1;
     }
     if (i >= 0) {
         tmr_tab[i].deadline_ms = deadline_ms;
         pthread_mutex_unlock(&tmr_mu);
         pthread_cond_signal(&tmr_cv);   /* 更新后的可能更早，得重算等待点 */
-        return;
+        return 1;
     }
-    if (tmr_n >= TMR_SLOTS) {
+    if (tmr_n >= tmr_cap) {
         warn = tmr_warned == 0;
         if (tmr_evict(deadline_ms, &evfd, &evd) == 0) {
             tmr_warned = 1;
+            tmr_rej = tmr_rej + 1;
             pthread_mutex_unlock(&tmr_mu);
             if (warn)           /* 让位的是当前这条本身：evfd 无意义，给 0 */
                 tmr_warn_full(0, deadline_ms, fd, 1);
-            return;
+            return 0;
         }
         tmr_warned = 1;
     }
@@ -243,6 +295,7 @@ void tmr_arm(int fd, i64 deadline_ms)
     if (warn)
         tmr_warn_full(evfd, evd, fd, 0);
     pthread_cond_signal(&tmr_cv);
+    return 1;
 }
 
 /* 限时等待到 abstime = at_ms（墙上时钟毫秒）。返回什么不重要：醒来就重算，
@@ -376,7 +429,22 @@ void tmr_shutdown(void)
     pthread_mutex_lock(&tmr_mu);
     tmr_n = 0;
     tmr_warned = 0;
+    tmr_rej = 0;            /* 饱和周期随停机结束：重启后从 0 重新计数 */
     pthread_mutex_unlock(&tmr_mu);
+}
+
+/* 因表满被拒的 arm 次数（进程内累计，init/shutdown 归零）。调用方在
+ * tmr_arm 返回 0 时按它做告警/指标；只读一次整数，不进热路径也安全。 */
+i64 tmr_rejected(void)
+{
+    i64 n = 0;
+
+    if (!tmr_tab)
+        return 0;
+    pthread_mutex_lock(&tmr_mu);
+    n = tmr_rej;
+    pthread_mutex_unlock(&tmr_mu);
+    return n;
 }
 
 /* 当前表里的条目数（测试 / /metrics 用）。注意刚过 deadline、还没被收割的
@@ -683,4 +751,121 @@ test "shutdown 幂等；重启后收割线程照常工作；kick 到不存在的
         return err(3, "重启后的 read 没有被 shutdown 打断");
     if (dt < 40 || dt > 800)
         return err(4, "重启后的收割时间不在 [40,800]ms");
+}
+
+/* ---- 运行期容量（tmr_init_cap）---- */
+
+/* 把表折腾回「4096 槽、空表」的起点：前面的测试留下什么状态都不影响下面。 */
+static void tmr_test_reset(void)
+{
+    tmr_init();
+    tmr_shutdown();
+}
+
+test "init_cap：17 槽能挂 17 条，第 18 条被拒且计入 rejected" {
+    int rc = 0;
+
+    tmr_test_reset();
+    if (!tmr_init_cap(17))
+        return err(1, "17 槽应当合法");
+    if (tmr_cap != 17)
+        return err(2, "容量没落到 17");
+    if (tmr_rejected() != 0)
+        return err(3, "新表 rejected 应为 0");
+    foreach (int i = 0:17) {
+        if (tmr_arm(40000 + i, 7000000 + (i64)i) != 1)
+            return err(4 + i, "17 条都该进表");
+    }
+    if (tmr_count() != 17)
+        return err(30, "应当刚好满表");
+    /* 第 18 条比表里所有条目都晚：它就是「自己最晚」，必须被拒 */
+    rc = tmr_arm(50000, 9000000);
+    if (rc != 0)
+        return err(31, "表满且自己最晚时 arm 必须返回 0");
+    if (tmr_count() != 17 || tmr_has(50000))
+        return err(32, "被拒的条目不许进表");
+    if (tmr_rejected() != 1)
+        return err(33, "被拒次数应为 1");
+    /* 再拒一次：计数是累计值，不是布尔 */
+    if (tmr_arm(50001, 9000001) != 0 || tmr_rejected() != 2)
+        return err(34, "第二次被拒应当累计到 2");
+    tmr_shutdown();
+    if (tmr_rejected() != 0)
+        return err(35, "shutdown 后 rejected 必须归零");
+}
+
+test "init_cap：cap<16 拒绝，容量不变；tmr_init 仍是 4096 槽" {
+    tmr_test_reset();
+    if (tmr_init_cap(15) != 0)
+        return err(1, "15 槽应当被拒");
+    if (tmr_init_cap(0) != 0 || tmr_init_cap(-1) != 0)
+        return err(2, "0/-1 槽应当被拒");
+    if (tmr_tab == 0 || tmr_cap != TMR_SLOTS)
+        return err(3, "被拒的 init 不该动现有表");
+    if (tmr_init_cap(TMR_SLOTS_MIN) != 1 || tmr_cap != 16)
+        return err(4, "16 是合法下限");
+    /* tmr_init() 的语义保持不变：4096 槽、幂等、不清已有的条目 */
+    if (!tmr_init_cap(TMR_SLOTS) || tmr_cap != TMR_SLOTS)
+        return err(5, "空表时可以换回 4096");
+    tmr_arm(4242, 8000000);
+    tmr_init();
+    if (tmr_count() != 1 || !tmr_has(4242))
+        return err(6, "重复 tmr_init 不该清表");
+}
+
+test "满表后 disarm 一条再 arm 能成功，被拒计数不涨" {
+    tmr_test_reset();
+    if (!tmr_init_cap(TMR_SLOTS_MIN))
+        return err(1, "16 槽");
+    foreach (int i = 0:16) {
+        tmr_arm(60000 + i, 9000000 + (i64)i);
+    }
+    if (tmr_arm(70000, 9500000) != 0 || tmr_rejected() != 1)
+        return err(2, "满表时应先被拒一次");
+    /* 腾出一个槽（arm(fd,0) 是解除），新条目就能进来 */
+    if (tmr_arm(60000, 0) != 1)
+        return err(3, "解除应当返回成功");
+    if (tmr_arm(70001, 9500001) != 1)
+        return err(4, "腾出槽后应当收下");
+    if (tmr_count() != 16 || !tmr_has(70001))
+        return err(5, "收下后仍是满表");
+    if (tmr_rejected() != 1)
+        return err(6, "成功入表不该累计被拒次数");
+    tmr_shutdown();
+}
+
+test "arm 的返回值：更新/解除/未初始化都算成功或安全失败" {
+    tmr_test_reset();
+    if (tmr_arm(-1, 5000) != 0)
+        return err(1, "负 fd 必须返回 0");
+    if (tmr_arm(11, 5000) != 1)
+        return err(2, "正常 arm 返回 1");
+    if (tmr_arm(11, 6000) != 1 || tmr_count() != 1)
+        return err(3, "更新已有条目返回 1 且不新增");
+    if (tmr_arm(11, 0) != 1 || tmr_count() != 0)
+        return err(4, "解除返回 1");
+    /* 没起过表（第一次 malloc 之前）也不能崩：返回 0 即可 */
+    if (tmr_arm(12, 5000) != 1)
+        return err(5, "表在时 arm 应成功");
+}
+
+test "shutdown：清表并连调三次都不崩，之后还能重新 init" {
+    tmr_test_reset();
+    foreach (int i = 0:8) {
+        tmr_arm(80000 + i, 9000000 + (i64)i);
+    }
+    tmr_shutdown();
+    if (tmr_count() != 0)
+        return err(1, "shutdown 后表应为空");
+    tmr_shutdown();
+    tmr_shutdown();
+    if (tmr_count() != 0 || tmr_rejected() != 0)
+        return err(2, "多次 shutdown 仍应为空且计数为 0");
+    /* 重新按新容量起表：被 shutdown 清空的表可以换容量 */
+    if (!tmr_init_cap(32))
+        return err(3, "空表应当允许换容量");
+    if (tmr_arm(1, 9000000) != 1 || tmr_count() != 1)
+        return err(4, "换容量后 arm 应当工作");
+    tmr_shutdown();
+    tmr_init();
 }
