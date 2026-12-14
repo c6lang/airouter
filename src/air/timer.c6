@@ -1,17 +1,52 @@
-/* air.timer：deadline 表 + reaper 线程（到点 shutdown(fd) 唤醒挂起的协程）。
+/* air.timer：deadline 表 + 收割线程（到点 shutdown(fd) 把阻塞的协程踢醒）。
  *
- * 依赖：air.base（i64）、std.core.types。
- * 不做：不做超时策略（首字节/总超时由 air.up 决定），不发定时信号
- *       （AGENTS §3：只允许 shutdown 唤醒）。
+ * 依赖：air.base（时钟）、air.util（日志）、std.core.types（定宽整数）、
+ *       libc 的 pthread（锁/条件变量/线程）与 shutdown(2)。
+ * 不做：不做超时策略（首字节/总超时取值由 air.up 决定）；不发定时信号
+ *       （AGENTS §3：唤醒挂起的协程只允许 shutdown）；不碰 State/HTTP/配置。
  *
- * M0：只有计数与签名；小顶堆 + reaper 线程是 M9 的活（TODO(M9)）。
- * 约定：tmr_arm(fd, 0) 表示解除该 fd 的 deadline。
+ * 为什么需要这张表（DESIGN §3）：C6 的 `await` 只能等 fd，协程阻塞在
+ * read/epoll 上时没有任何「到点」机制。所以超时统一由本模块的**一个**后台
+ * 线程负责：deadline 到达时 shutdown(fd, SHUT_RDWR)，阻塞的 read 立刻返回
+ * 0（EOF），协程按正常错误路径收尾，不用定时信号（信号会打断无辜的循环）。
+ *
+ * 为什么用 libc pthread 而不是 std.os.sync：deadline 是**墙上时钟毫秒**
+ * （与 air.base.air_now_ms() 同口径），而 pthread_cond_timedwait 的默认时钟
+ * 就是 CLOCK_REALTIME —— abstime 直接等于 deadline，不用二次换算；std 的
+ * wait_ms 只有相对毫秒，会多读一次时钟并引入漂移。另外收割线程必须能被
+ * tmr_shutdown join 掉（std.os.thread 的池是投递小任务用的，不是长循环）。
+ *
+ * fd 复用（ABA）——本设计最锋利的边界：arm 是**跟着连接**走的，表里只存
+ * fd 号，没有 token（冻结签名里也没有）。调用方必须在 close(fd) 之前
+ * `tmr_arm(fd, 0)`；否则 fd 号被内核复用给新连接后，旧的 deadline 到点会
+ * shutdown 到新连接上，把一条完全无关的请求打成半关闭。这是「只存 fd」换来
+ * 「arm 在请求路径上零分配、无系统调用」的代价，不要试图在表里加指纹绕过。
  */
-#include <stdio.h>
+#define _GNU_SOURCE 1
+
+#include <errno.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef ENOTCONN
+/* c6c 自带的 <errno.h> 只列了常用项，没有 ENOTCONN（Linux 上 107）。补一份
+ * 是为了不在比较处写裸数字（AGENTS §4）。 */
+#define ENOTCONN 107
+#endif
 
 module air.timer;
 import air.base;
+import air.util;
 import std.core.types;
+
+/* 宏不跨 import 传递，所以每个用到 S() 的文件自己写一遍（同 air.base） */
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
 
 /* 槽号由 errbase.def 钉在 0x610a */
 enum Error {
@@ -20,68 +55,632 @@ enum Error {
     EXPIRED = 10, STATE = 11
 };
 
-/* TODO(M9): 每 worker 一个小顶堆 + 一把短锁，reaper 每 100ms 扫一次 */
-static int tmr_armed = 0;
+/* 表容量：同时挂 deadline 的连接上限。4096 × 16B = 64 KiB，tmr_init 一次
+ * malloc 付清；之后 arm/cancel 只有内存操作（AGENTS §0.2-1）。 */
+#define TMR_SLOTS 4096
 
+/* 一次唤醒最多摘多少条去 shutdown：到期的可能一大片，分批处理，免得收割
+ * 线程的栈上放一个和表同大的数组。没摘完的下一轮接着摘。 */
+#define TMR_BATCH 64
+
+/* 单次 timedwait 的上限（24h）：防有人 arm 一个离谱的 deadline（含 i64 极值）
+ * 把 tv_sec 算成非法 abstime —— 那会立刻返回 EINVAL，循环就变成忙等。
+ * 到点重算，正确性不依赖这个上限。 */
+#define TMR_WAIT_MAX_MS 86400000ll
+
+/* 一槽：fd + 墙上时钟毫秒。deadline_ms <= 0 不占槽（0 表示解除）。 */
+struct TmrSlot {
+    int fd;
+    i64 deadline_ms;
+};
+
+/* 全进程一张表 + 一把锁 + 一个条件变量。锁里只碰这张表；shutdown(fd) 一律
+ * 在锁外做（内核里可能等在别的 socket 锁上，不能把所有人卡在 arm 上）。 */
+static TmrSlot *tmr_tab = 0;
+static int tmr_n = 0;           /* 已占用槽数：slot[0..n) 连续、无空洞 */
+static int tmr_stop = 0;        /* 收割线程的退出标志，只在锁里读写 */
+static int tmr_started = 0;     /* 线程在跑吗（决定 shutdown 要不要 join） */
+static int tmr_warned = 0;      /* 一个「表满」饱和周期只告警一次 */
+static pthread_t tmr_tid;
+static pthread_mutex_t tmr_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tmr_cv = PTHREAD_COND_INITIALIZER;
+
+/* ---- 小工具 ---- */
+
+/* f".." 产出的是零分配的 `const char *`，不是 Str 视图；要交给 log_emit
+ * 就得自己配长度。绝不要把裸指针当切片用（长度会是 0，读第 0 个字节就崩）。 */
+static Str tmr_text(const char *s)
+{
+    return (Str){ (char *)s, s ? (int)strlen(s) : 0 };
+}
+
+/* 日志的薄封装：模块名只写一处。msg 只能是字面量或 f".."，不许带密钥
+ * （AGENTS §0.2-9）。0=err 1=warn 2=info 3=debug。 */
+static void tmr_log(int level, const char *msg)
+{
+    air.util.log_emit(level, S("air.timer"), tmr_text(msg));
+}
+
+/* 找 fd 的槽位；-1 = 不在表里。调用方必须持锁。
+ *
+ * 这里一律用「下标 foreach + 直接索引」，不用值绑定：c6c 0.6.7 的 foreach
+ * 值绑定在元素是结构体时只拷了第一个字段（Slot{int fd; i64 deadline} 的
+ * deadline 读出来恒为 0），踩过一次，别再往回改。 */
+static int tmr_find(int fd)
+{
+    foreach (int i = 0:tmr_n) {
+        if (tmr_tab[i].fd == fd)
+            return i;
+    }
+    return -1;
+}
+
+/* 摘掉槽位 i：把最后一槽挪过来填洞，保持 slot[0..n) 连续（回收 O(1)）。
+ * 调用方持锁。 */
+static void tmr_del(int i)
+{
+    if (i < 0 || i >= tmr_n)
+        return;
+    tmr_n = tmr_n - 1;
+    if (i != tmr_n)
+        tmr_tab[i] = tmr_tab[tmr_n];
+    if (tmr_n < TMR_SLOTS)
+        tmr_warned = 0;         /* 表不满了：饱和周期结束，下次满再告警 */
+}
+
+/* 最早到期的那条；-1 = 表空。调用方持锁。 */
+static int tmr_earliest(void)
+{
+    int best = -1;
+
+    foreach (int i = 0:tmr_n) {
+        if (best < 0 || tmr_tab[i].deadline_ms < tmr_tab[best].deadline_ms)
+            best = i;
+    }
+    return best;
+}
+
+/* 表满时挑一条让位。返回 1 = 已淘汰一条（outfd/outd 是那条），0 = 表里
+ * 没有比当前这名更晚的，也就是「当前这条自己就是最晚的」。只做内存操作，
+ * 告警留给调用方在锁外打。调用方持锁。 */
+static int tmr_evict(i64 deadline_ms, int *outfd, i64 *outd)
+{
+    int best = -1;
+
+    foreach (int i = 0:tmr_n) {
+        if (best < 0 || tmr_tab[i].deadline_ms > tmr_tab[best].deadline_ms)
+            best = i;
+    }
+    if (best < 0)
+        return 0;               /* 表是空的：没有可淘汰的 */
+    *outfd = tmr_tab[best].fd;
+    *outd = tmr_tab[best].deadline_ms;
+    if (tmr_tab[best].deadline_ms <= deadline_ms)
+        return 0;               /* 当前这条最晚：让位的是它 */
+    tmr_del(best);
+    return 1;
+}
+
+/* 表满告警：只在锁外打（log_emit 会 write(2)，持着表锁打日志一旦 stderr
+ * 阻塞，所有 worker 的 arm 都会被卡住）。一个饱和周期只告警一次。 */
+static void tmr_warn_full(int evfd, i64 evd, int fd, int dropped_new)
+{
+    int cap = TMR_SLOTS;
+
+    if (dropped_new)
+        tmr_log(1, f"表满{cap}槽:新条目 fd={fd}@{evd} 最晚，让位");
+    else
+        tmr_log(1, f"表满{cap}槽:淘汰 fd={evfd}@{evd}, 收下 fd={fd}");
+}
+
+/* ---- 冻结接口 ---- */
+
+/* 一次性预分配固定表 + 初始化锁。重复调用幂等（表可能已经是 live 的，
+ * 所以绝不清表、不重开锁）。分配失败退化成「所有 arm 都是空操作」并打一条
+ * 错误：签名是 void，没法上抛；少了超时只是慢，不值得 abort。 */
 void tmr_init(void)
 {
-    tmr_armed = 0;
+    if (tmr_tab)
+        return;
+    tmr_tab = (TmrSlot *)malloc((usize)sizeof(TmrSlot) * (usize)TMR_SLOTS);
+    if (!tmr_tab) {
+        tmr_log(0, "deadline 表分配失败：超时收割不可用");
+        return;
+    }
+    pthread_mutex_init(&tmr_mu, 0);
+    pthread_cond_init(&tmr_cv, 0);
+    tmr_n = 0;
 }
 
-/* TODO(M9): 入堆/更新/删除；现在只维护「有多少 fd 挂着 deadline」 */
+/* arm/cancel：请求路径上调用，只有内存操作 + 一次 cond_signal。
+ *   deadline_ms <= 0 → 解除（不存在也算成功）；
+ *   fd 已在表里     → 就地更新 deadline（绝不插两条）；
+ *   表满            → 淘汰最晚的那条（见 tmr_evict），并告警一次。
+ * 为什么表满要丢最晚的：最晚的那条离生效最远，丢了也只损失「这条连接没有
+ * 超时」——比丢掉眼下的、马上要生效的那些划算。而「当前这条自己最晚」时
+ * 也该让它位：保留一堆更紧迫的旧 deadline 比保一条 60s 后的更有价值。两种
+ * 情况都必须留下日志，不允许静默吞掉。 */
 void tmr_arm(int fd, i64 deadline_ms)
 {
-    if (fd < 0)
+    int i = 0;
+    int evfd = -1;
+    i64 evd = 0;
+    int warn = 0;
+
+    if (fd < 0 || !tmr_tab)
         return;
-    if (deadline_ms > 0)
-        tmr_armed = tmr_armed + 1;
-    else if (tmr_armed > 0)
-        tmr_armed = tmr_armed - 1;
+    pthread_mutex_lock(&tmr_mu);
+    i = tmr_find(fd);
+    if (deadline_ms <= 0) {
+        if (i >= 0)
+            tmr_del(i);
+        pthread_mutex_unlock(&tmr_mu);
+        /* 解除不叫醒收割线程：它最多在旧 deadline 上白醒一次再重算，
+         * 而这里少一次 futex 唤醒，连接关闭路径更快。 */
+        return;
+    }
+    if (i >= 0) {
+        tmr_tab[i].deadline_ms = deadline_ms;
+        pthread_mutex_unlock(&tmr_mu);
+        pthread_cond_signal(&tmr_cv);   /* 更新后的可能更早，得重算等待点 */
+        return;
+    }
+    if (tmr_n >= TMR_SLOTS) {
+        warn = tmr_warned == 0;
+        if (tmr_evict(deadline_ms, &evfd, &evd) == 0) {
+            tmr_warned = 1;
+            pthread_mutex_unlock(&tmr_mu);
+            if (warn)           /* 让位的是当前这条本身：evfd 无意义，给 0 */
+                tmr_warn_full(0, deadline_ms, fd, 1);
+            return;
+        }
+        tmr_warned = 1;
+    }
+    tmr_tab[tmr_n].fd = fd;
+    tmr_tab[tmr_n].deadline_ms = deadline_ms;
+    tmr_n = tmr_n + 1;
+    pthread_mutex_unlock(&tmr_mu);
+    if (warn)
+        tmr_warn_full(evfd, evd, fd, 0);
+    pthread_cond_signal(&tmr_cv);
 }
 
+/* 限时等待到 abstime = at_ms（墙上时钟毫秒）。返回什么不重要：醒来就重算，
+ * 信号、超时、时钟跳变都在循环里重新判定（所以没有「谁先谁后」的竞态）。 */
+static void tmr_wait_until(i64 at_ms, i64 now_ms)
+{
+    struct timespec ts = { 0 };
+    i64 at = at_ms;
+
+    if (at - now_ms > TMR_WAIT_MAX_MS)
+        at = now_ms + TMR_WAIT_MAX_MS;
+    ts.tv_sec = (long)(at / 1000);
+    ts.tv_nsec = (long)((at % 1000) * 1000000);
+    pthread_cond_timedwait(&tmr_cv, &tmr_mu, &ts);
+}
+
+/* 到点：把阻塞在这条连接上的协程踢醒。AGENTS §3 只允许 shutdown 这一种唤醒
+ * 方式。EBADF/ENOTCONN 是「连接已经自己关了」的正常竞态（只记 debug）；
+ * 别的 errno 记 info —— 无论哪种都不许让收割线程停。 */
+static void tmr_kick(int fd)
+{
+    if (shutdown(fd, SHUT_RDWR) == 0)
+        return;
+    if (errno == EBADF || errno == ENOTCONN)
+        tmr_log(3, f"kick fd={fd}: 已经关了 errno={errno}");
+    else
+        tmr_log(2, f"kick fd={fd} 失败 errno={errno}");
+}
+
+/* 把 deadline <= now 的条目摘进 out（最多 cap 条），返回条数。调用方持锁：
+ * 先摘表、再解锁去 shutdown —— 持锁 shutdown 会卡住所有 arm。 */
+static int tmr_harvest(i64 now, int *out, int cap)
+{
+    int got = 0;
+    int i = 0;
+
+    while (i < tmr_n && got < cap) {
+        if (tmr_tab[i].deadline_ms <= now) {
+            out[got] = tmr_tab[i].fd;
+            got = got + 1;
+            tmr_del(i);         /* 最后一槽填到 i，所以 i 不自增 */
+        } else {
+            i = i + 1;
+        }
+    }
+    return got;
+}
+
+/* 收割线程：持锁找最早的那条 → 没到点就 timedwait / 表空就 wait →
+ * 到点了摘表，解锁后逐条 shutdown。这里不许用 async/await（那是事件循环
+ * 的），只用 libc 的阻塞原语。 */
+static void *tmr_reaper(void *arg)
+{
+    int batch[TMR_BATCH] = { 0 };
+    int nb = 0;
+    int i = 0;
+    int w = 0;
+    i64 now = 0;
+
+    (void)arg;
+    pthread_setname_np(pthread_self(), "air-tmr");
+    pthread_mutex_lock(&tmr_mu);
+    while (!tmr_stop) {
+        w = tmr_earliest();
+        if (w < 0) {
+            pthread_cond_wait(&tmr_cv, &tmr_mu);
+            continue;
+        }
+        now = air.base.air_now_ms();
+        if (tmr_tab[w].deadline_ms > now) {
+            tmr_wait_until(tmr_tab[w].deadline_ms, now);
+            continue;
+        }
+        nb = tmr_harvest(now, batch, TMR_BATCH);
+        pthread_mutex_unlock(&tmr_mu);
+        for (i = 0; i < nb; i++)
+            tmr_kick(batch[i]);
+        pthread_mutex_lock(&tmr_mu);
+    }
+    pthread_mutex_unlock(&tmr_mu);
+    return 0;
+}
+
+/* 起收割线程（启动期调用，幂等）。线程体是裸 pthread，不走 spawn：这里要的
+ * 是一个能被 join、活到进程末尾的长循环，不是一次性的任务。 */
 void tmr_thread_start(void)
 {
-    /* TODO(M9): spawn reaper 线程（这里是唯一允许 spawn 的地方之一） */
+    int rc = 0;
+
+    if (!tmr_tab)
+        tmr_init();
+    if (!tmr_tab)
+        return;
+    pthread_mutex_lock(&tmr_mu);
+    if (tmr_started) {
+        pthread_mutex_unlock(&tmr_mu);
+        return;
+    }
+    tmr_stop = 0;
+    rc = pthread_create(&tmr_tid, 0, tmr_reaper, 0);
+    if (rc == 0)
+        tmr_started = 1;
+    pthread_mutex_unlock(&tmr_mu);
+    if (rc != 0)
+        tmr_log(0, f"收割线程起不来 rc={rc}：超时不会生效");
 }
 
+/* 停线程：置标志 + broadcast + join。幂等（第二次没有线程可 join）。
+ * 线程没起时调用也安全。清表但**不** shutdown(fd)：停机时各连接自己收尾，
+ * 这里再踢一脚只会给收尾路径添乱。
+ * 这个函数和 tmr_thread_start 只在启动/停机路径上用，**不许**并发调：
+ * join 之后再 start 会重置 stop 标志，两个线程同时进来就会互相打断。 */
 void tmr_shutdown(void)
 {
-    tmr_armed = 0;
+    pthread_t t = 0;
+    int join = 0;
+
+    if (!tmr_tab)
+        return;
+    pthread_mutex_lock(&tmr_mu);
+    tmr_stop = 1;
+    if (tmr_started) {
+        t = tmr_tid;
+        tmr_started = 0;    /* 先清标志：并发的第二个 shutdown 不会重复 join */
+        join = 1;
+    }
+    pthread_cond_broadcast(&tmr_cv);
+    pthread_mutex_unlock(&tmr_mu);
+    if (join)
+        pthread_join(t, 0);
+    pthread_mutex_lock(&tmr_mu);
+    tmr_n = 0;
+    tmr_warned = 0;
+    pthread_mutex_unlock(&tmr_mu);
 }
 
+/* 当前表里的条目数（测试 / /metrics 用）。注意刚过 deadline、还没被收割的
+ * 条目仍然算在内（收割线程每轮最多晚几十毫秒）。 */
 int tmr_count(void)
 {
-    return tmr_armed;
+    int n = 0;
+
+    if (!tmr_tab)
+        return 0;
+    pthread_mutex_lock(&tmr_mu);
+    n = tmr_n;
+    pthread_mutex_unlock(&tmr_mu);
+    return n;
 }
 
-test "arm 与解除成对，计数不会为负" {
+/* ---- 测试 ---- */
+
+/* 测试用：fd 在不在表里（单线程断言，不持锁；生产代码不许这么用）。 */
+static int tmr_has(int fd)
+{
+    return tmr_find(fd) >= 0;
+}
+
+/* 测试用：一对连好的 AF_UNIX socket。1 = 成功。 */
+static int tmr_test_pair(int *a, int *b)
+{
+    int sp[2] = { 0, 0 };
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0)
+        return 0;
+    *a = sp[0];
+    *b = sp[1];
+    return 1;
+}
+
+/* 测试用：给 fd1 上 2s 接收超时。收割没生效时测试是「断言失败」而不是把
+ * 整个 -test 进程挂死。 */
+static void tmr_test_rtimeout(int fd)
+{
+    struct timeval tv = { 0, 0 };
+
+    tv.tv_sec = 2;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
+}
+
+test "init 幂等；arm 三个 fd 计数为三；取消成对且不存在的也算成功" {
     tmr_init();
+    tmr_shutdown();
     if (tmr_count() != 0)
         return err(1, "初始应为 0");
-    tmr_arm(3, 1234);
-    tmr_arm(4, 5678);
+    tmr_arm(3, 5000);
+    tmr_arm(4, 6000);
+    tmr_arm(5, 7000);
+    if (tmr_count() != 3)
+        return err(2, "三个 deadline");
+    tmr_arm(4, 0);
+    if (tmr_count() != 2 || tmr_has(4))
+        return err(3, "取消一个");
+    tmr_arm(4, 0);
     if (tmr_count() != 2)
-        return err(2, "两个 deadline");
-    tmr_arm(3, 0);
-    if (tmr_count() != 1)
-        return err(3, "解除一个");
-    tmr_arm(99, 0);
-    if (tmr_count() != 0)
-        return err(4, "解除到 0 后不能为负");
-}
-
-test "非法 fd 被忽略" {
+        return err(4, "取消不存在的不该改计数");
+    tmr_arm(-1, 9000);
+    if (tmr_count() != 2)
+        return err(5, "负 fd 不该入表");
     tmr_init();
-    tmr_arm(-1, 1000);
-    if (tmr_count() != 0)
-        return err(1, "负 fd 不该入表");
+    if (tmr_count() != 2)
+        return err(6, "重复 init 不该清表");
 }
 
-test "shutdown 清空全部 deadline" {
+test "重复 arm 同一个 fd 只更新 deadline，取最新那次" {
+    tmr_init();
+    tmr_shutdown();
+    tmr_arm(7, 1111);
+    if (tmr_count() != 1)
+        return err(1, "应当只有一条");
+    tmr_arm(7, 2222);
+    if (tmr_count() != 1)
+        return err(2, "更新后仍是一条");
+    if (tmr_n != 1 || tmr_tab[0].fd != 7)
+        return err(3, "只该有一条 fd=7");
+    if (tmr_tab[0].deadline_ms != 2222)
+        return err(4, "deadline 应取最新一次");
+    tmr_arm(7, 333);
+    if (tmr_tab[0].deadline_ms != 333)
+        return err(5, "再更新一次也要生效");
+}
+
+test "表满：4097 条不崩，计数封顶 4096，最晚的新条目自己让位" {
+    tmr_init();
+    tmr_shutdown();
+    /* rlimit -n 只有 1024，开不出 4096 个真 fd；表里只存编号，收割线程没
+     * 起就不会去碰它们，所以用不存在的编号是安全的。 */
+    foreach (int i = 0:4097) {
+        tmr_arm(10000 + i, 5000000 + (i64)i);
+    }
+    if (tmr_count() != 4096)
+        return err(1, "计数应封顶在 4096");
+    if (!tmr_has(10000))
+        return err(2, "最早的那条不该被淘汰");
+    if (tmr_has(14096))
+        return err(3, "最晚的新条目自己最晚，不该挤掉更早的");
+    if (!tmr_has(14095))
+        return err(4, "更紧迫的旧条目不该被动");
+    tmr_shutdown();
+}
+
+test "表满时新条目更早：淘汰最晚的旧条目，最早的不动" {
+    tmr_init();
+    tmr_shutdown();
+    foreach (int i = 0:4096) {
+        tmr_arm(20000 + i, 6000000 + (i64)i);
+    }
+    if (tmr_count() != 4096)
+        return err(1, "应当刚好满表");
+    tmr_arm(30000, 1);
+    if (tmr_count() != 4096)
+        return err(2, "淘汰加插入后仍是 4096");
+    if (!tmr_has(30000))
+        return err(3, "更紧迫的新条目必须进表");
+    if (tmr_has(24095))
+        return err(4, "最晚的旧条目应当被淘汰");
+    if (!tmr_has(20000))
+        return err(5, "最早的旧条目不该被动");
+    tmr_shutdown();
+}
+
+test "shutdown 清空表；未起线程时连调两次也不崩" {
     tmr_init();
     tmr_arm(1, 10);
     tmr_arm(2, 20);
     tmr_shutdown();
     if (tmr_count() != 0)
         return err(1, "shutdown 后应为 0");
+    tmr_shutdown();
+    if (tmr_count() != 0)
+        return err(2, "第二次 shutdown 也应为 0");
+}
+
+test "未 start 时 arm/cancel 都安全" {
+    tmr_init();
+    tmr_shutdown();
+    tmr_arm(9, air.base.air_now_ms() + 5000);
+    tmr_arm(9, 0);
+    tmr_arm(-1, 0);
+    if (tmr_count() != 0)
+        return err(1, "没有线程时表操作也该是纯内存的");
+}
+
+test "到点 shutdown 打断阻塞 read，耗时落在 [40,800]ms" {
+    int a = 0;
+    int b = 0;
+    char c[2] = { 0, 0 };
+    i64 t0 = 0;
+    i64 dt = 0;
+    int n = 0;
+
+    tmr_init();
+    tmr_shutdown();
+    if (!tmr_test_pair(&a, &b))
+        return err(1, "socketpair 失败");
+    tmr_test_rtimeout(b);
+    tmr_thread_start();
+    t0 = air.base.air_mono_ms();
+    tmr_arm(a, air.base.air_now_ms() + 60);
+    n = (int)read(b, c, 1);     /* 对端没数据：阻塞到被 shutdown */
+    dt = air.base.air_mono_ms() - t0;
+    tmr_shutdown();
+    close(a);
+    close(b);
+    if (n != 0)
+        return err(2, "read 应当被 shutdown 打断成 0/EOF");
+    if (dt < 40 || dt > 800)
+        return err(3, "收割时间不在 [40,800]ms");
+}
+
+test "arm 后立刻 cancel：这条连接不会被误杀" {
+    int a = 0;
+    int b = 0;
+    struct pollfd p = { 0, 0, 0 };
+    i64 t0 = 0;
+    i64 dt = 0;
+    int rc = 0;
+
+    tmr_init();
+    tmr_shutdown();
+    if (!tmr_test_pair(&a, &b))
+        return err(1, "socketpair 失败");
+    tmr_thread_start();
+    tmr_arm(a, air.base.air_now_ms() + 30);
+    tmr_arm(a, 0);
+    if (tmr_count() != 0)
+        return err(2, "cancel 后表里不该还有条目");
+    p.fd = b;
+    p.events = POLLIN;
+    t0 = air.base.air_mono_ms();
+    rc = poll(&p, 1, 200);
+    dt = air.base.air_mono_ms() - t0;
+    tmr_shutdown();
+    close(a);
+    close(b);
+    if (rc != 0)
+        return err(3, "poll 有事件 = 被误 shutdown 了");
+    if (dt < 150)
+        return err(4, "poll 提前返回");
+}
+
+test "三条连接同时到期，三个 read 依次被打断" {
+    int sp[6] = { 0, 0, 0, 0, 0, 0 };
+    char c[2] = { 0, 0 };
+    i64 t0 = 0;
+    i64 dt = 0;
+    int i = 0;
+    int n = 0;
+
+    tmr_init();
+    tmr_shutdown();
+    foreach (int k = 0:3) {
+        if (!tmr_test_pair(&sp[k * 2], &sp[k * 2 + 1]))
+            return err(1, "socketpair 失败");
+        tmr_test_rtimeout(sp[k * 2 + 1]);
+    }
+    tmr_thread_start();
+    t0 = air.base.air_mono_ms();
+    foreach (int k = 0:3) {
+        tmr_arm(sp[k * 2], air.base.air_now_ms() + 60);
+    }
+    if (tmr_count() != 3)
+        return err(2, "三条都该在表里");
+    foreach (int k = 0:3) {
+        n = (int)read(sp[k * 2 + 1], c, 1);
+        if (n != 0) {
+            tmr_shutdown();
+            return err(10 + k, "第 k 条 read 没被打断");
+        }
+    }
+    dt = air.base.air_mono_ms() - t0;
+    tmr_shutdown();
+    foreach (int k = 0:3) {
+        close(sp[k * 2]);
+        close(sp[k * 2 + 1]);
+    }
+    if (dt < 40 || dt > 800)
+        return err(3, "三条一起收割的时间不在 [40,800]ms");
+}
+
+test "deadline 已经过去：立刻收割，不用等一个周期" {
+    int a = 0;
+    int b = 0;
+    char c[2] = { 0, 0 };
+    i64 t0 = 0;
+    i64 dt = 0;
+    int n = 0;
+
+    tmr_init();
+    tmr_shutdown();
+    if (!tmr_test_pair(&a, &b))
+        return err(1, "socketpair 失败");
+    tmr_test_rtimeout(b);
+    tmr_thread_start();
+    t0 = air.base.air_mono_ms();
+    tmr_arm(a, air.base.air_now_ms() - 1000);
+    n = (int)read(b, c, 1);
+    dt = air.base.air_mono_ms() - t0;
+    tmr_shutdown();
+    close(a);
+    close(b);
+    if (n != 0)
+        return err(2, "过期的 deadline 也该立刻踢");
+    if (dt > 300)
+        return err(3, "过期条目要立刻处理，不该等周期");
+}
+
+test "shutdown 幂等；重启后收割线程照常工作；kick 到不存在的 fd 不崩" {
+    int a = 0;
+    int b = 0;
+    char c[2] = { 0, 0 };
+    i64 t0 = 0;
+    i64 dt = 0;
+    int n = 0;
+
+    tmr_init();
+    tmr_shutdown();
+    tmr_thread_start();
+    tmr_thread_start();                 /* 幂等：第二次是空操作 */
+    /* 远超 rlimit -n 的编号，一定是无效 fd：故意走 kick 的 EBADF 分支 */
+    tmr_arm(900000, air.base.air_now_ms() - 1);
+    tmr_shutdown();
+    tmr_shutdown();                     /* 第二次不崩 */
+    if (tmr_count() != 0)
+        return err(1, "shutdown 后表应为空");
+    if (!tmr_test_pair(&a, &b))
+        return err(2, "socketpair 失败");
+    tmr_test_rtimeout(b);
+    tmr_thread_start();                 /* 重启 */
+    t0 = air.base.air_mono_ms();
+    tmr_arm(a, air.base.air_now_ms() + 50);
+    n = (int)read(b, c, 1);
+    dt = air.base.air_mono_ms() - t0;
+    tmr_shutdown();
+    close(a);
+    close(b);
+    if (n != 0)
+        return err(3, "重启后的 read 没有被 shutdown 打断");
+    if (dt < 40 || dt > 800)
+        return err(4, "重启后的收割时间不在 [40,800]ms");
 }
