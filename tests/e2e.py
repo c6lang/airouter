@@ -50,6 +50,31 @@ EXPECTED_USAGE = {"prompt_tokens": 11, "completion_tokens": 7,
                   "total_tokens": 18}
 TOOLS = ["api.call", "api.describe", "api.list", "api.version"]
 LOGIN_PATHS = ("/auth/login", "/admin/login")
+WEB_CSS_PATHS = (
+    "/ui/css/app.css",
+    "/ui/css/user.css",
+    "/ui/css/playground.css",
+    "/ui/css/admin.css",
+    "/ui/css/explorer.css",
+)
+WEB_JS_PATHS = (
+    "/ui/js/dom.js",
+    "/ui/js/api.js",
+    "/ui/js/app.js",
+    "/ui/js/views-auth.js",
+    "/ui/js/views-dashboard.js",
+    "/ui/js/views-user.js",
+    "/ui/js/views-playground.js",
+    "/ui/js/views-admin.js",
+    "/ui/js/views-explorer.js",
+)
+WEB_404_PATHS = (
+    "/ui/nope",
+    "/ui/../etc/passwd",
+    "/ui/%2e%2e/%2e%2e/etc/passwd",
+    "/ui/js/",
+    "/ui/css/app.css/",
+)
 SENSITIVE_HEADERS = ("authorization", "x-api-key", "api-key", "cookie")
 
 PER_CASE_TIMEOUT = 30.0   # 单用例上限（任务书要求）
@@ -1476,6 +1501,170 @@ def case_cluster_two_nodes(ctx):
                    "（%d 个探针）" % len(probes))
 
 
+def _expect_web_ok(ctx, path, content_type, must_contain=()):
+    """GET 一个 Web UI 资源：200 + Content-Type + 非空 body + 关键片段。"""
+    resp = ctx.http("GET", path)
+    if resp.status != 200:
+        raise Fail("GET %s 返回 %d（应 200）: %s"
+                   % (path, resp.status, clip(resp.body, 160)))
+    ctype = resp.header("content-type").lower()
+    if content_type not in ctype:
+        raise Fail("GET %s 的 Content-Type=%r（应含 %s）"
+                   % (path, resp.header("content-type"), content_type))
+    if not resp.body.strip():
+        raise Fail("GET %s 返回空 body（状态 200，Content-Type=%r）"
+                   % (path, resp.header("content-type")))
+    text = resp.text
+    for needle in must_contain:
+        if needle not in text:
+            raise Fail("GET %s 的 body 缺少 %r（%d 字节，片段: %r）"
+                       % (path, needle, len(resp.body),
+                          clip(resp.body, 160)))
+    return resp
+
+
+def _expect_web_status(ctx, method, path, expected, json_body=None):
+    if json_body is not None:
+        resp = ctx.post_json(path, json_body)
+    else:
+        resp = ctx.http(method, path)
+    if resp.status != expected:
+        raise Fail("%s %s 返回 %d（应 %d）: %s"
+                   % (method, path, resp.status, expected,
+                      clip(resp.body, 160)))
+    return resp
+
+
+def _expect_web_404_json(ctx, path):
+    resp = ctx.http("GET", path)
+    if resp.status != 404:
+        raise Fail("GET %s 返回 %d（应 404）: %s"
+                   % (path, resp.status, clip(resp.body, 160)))
+    if not resp.body.strip():
+        raise Fail("GET %s 的 404 body 为空（应 JSON）" % path)
+    try:
+        json.loads(resp.text)
+    except ValueError:
+        raise Fail("GET %s 的 404 body 不是 JSON（%d 字节）: %r"
+                   % (path, len(resp.body), clip(resp.body, 160)))
+    return resp
+
+
+def case_web_ui(ctx):
+    if "node1" not in ctx.nodes:
+        ctx.start_node("node1")
+
+    root = _expect_web_ok(ctx, "/", "text/html")
+    text = root.text
+    if "<!doctype html" not in text.lower():
+        raise Fail("GET / 的 HTML 缺少 <!doctype html（%d 字节）: %r"
+                   % (len(root.body), clip(root.body, 200)))
+    for needle in ('id="app"', "/ui/js/app.js",
+                   "/ui/vendor/bootstrap.min.css"):
+        if needle not in text:
+            raise Fail("GET / 的 HTML 缺少 %r（%d 字节）: %r"
+                       % (needle, len(root.body), clip(root.body, 200)))
+
+    ui_root = _expect_web_ok(ctx, "/ui/", "text/html")
+    if 'id="app"' not in ui_root.text:
+        raise Fail("GET /ui/ 的 HTML 缺少 id=\"app\"（%d 字节）: %r"
+                   % (len(ui_root.body), clip(ui_root.body, 200)))
+    if ui_root.body != root.body and ctx.verbose:
+        print("    web-ui: /ui/ 与 / 的 HTML 不同（%d vs %d 字节）"
+              % (len(ui_root.body), len(root.body)))
+    _expect_web_ok(ctx, "/ui", "text/html")
+
+    for path in WEB_CSS_PATHS:
+        _expect_web_ok(ctx, path, "text/css")
+    for path in WEB_JS_PATHS:
+        _expect_web_ok(ctx, path, "javascript")
+    _expect_web_ok(ctx, "/ui/vendor/bootstrap.min.css", "text/css",
+                   must_contain=("Bootstrap",))
+    _expect_web_ok(ctx, "/ui/vendor/bootstrap.bundle.min.js", "javascript",
+                   must_contain=("Bootstrap",))
+
+    for path in WEB_404_PATHS:
+        _expect_web_404_json(ctx, path)
+
+    _expect_web_status(ctx, "POST", "/ui/", 405, json_body={})
+    _expect_web_status(ctx, "POST", "/ui/js/app.js", 405, json_body={})
+    _expect_web_ok(ctx, "/ui/", "text/html")
+
+    alive = ctx.http("GET", "/healthz")
+    if alive.status != 200:
+        raise Fail("/healthz 在 Web UI 用例后返回 %d（应仍 200）"
+                   % alive.status)
+    nope = ctx.http("GET", "/nope")
+    if nope.status != 404:
+        raise Fail("/nope 返回 %d（应仍 404）" % nope.status)
+    if nope.body.strip():
+        doc = nope.json()
+        if not isinstance(doc, dict) or not isinstance(doc.get("error"),
+                                                       dict):
+            raise Fail("/nope 404 body 不是 OpenAI 形状的错误: %r"
+                       % clip(nope.body))
+
+
+def _find_chromium():
+    for name in ("chromium", "chromium-browser", "google-chrome",
+                 "google-chrome-stable"):
+        path = shutil.which(name)
+        if path:
+            return path
+    for path in ("/usr/bin/chromium", "/usr/bin/chromium-browser",
+                 "/usr/bin/google-chrome"):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def case_web_ui_browser(ctx):
+    browser = _find_chromium()
+    if not browser:
+        raise Skip("没有 chromium/chrome，跳过 headless DOM 检查")
+    if "node1" not in ctx.nodes:
+        ctx.start_node("node1")
+    node = ctx.node("node1")
+    url = "http://%s:%d/ui/" % (node.host, node.port)
+    profile = os.path.join(ctx.tmpdir, "chromium-profile")
+    argv = [
+        browser,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--no-first-run",
+        "--disable-extensions",
+        "--user-data-dir=" + profile,
+        "--virtual-time-budget=4000",
+        "--dump-dom",
+        url,
+    ]
+    try:
+        run = subprocess.run(argv, capture_output=True, text=True,
+                             timeout=15)
+    except subprocess.TimeoutExpired:
+        raise Skip("headless chromium 15s 内没退出（环境限制）")
+    except OSError as exc:
+        raise Skip("headless chromium 启动失败: %s" % exc)
+    if run.returncode != 0:
+        tail = (run.stderr or "").strip().splitlines()[-5:]
+        raise Skip("headless chromium 退出码 %s: %s"
+                   % (run.returncode, " / ".join(tail)))
+    dom = run.stdout or ""
+    if not dom.strip():
+        raise Skip("headless chromium 没有输出 DOM")
+    lower = dom.lower()
+    if not any(marker in lower for marker in ("air-login", "登录", "login")):
+        tail = (run.stderr or "").strip().splitlines()[-8:]
+        raise Fail("headless DOM 没有登录页特征（air-login/登录/login），"
+                   "DOM %d 字节: %r；stderr 尾部: %s"
+                   % (len(dom), clip(dom, 200), " / ".join(tail)))
+    if 'id="app"' not in dom:
+        raise Fail("headless DOM 缺少 id=\"app\"（%d 字节）: %r"
+                   % (len(dom), clip(dom, 200)))
+
+
 # =====================================================================
 # Runner
 # =====================================================================
@@ -1508,6 +1697,8 @@ def build_cases():
         Case("chat-stream", case_chat_stream, needs=("chat-nonstream",)),
         Case("failover", case_failover, needs=("chat-nonstream",)),
         Case("neg-404", case_neg_404),
+        Case("web-ui", case_web_ui),
+        Case("web-ui-browser", case_web_ui_browser, needs=("web-ui",)),
         Case("neg-401", case_neg_401, needs=("chat-nonstream",)),
         Case("neg-413", case_neg_413, needs=("chat-nonstream",)),
         Case("cluster-two-nodes", case_cluster_two_nodes),
