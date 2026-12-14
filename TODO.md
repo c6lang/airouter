@@ -459,3 +459,24 @@ sub-047+sub-045）；**在飞** admin(M8a) / 多 worker(sub-038+048) / up_http(s
   每层都建子任务；bench 目标 `proxy/direct ≥ 0.95`（direct 是零分配预生成响应的
   fake_upstream，c=64 约 73k rps）目前差得远，需要泄漏修复后实测再决定优化
   （减少热路径 await 层数 / 直写快路径 / 多 worker 对比口径）。
+
+## 19. 2026-12-15 第五轮（泄漏根治 + 性能基线）
+
+- **c6c await 临时子任务泄漏已根治**（两处修复，c6 仓）：
+  1. `5d1c88a` c6c：`await f(...)`（直接 async 调用）在成功路径与父任务回卷路径都
+     生成 `__c6_co_destroy`（`E_LAST_TASK` 专门区分「新建临时任务」与「命名句柄」；
+     agg/array 结果保守不 destroy 避免悬空地址）；
+  2. `9e98233` rt.c6：任务块 freelist 改 best-fit、`bsize` 容量单调不减（不再被
+     小任务缩容导致大任务每请求重新 malloc）；`destroy` 回收 wrapper 的 `env`
+     （`c->arg`，所有权归任务，幂等清零）。
+  实测（native release，hey c=64，修复前后）：
+  - RSS：healthz 82MB→**6.0MB 平台**、chat 131MB→**10-12MB 平台**（多轮 delta=0）；
+  - rps：healthz 1 worker 4.6k→**18.5k**、4 worker → **73-76k**；
+  - chat 1 worker 400→**3.7k**、4 worker → **21.4k**；
+  - 直连 fake_upstream（1 worker, c=64）**76.4k rps**；proxy chat 仍是 CPU-bound
+    （≈270us/req），瓶颈是热路径 `await` 层次（每层一次任务创建/调度往返）。
+    另：`--workers 4` 稳定 7 线程（主 + 3 worker + timer/poller/heartbeat），LISTEN=4。
+- **基准口径（M10c 待定）**：loopback 零 RTT 下「proxy/direct ≥95%」对真实转发网关
+  不现实（direct 是预生成响应的零分配靶子）；生产环境上游 RTT 占主导。M10c 要给出
+  两口径：①loopback CPU 开销（信息性）②注入 5-10ms 上游时延的真实 RTT 门禁
+  （ratio 预期 ≥0.95），并把方法/数字写进 docs/BENCH.md。
