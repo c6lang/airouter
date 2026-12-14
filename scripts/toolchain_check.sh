@@ -14,10 +14,10 @@
 # 而且只有真的用到协程的 TU 才会炸——桩程序照样链接成功，所以必须提前判。
 #
 # 两种模式：
-#   native（默认，debug/test/release 的前置）：必须 0.7.x + v2。0.7.0 的 C99
-#     后端未实现 async 帧（parse_toplevel 直接拒绝），所以 release 只能 native。
-#   --c99（release-c99 对照路径）：只允许 0.6.x + v1——0.6.7 的 C99 后端能发射
-#     async，但运行时是 v1（高并发不可用，只作对照）；v2+0.6.7 照样是错配。
+#   native（默认，debug/test/release 的前置）：必须 0.7.x + v2。
+#   --c99（release-c99 路径）：0.6.x + v1 或 0.7.x + v2 都可发射——0.7.0 的
+#     C99 后端已按任务帧 ABI 发射 async；0.6.7 只配 v1（每协程一线程，仅对照）；
+#     跨代组合（0.6.x + v2 / 0.7.x + v1）仍然是错配。
 #
 # 用法：
 #   bash scripts/toolchain_check.sh                # native 判定
@@ -120,24 +120,24 @@ if [ "$KIND" = "unknown" ]; then
     exit 1
 fi
 
-# ---------- C99 对照路径：只允许 0.6.x + v1 ----------
+# ---------- C99 路径：0.6.x + v1，或 0.7.x + v2 ----------
 if [ "$MODE" = "c99" ]; then
     if [ "$KIND" = "v2" ]; then
         if ! ver_ge_07 "$VER"; then
             say "错配（v2 运行时 + 0.6.x 编译器会链接失败）"
             say "  $VER 发射旧协程符号 __c6_co_publish，v2 只提供 __c6_co_new2"
-            say "  改法：release-c99 用 0.6.7 + v1；release 用 0.7.0 + v2（native）"
+            say "  改法：0.6.x 配 v1；0.7.x 配 v2（C99/native 均可）"
             exit 1
         fi
-        say "C99 后端与 0.7.x 不兼容（async 帧未实现，parse_toplevel 直接拒绝）"
-        say "  对照路径请用 0.6.7 + v1：make C6C_C99=\$(command -v c6c) release-c99"
-        exit 1
+        say "C99 路径：$VER + v2 可发射（async 帧在任务块里，单线程 epoll 运行时）"
+        say "c99-ok c6c $VER + rt v2"
+        exit 0
     fi
     # KIND = v1
     if ver_ge_07 "$VER"; then
         say "错配（v1 运行时 + 0.7.x 编译器会链接失败）"
         say "  $VER 发射新协程符号 __c6_co_arg2/__c6_co_new2，v1 只提供 __c6_co_publish"
-        say "  改法：C99 对照路径一律用 0.6.7 + v1（make release-c99 已默认）"
+        say "  改法：0.6.7 配 v1；0.7.x 配 v2（C99/native 均可）"
         exit 1
     fi
     say "C99 对照路径：$VER + v1 可发射（async 由 C99 后端展开）；"
@@ -163,7 +163,6 @@ if ! ver_ge_07 "$VER"; then
     exit 1
 fi
 
-say "只有 native 能配 0.7.0+v2；C99 后端在 0.7.0 未实现 async，"
-say "且 0.6.7 只配 v1，所以 release 必须 native"
+say "0.7.0 + v2 配对成立（native 与 C99 后端都支持任务帧 async）"
 say "ok c6c $VER + rt v2 (epoll)"
 exit 0
