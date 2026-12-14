@@ -1,34 +1,20 @@
 /* air.state_json：State 的文档模型 + 编解码 + 校验 + 引导快照（唯一碰 JSON 文本
- * 的地方）。依赖 air.base/air.cfg/air.util 与 std.{data.json,core.mem,
- * encoding.base64/md5/random}。不做 HTTP/MCP、Store IO、快照安装（air.state）。
- *
- * 为什么 §4 的结构体定义在这里而不是 state.c6：C6 的 import 是**文本包含**，
- * 两个模块不能互相 import（循环 import 会展开成「#include 嵌套太深」），而
- * DESIGN §5.5 把 state_boot/commit/mutable 钉在 air.state，它们必须调用本模块
- * 的 decode/encode（§6.3），所以依赖方向只能是 air.state_json → air.state：
- * 结构体放在被依赖的这一侧，air.state import 之后原样暴露。**字段集合与
- * DESIGN §4 一致**，只是换了声明文件。
- *
- * 内存：State 的 StrS 一律指向它自己的 Arena（state_alloc 一次给齐结构体 +
- * arena）。解码的 DOM 住在另一块临时 arena 里，解出的字符串逐个拷进 State 的
- * arena，快照里不留 DOM 节点。每个 malloc 都有配对的 free。
- *
- * JSON 口径（CONFIG §2）：未知字段忽略；缺字段取默认值；类型不符/越界整份
- * 拒绝，消息带字段路径（models[2].bindings[0].provider）。布尔字段收 1/0 与
- * true/false，写出统一 true/false（AGENTS §0.2.10）。
- *
- * 自测（decode/encode/validate/往返/字符串边界）写在 air.state 的 test 块里：
- * 本文件已经贴着 AGENTS §1 的 1200 行上限。
- */
+ * 的地方）。依赖 air.base/air.cfg/air.util 与 std.{data.json,core.mem,encoding.*}。
+ * 不做 HTTP/MCP、Store IO、快照安装（air.state）。
+ * 为什么结构体定义在这里：C6 的 import 是文本包含且不许循环，air.state 必须调
+ * 本模块的 decode/encode，依赖方向只能是 state_json → state；字段集合与
+ * DESIGN §4 一致。内存：State 的 StrS 指向自己的 Arena，DOM 住在另一块临时
+ * arena 并逐串拷进 State，快照不留 DOM；每个 malloc 有配对 free。JSON 口径
+ * （CONFIG §2）：未知字段忽略、缺字段取默认，类型/越界整份拒绝并带字段路径；
+ * 布尔收 1/0 与 true/false，写出统一 true/false（AGENTS §0.2.10）。
+ * 自测在本文件末尾（转义往返、validate 逐项拒绝、坏输入不崩），其余在 air.state。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 module air.state_json;
-/* std.data.json 用**原版**：它的字符串口径是 std.text.str 的 `struct Str`
- * （里面裹一个 char[:]），不是工程的切片别名。两者共存的前提是工程这边不叫
- * `Str` —— 所以本文件的切片别名是 `StrS`（AGENTS §0.2.11）。桥接只有
- * state_ss / state_sl 两个小 helper，全部 DOM 访问都经它们，不手抄字段。 */
+/* std.data.json 原版用 std.text.str 的 `struct Str`；工程切片别名必须叫 StrS
+ * （AGENTS §0.2.11），桥接只有 state_ss / state_sl 两个零拷贝 helper。 */
 import std.data.json;
 import std.encoding.base64;
 import std.encoding.md5;
@@ -130,9 +116,8 @@ struct StateRef {
     State *st;
 };
 
-/* 错误消息：err() 的 msg 是 const char *，而 f".." 的借用只活到当前帧结束
- * （一返回，catch 到的就是空串）。带字段路径的消息先拷进这个静态缓冲。只在
- * 解码/校验（冷路径）用；两线程同时解码最多让消息串味，不会越界。 */
+/* err() 的 msg 是 const char *，f".." 借用只活到当前帧；带路径的消息先拷进
+ * 静态缓冲。只在冷路径用；两线程并发最多串味，不会越界。 */
 static char state_msg_buf[STATE_MSG_MAX];
 
 static const char *state_msg_keep(const char *s)
@@ -141,12 +126,6 @@ static const char *state_msg_keep(const char *s)
     return state_msg_buf;
 }
 
-/* ---- 字符串口径桥接（stdlib 的 struct Str <-> 工程的 StrS 切片） ----
- *
- * std.data.json 的 DOM 字段（Json.s / Json.raw / key()）与 json_parse 的入参都
- * 是 std.text.str 的 `struct Str`（里面裹一个 char[:]）。工程的其余部分只认
- * （char *data, int len）这种切片，所以每次过边界都转一次；两个方向都是零拷贝
- * 视图，长度与指针原样搬，不分配。 */
 static StrS state_sl(struct Str s) { return s.s; }
 static struct Str state_ss(StrS s) { return (struct Str){ s }; }
 
@@ -157,8 +136,7 @@ static void *state_arr(Arena *a, int n, int elem)
     return a->alloc(n * elem, 8);
 }
 
-/* 把 StrS 拷进 arena（DOM 的临时缓冲随后就 free，快照里不许留悬空视图）。
- * 公开给 air.state 造引导快照用。 */
+/* 把 StrS 拷进 arena（快照不许留悬空视图）；公开给 air.state 用 */
 StrS state_dup(Arena *a, StrS s)
 {
     char *p = 0;
@@ -187,10 +165,8 @@ static int is_hex(StrS s, int n)
     return 1;
 }
 
-/* email 形状（CONFIG §2.3）：3..254 字节、恰好一个 '@'、本地部分与域名都非空、
- * 无空白/控制字符。**不要求域名有点**：引导默认超管就是 `admin@local`
- * （CONFIG §2.1），要求点会把开箱即用的引导挡在外面。也不做 DNS、不做小写
- * 归一化（归一化是写入侧的事，这里只拒绝明显不是 email 的东西）。 */
+/* email 形状（CONFIG §2.3）：3..254 字节、恰好一个 '@'、两段非空、无空白/
+ * 控制；不要求域名有点（引导默认超管 admin@local），不做 DNS/小写归一化。 */
 static int is_email(StrS s)
 {
     int at = -1;
@@ -217,9 +193,7 @@ static int is_url(StrS s)
     return 0;
 }
 
-/* jwt_secret_b64 解出 >= 32 字节（CONFIG §2.1）。decoded_len 先完整校验
- * 表/填充，不落地明文、不吃栈。带不带 `=` 都接受：b64_encode 默认会补齐填充，
- * 而手写的密钥常常省掉它，两种写法解出的字节数一致。 */
+/* jwt_secret_b64 解出 >= 32 字节；带不带 '=' 都收（CONFIG §2.1） */
 static int is_secret(StrS s)
 {
     return s.len > 0 && std.encoding.base64.b64_decoded_len(s, 0, 1) >= 32;
@@ -241,8 +215,7 @@ static int is_pid(StrS s)
     return 1;
 }
 
-/* key 前缀：sk-air-（7 字节）+ 8 hex（DESIGN §4）。hex 从第 7 字节起算 ——
- * 写成 11 会把前缀长度当成 11，任何合法 key 都会被判非法。 */
+/* key 前缀 sk-air- + 8 hex；hex 从第 7 字节起算（DESIGN §4） */
 static int is_prefix(StrS s)
 {
     if (s.len != 15 || !s.data || !air.util.str_prefix(s, S("sk-air-"))) return 0;
@@ -266,8 +239,7 @@ static int!error d_str(Arena *a, Json *o, char *key, const char *path, StrS def,
     return 0;
 }
 
-/* 读整数：优先按原文解析（超过 f64 精度的整数也能原样读回），原文是科学
- * 计数法时退回 f64 */
+/* 读整数：优先按原文解析（超过 f64 精度也能原样读回），科学计数法退回 f64 */
 static int!error d_i64(Json *o, char *key, const char *path, i64 def, i64 *out)
 {
     Json *v = o->get(key);
@@ -340,8 +312,7 @@ static int!error d_arr(Json *o, char *key, const char *path, Json **out, int *n)
     return 0;
 }
 
-/* 线性找供应商：校验可能在建索引**之前**跑（decode 的顺序是解析 → 校验 →
- * 建索引），所以这里不能依赖 prov_idx。条数很小，冷路径上二次方够用。 */
+/* 线性找供应商：校验在建索引**之前**跑，不能依赖 prov_idx；条数小，二次方够用 */
 static int has_prov(State *st, StrS id)
 {
     int i = 0;
@@ -532,8 +503,7 @@ int!error state_validate(State *st)
 
 /* ---- 索引（DESIGN §3.2）：只建一次、只读查询、零分配 ---- */
 
-/* keys 数组本身也在 arena 里；strmap 只分配槽数组（malloc）。重复键由
- * strmap_build 拒（validate 已先拦一遍，这里是第二道）。 */
+/* keys 数组在 arena 里，strmap 只分配槽数组；重复键由 strmap_build 拒 */
 int!error state_reindex(State *st)
 {
     Arena *a = 0;
@@ -572,8 +542,7 @@ int!error state_reindex(State *st)
 
 /* ---- 解码 ---- */
 
-/* 一次解析尝试：0 成功；*retry=1 表示 DOM arena 不够（可以放大重试），其它
- * 错误原样上抛。std.data.json 的 NOMEM 声明值是 3（错误码低 12 位）。 */
+/* 一次解析尝试：*retry=1 表示 DOM arena 不够（放大重试）；NOMEM 声明值是 3 */
 static int!error dec_parse_try(StrS doc, u8 *mem, int cap, Json *out, int *retry)
 {
     Arena a = arena_make(mem, cap);
@@ -588,8 +557,7 @@ static int!error dec_parse_try(StrS doc, u8 *mem, int cap, Json *out, int *retry
     return 0;
 }
 
-/* 用一块临时 malloc arena 解析 DOM（起步 4 倍文档 + 8 KiB，NOMEM 翻倍）。
- * 成功时 *mem 是调用方要 free 的那块（DOM 只借住到 decode 结束）。 */
+/* 用临时 malloc arena 解析 DOM（4 倍文档 + 8 KiB，NOMEM 翻倍）；*mem 待 free */
 static int!error dec_parse(StrS doc, Json *root, u8 **mem, int *cap)
 {
     int want = doc.len * 4 + STATE_DOM_MIN;
@@ -858,8 +826,7 @@ static int!error dec_models(Arena *a, Json *root, State *st)
     return 0;
 }
 
-/* 解码：调用方要给一个**清零的** State（本函数只填不清）和 State 的 arena
- * 内存。成功返回 0，out 已通过 validate + 建好索引，可以直接安装。 */
+/* 解码：调用方给清零的 State 和 arena 内存；成功后已 validate + 建好索引 */
 int!error state_decode(StrS doc, State *out, u8 *arena_buf, int cap)
 {
     Json root = { 0 };
@@ -889,9 +856,8 @@ int!error state_decode(StrS doc, State *out, u8 *arena_buf, int cap)
     return 0;
 }
 
-/* ---- 编码：键序固定（version/updated_ms/auth/limits/users/keys/providers/
- * models），同内容永远得到同一份字节，便于 diff 与自测。转义缓冲默认用
- * 256 字节栈缓冲，只有超长串才临时 malloc（冷路径）。 ---- */
+/* ---- 编码：键序固定（同内容同字节，便于 diff）；转义缓冲 256 字节栈，超长才
+ * malloc（冷路径） ---- */
 
 /* f".." / 字面量 -> Buf：长度用 strlen，调用点不必自己算 */
 #define state_put(out, z) try air.util.buf_put(out, z, (int)strlen(z))
@@ -922,8 +888,7 @@ static int!error enc_str(Buf *out, StrS s)
     return 0;
 }
 
-/* 键前面的逗号：容器刚写下的 `{` / `[` 之后不用分隔符，其余位置都要。这样
- * 每个 kv 都能无条件当「后续字段」写，容器里第一个字段不必特殊处理。 */
+/* 键前逗号：紧跟 `{` / `[` 的第一个字段不要，其余都要 */
 static int!error enc_sep(Buf *out)
 {
     StrS s = air.util.buf_str(out);
@@ -1130,4 +1095,104 @@ int!error state_encode(State *st, Buf *out)
     try enc_models(st, out);
     try air.util.buf_put(out, "}", 1);
     return 0;
+}
+
+/* 自测夹具：2 用户 + 1 供应商带 headers + 2 模型，不含 version 键 */
+static char sj_doc[] =
+    "{\"auth\":{\"jwt_secret_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\","
+    "\"pwd_alt\":\"0123456789abcdef0123456789abcdef\"},\"users\":[{\"uid\":1,"
+    "\"email\":\"a@b.co\",\"role\":\"superadmin\",\"pwd_md5\":"
+    "\"fedcba9876543210fedcba9876543210\"},{\"uid\":2,\"email\":\"c@d.co\","
+    "\"role\":\"user\",\"pwd_md5\":\"0123456789abcdef0123456789abcdef\"}],"
+    "\"providers\":[{\"id\":\"p1\",\"base_url\":\"https://x\",\"api_key\":\"k\","
+    "\"headers\":{\"X-A\":\"v\"}}],\"models\":[{\"name\":\"m1\","
+    "\"bindings\":[{\"provider\":\"p1\"}]},{\"name\":\"m2\"}]}";
+static void sj_free(State *st)
+{
+    air.util.strmap_free(&st->user_idx);
+    air.util.strmap_free(&st->prov_idx);
+    air.util.strmap_free(&st->model_idx);
+    air.util.strmap_free(&st->key_idx);
+}
+/* validate 须拒：低 12 位是 PARSE 且消息含 needle（各类坏输入消息不同） */
+static int sj_val_bad(State *st, const char *needle)
+{
+    int rc = state_validate(st) catch e {
+        return ((e.id ^ PARSE) & 0xfff) == 0 && e.msg && strstr(e.msg, needle) != 0;
+    };
+    (void)rc; return 0;
+}
+/* decode 须报错且消息含 needle；needle="" 只看报错不挑消息 */
+static int sj_dec_bad(StrS doc, const char *needle)
+{
+    State st = { 0 }; u8 mem[4096] = { 0 };
+    int rc = state_decode(doc, &st, mem, (int)sizeof mem) catch e {
+        sj_free(&st);
+        return e.msg && e.msg[0] != 0 && strstr(e.msg, needle) != 0;
+    };
+    (void)rc; sj_free(&st); return 0;
+}
+
+test "JSON 转义往返：引号 反斜杠 控制字符 中文 字节不变" {
+    State a = { 0 }, b = { 0 };
+    u8 ma[8192] = { 0 }, mb[8192] = { 0 };
+    Buf out = { 0, 0, 0 };
+    char raw[40] = { 0 }; int i = 0;
+    StrS esc = S("X-\"Q\\\t中文"), rr = { 0 };
+    try state_decode((StrS){ sj_doc, (int)strlen(sj_doc) }, &a, ma, 8192);
+    defer sj_free(&a);
+    for (i = 0; i < 32; i++) raw[i] = (char)i;
+    memcpy(raw + 32, "\"\\中文", 8);
+    rr = (StrS){ raw, 40 };
+    a.users[0].name = rr; a.provs[0].api_key = rr;
+    a.provs[0].hdr_name[0] = esc; a.provs[0].hdr_val[0] = rr;
+    try air.util.buf_init(&out, 0);
+    defer air.util.buf_free(&out);
+    try state_encode(&a, &out);
+    for (i = 0; i < out.len; i++)
+        if ((unsigned char)out.p[i] < 0x20) return err(1, "裸控制字符");
+    try state_decode(air.util.buf_str(&out), &b, mb, 8192);
+    defer sj_free(&b);
+    if (!air.util.str_eq(b.users[0].name, rr)
+        || !air.util.str_eq(b.provs[0].api_key, rr)) return err(2, "往返不一致");
+    if (!air.util.str_eq(b.provs[0].hdr_name[0], esc)
+        || !air.util.str_eq(b.provs[0].hdr_val[0], rr)) return err(3, "headers");
+}
+
+test "state_validate 逐项拒绝：重名 坏角色 负数 limits 悬空绑定 越界权重" {
+    State st = { 0 }; Bind bs[17] = { 0 }; int i = 0;
+    u8 mem[8192] = { 0 };
+    try state_decode((StrS){ sj_doc, (int)strlen(sj_doc) }, &st, mem, 8192);
+    defer sj_free(&st);
+    if (st.version != 0) return err(10, "version 缺失应取默认 0");
+    st.users[1].email = st.users[0].email;
+    if (!sj_val_bad(&st, "email 与 users[0] 重复")) return err(1, "重名 email");
+    st.users[1].email = S("c@d.co"); st.models[1].name = st.models[0].name;
+    if (!sj_val_bad(&st, "name 与 models[0] 重复")) return err(2, "重名 model");
+    st.models[1].name = S("m2"); st.users[1].role = S("root");
+    if (!sj_val_bad(&st, "user/admin/superadmin")) return err(3, "未知 role");
+    st.users[1].role = S("user"); st.lim.per_user_rps = -1;
+    if (!sj_val_bad(&st, "limits.per_user_rps")) return err(4, "负 limits");
+    st.lim.per_user_rps = 20; st.models[0].binds[0].provider = S("nope");
+    if (!sj_val_bad(&st, "供应商不存在")) return err(5, "悬空绑定");
+    st.models[0].binds[0].provider = S("p1"); st.models[0].binds[0].weight = 0;
+    if (!sj_val_bad(&st, "bindings[0].weight")) return err(6, "weight 0");
+    st.models[0].binds[0].weight = 100; st.models[0].binds[0].priority = 101;
+    if (!sj_val_bad(&st, "bindings[0].priority")) return err(8, "priority");
+    for (i = 0; i < 17; i++) { bs[i].provider = S("p1"); bs[i].weight = 100; }
+    st.models[0].binds = bs; st.models[0].nbinds = 17;
+    if (!sj_val_bad(&st, "最多 16 条")) return err(9, "bindings 上限");
+}
+
+test "state_decode 坏输入：截断 空串 非对象 坏 version 与类型错都不崩" {
+    if (!sj_dec_bad((StrS){ sj_doc, (int)strlen(sj_doc) / 2 }, ""))
+        return err(2, "截断 JSON 未报错");
+    if (!sj_dec_bad(S(""), "空文档")) return err(3, "空串");
+    if (!sj_dec_bad(S("[1,2]"), "顶层需要对象")) return err(4, "顶层非对象");
+    if (!sj_dec_bad(S("{\"version\":-1}"), "不能为负")) return err(5, "负 version");
+    if (!sj_dec_bad(S("{\"version\":\"x\"}"), "需要整数"))
+        return err(6, "version 类型错");
+    if (!sj_dec_bad(S("{\"users\":[1]}"), "需要对象")) return err(7, "元素类型错");
+    if (!sj_dec_bad(S("{\"providers\":[{\"headers\":{\"a\":1}}]}"), "需要字符串"))
+        return err(8, "headers 值类型");
 }
