@@ -1,0 +1,1200 @@
+/* air.tlsa_rec：TLS 1.3 的线格式 + 密钥调度 + 记录保护（air.tlsa 的下半身）。
+ *
+ * 这里没有一个 fd、没有一个 await、没有线程：给字节就切帧，给 transcript hash
+ * 就派生 secret，给明文就封 AEAD；反过来也一样。所以它能在单线程里被 `test`
+ * 块直接打（记录头跨次到达、两条记录一次到、长度上限、close_notify、OpenSSL
+ * 抓下来的真实记录、RFC 8446 的派生参考值、ServerHello / Certificate 解析）。
+ *
+ * 依赖：std.core.types、std.encoding.{hkdf,poly1305,chacha20,sha256}。
+ * 不做：不碰 fd、不 await（那些在 air.tlsa）；**不** import air.tlsa
+ *       （c6c 的 import 是文本内联，反向会成环）；不验证书签名。
+ *
+ * 为什么不直接用 std.net.{tlsrec,tlskdf,quictls}（AGENTS §0 要求优先复用
+ * std）：它们都 import std.text.str（定义 `struct Str`），与本工程的
+ * `typedef char[:] StrS` 在 `c6c test` 的单个 TU 里必撞。所以这里只依赖不带
+ * std.text.str 的叶子模块，自己写记录层/密钥调度/报文**布局**：HKDF 走
+ * std.encoding.hkdf，SHA-256/HMAC 走 std.encoding.sha256，ChaCha20 与 Poly1305
+ * 原语走 std.encoding.{chacha20,poly1305}——密码学原语没有一个是自己写的。
+ *
+ * 为什么不用现成的 std.encoding.aead：它与 std.net.x25519 各有一份同名 static
+ * `hex_eq` 且参数顺序相反（(d,n,want) vs (got,want,n)），`c6c -test` 把依赖链
+ * 拼成一个 TU，后者覆盖前者 → 两边测试必崩（aead.c6 单跑没事，与 x25519 同 TU
+ * 就 SIGSEGV），TLS 客户端两样都要，`make test` 就必红。这里只用两个原语，把
+ * RFC 8439 §2.8 的 AEAD 组装（40 行，与 aead.c6 的 chacha_seal 一一对应）自己
+ * 写，用 RFC 8439 向量 + 真机握手验证。c6c 修好前别改回 aead。
+ *
+ * 为什么切在「线格式 + 派生链」这条线：TLS 的坑几乎都在这里（记录跨多次
+ * read、明文超 2^14 必须切独立记录、nonce 序号不能重放、label 差一字节整条
+ * 握手失败），而它们都能用纯函数测，不必起 socket、不必起服务端。
+ */
+#include <string.h>
+
+module air.tlsa_rec;
+import std.core.types;
+import std.encoding.hkdf;
+import std.encoding.sha256;
+import std.encoding.poly1305;
+/* 顺序有意义：chacha20/poly1305/hkdf 各有一份同名 static `hex_is`（缓冲
+ * 256/64/256 字节），单 TU 里后 import 的赢。poly1305 那份只有 64 字节，赢下来
+ * 会让 chacha20 的 64 字节向量测试写爆栈，所以 poly1305 必须排在 chacha20 前。 */
+import std.encoding.chacha20;
+
+/* 槽号由 errbase.def 钉在 0x6114 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9, EXPIRED = 10, STATE = 11
+};
+
+/* 记录层。TLSA_REC_MAX 是 RFC 8446 §5.2 的记录体上限（2^14 + 256，多的 256
+ * 字节留给 TLSInnerPlaintext 填充）。宏不跨 import，与 air.tlsa 里那份同值。 */
+#define TLSA_HDR       5
+#define TLSA_TAG       16
+#define TLSA_PLAIN_MAX 16384
+#define TLSA_REC_MAX   16640
+
+/* 内容类型（记录层外层 / TLSInnerPlaintext 内层共用这套编号） */
+#define TLSA_CT_CCS       20
+#define TLSA_CT_ALERT     21
+#define TLSA_CT_HANDSHAKE 22
+#define TLSA_CT_APPDATA   23
+
+#define TLSA_CHACHA 0x1303
+
+/* TLS 1.3 的固定尺寸与握手消息类型 */
+#define TLSA_RANDOM_LEN  32
+#define TLSA_HASH_LEN    32
+#define TLSA_KEY_LEN     32
+#define TLSA_IV_LEN      12
+#define TLSA_MAX_CIPHERS 8
+#define TLSA_HS_FINISHED 20
+
+/* 扩展编号 / 命名组：只认解析时真正用得上的那几条 */
+#define TLSA_EXT_SERVER_NAME        0x0000
+#define TLSA_EXT_SUPPORTED_VERSIONS 0x002b
+#define TLSA_EXT_KEY_SHARE          0x0033
+#define TLSA_GROUP_X25519           0x001d
+
+#define TLSA_VERSION_13 0x0304
+#define TLSA_LEGACY_12  0x0303
+
+/* 一个方向的记录层状态：key/iv 是流量密钥，seq 是下一次 AEAD 的 nonce 序号。 */
+struct TlsaRec {
+    u8 key[TLSA_KEY_LEN];
+    u8 iv[TLSA_IV_LEN];
+    u64 seq;
+    int keyed;
+    int nrec;
+};
+
+/* RFC 8446 §7.1 的派生链：字段名与规范的 label 一一对应，读代码不用翻译；
+ * have_hs/have_ap 让「没派生就取密钥」明确失败。 */
+struct TlsaSecrets {
+    int cipher;
+    u8 early[TLSA_HASH_LEN];
+    u8 handshake[TLSA_HASH_LEN];
+    u8 master[TLSA_HASH_LEN];
+    u8 c_hs[TLSA_HASH_LEN];
+    u8 s_hs[TLSA_HASH_LEN];
+    u8 c_ap[TLSA_HASH_LEN];
+    u8 s_ap[TLSA_HASH_LEN];
+    int have_hs;
+    int have_ap;
+};
+
+/* ClientHello / ServerHello 的解析结果：两端差别只有「套件是列表还是单个」
+ * 「key_share 前多不多一个列表长度」，用一个结构 + from_server 覆盖两边。 */
+struct TlsaHello {
+    int legacy_version;
+    u8 random[TLSA_RANDOM_LEN];
+    u8 session_id[32];
+    int session_id_len;
+    int cipher_count;
+    int ciphers[TLSA_MAX_CIPHERS];
+    int suite;                  /* ServerHello 选中的套件 */
+    int has_supported_versions;
+    int supported_version;
+    int has_keyshare;
+    int group;
+    u8 key_share[64];
+    int key_share_len;
+    char sni[256];
+    int has_sni;
+    char alpn[64];
+    int has_alpn;
+    int is_hrr;
+};
+
+/* 握手消息头：type(1) | length(3)，body 跟在后面 */
+struct TlsaMsg {
+    int type;
+    int len;                    /* 消息体长度 */
+    int hdr;                    /* 4 */
+    int total;                  /* hdr + len */
+};
+
+/* ---- 线格式小工具（大端；TLS 里除 ChaCha 的 nonce 计数外全是网络序） ---- */
+
+int tlsa_rec_get16(const u8 *p)
+{
+    return ((int)p[0] << 8) | (int)p[1];
+}
+
+void tlsa_rec_put16(u8 *p, int v)
+{
+    p[0] = (u8)((v >> 8) & 0xff);
+    p[1] = (u8)(v & 0xff);
+}
+
+static int tlsa_rec_get24(const u8 *p)
+{
+    return ((int)p[0] << 16) | ((int)p[1] << 8) | (int)p[2];
+}
+
+/* ---- 记录层分帧与切片：纯函数，测试与热路径共用 ---- */
+
+/* 从 buf 头部切一条记录：>0 = 记录总长（5 + body），0 = 还缺字节，
+ * -1 = 头非法（类型不在 20..23 或 body 超 2^14+256）。
+ *
+ * 为什么不校验 legacy_record_version：RFC 8446 附录 D.4 明确要求 TLS 1.3
+ * 接收方忽略记录层版本字段（中间设备会改写它），校验它只会把好连接判死。 */
+int tlsa_rec_frame(const char *buf, int n, int *body)
+{
+    int type = 0;
+    int len = 0;
+
+    if (!buf || n < 0)
+        return -1;
+    if (n < TLSA_HDR)
+        return 0;
+    type = (int)(unsigned char)buf[0];
+    len = ((int)(unsigned char)buf[3] << 8) | (int)(unsigned char)buf[4];
+    if (type < TLSA_CT_CCS || type > TLSA_CT_APPDATA)
+        return -1;
+    if (len > TLSA_REC_MAX)
+        return -1;
+    if (body)
+        *body = len;
+    if (n < TLSA_HDR + len)
+        return 0;
+    return TLSA_HDR + len;
+}
+
+/* n 字节明文需要几条记录（写端按 TLSA_PLAIN_MAX 切片，绝不合并成大记录） */
+int tlsa_rec_chunks(int n)
+{
+    if (n < 0)
+        return -1;
+    if (n == 0)
+        return 0;
+    return (n + TLSA_PLAIN_MAX - 1) / TLSA_PLAIN_MAX;
+}
+
+/* 第 i 条记录承载多少明文字节；越界返回 0 */
+int tlsa_rec_chunk_len(int n, int i)
+{
+    int off = 0;
+    int left = 0;
+
+    if (n <= 0 || i < 0)
+        return 0;
+    off = i * TLSA_PLAIN_MAX;
+    if (off >= n)
+        return 0;
+    left = n - off;
+    return left > TLSA_PLAIN_MAX ? TLSA_PLAIN_MAX : left;
+}
+
+/* 一段明文编成一条加密记录的线上长度；超过单记录明文上限返回 -1 */
+int tlsa_rec_wire_len(int plain)
+{
+    if (plain < 0 || plain > TLSA_PLAIN_MAX)
+        return -1;
+    return TLSA_HDR + plain + 1 + TLSA_TAG;
+}
+
+/* 明文 alert 是不是 close_notify（description = 0）。RFC 8446 §6.1 之后关
+ * 连接必须发它，否则就是截断攻击，所以只有它算「正常结束」。 */
+int tlsa_rec_alert_is_close(const char *plain, int n)
+{
+    if (!plain || n < 2)
+        return 0;
+    return (unsigned char)plain[1] == 0 ? 1 : 0;
+}
+
+/* ---- 记录保护：TLS_CHACHA20_POLY1305_SHA256 的 AEAD 封装 ---- */
+
+/* nonce = iv XOR seq（seq 按大端放最后 8 字节，RFC 8446 §5.3） */
+static void tlsa_rec_nonce(TlsaRec *r, u8 *nonce12)
+{
+    int i = 0;
+
+    memcpy(nonce12, r->iv, TLSA_IV_LEN);
+    for (i = 0; i < 8; i++)
+        nonce12[11 - i] ^= (u8)((r->seq >> (8 * i)) & 0xff);
+}
+
+int tlsa_rec_init(TlsaRec *r)
+{
+    if (!r)
+        return -1;
+    memset(r, 0, sizeof *r);
+    return 1;
+}
+
+/* ---- AEAD：ChaCha20-Poly1305（RFC 8439 §2.8） ---- */
+
+/* AAD 与密文在 Poly1305 输入里补零到 16 的倍数（补长度差，不是补满整块）。
+ * 少补多补都只是 tag 不对——静默失败，只能靠向量测试兜住。 */
+static void tlsa_rec_pad16(Poly1305 *st, int n)
+{
+    static const u8 zero[16] = { 0 };
+
+    if (n % 16 != 0)
+        st->update(zero, (usize)(16 - n % 16));
+}
+
+/* tag = Poly1305(poly_key, AAD|pad|密文|pad|le64(alen)|le64(clen))，poly_key 是
+ * 第 0 块密钥流前 32 字节；AAD 是记录头，密文是 TLSInnerPlaintext。 */
+static int tlsa_rec_tag(const u8 *key32, const u8 *nonce12, const u8 *aad,
+                        int alen, const void *ct, int clen, u8 *tag16)
+{
+    u8 blk[64] = { 0 };
+    u8 lens[16] = { 0 };
+    Poly1305 st = { 0 };
+    int i = 0;
+
+    if (!key32 || !nonce12 || !tag16 || alen < 0 || clen < 0)
+        return -1;
+    if (chacha20_block(key32, nonce12, 0, blk) != 0)
+        return -1;
+    /* 只能走 poly1305_init 这个构造器：写 `st.init(...)` 也能编过，但那是别的
+     * 模块的同名方法，valid 不置位 → update/final 全成空操作 → tag 恒为全零，
+     * 于是「验证」永远通过（伪造记录也通过）。这条注释是坑位标记，别改回去。 */
+    st = poly1305_init(blk);
+    if (!st.ok())
+        return -1;
+    if (alen > 0)
+        st.update(aad, (usize)alen);
+    tlsa_rec_pad16(&st, alen);
+    if (clen > 0)
+        st.update(ct, (usize)clen);
+    tlsa_rec_pad16(&st, clen);
+    for (i = 0; i < 8; i++) {
+        lens[i] = (u8)(((u64)alen >> (i * 8)) & 0xffu);
+        lens[8 + i] = (u8)(((u64)clen >> (i * 8)) & 0xffu);
+    }
+    st.update(lens, 16);
+    st.final(tag16);
+    memset(blk, 0, sizeof blk);
+    return 0;
+}
+
+/* 装流量密钥。只认 0x1303：AEAD 只有 ChaCha20-Poly1305（DESIGN §13 第 3
+ * 条：报别的套件再解不开比连不上更糟）。装完序号清零。 */
+int tlsa_rec_set_key(TlsaRec *r, const u8 *key32, const u8 *iv12)
+{
+    if (!r || !key32 || !iv12)
+        return -1;
+    memset(r, 0, sizeof *r);
+    memcpy(r->key, key32, TLSA_KEY_LEN);
+    memcpy(r->iv, iv12, TLSA_IV_LEN);
+    r->keyed = 1;
+    r->seq = 0;
+    return 1;
+}
+
+/* 封一条记录：type 是**内层**内容类型，返回线上长度（5 + n + 1 + 16）。
+ * 明文超过 TLSA_PLAIN_MAX 返回 -1：切片是调用方的事（见 tlsa_rec_chunks），
+ * 这里不替它切——切错了就是「一条记录塞 32 KiB」，服务端直接断。 */
+int tlsa_rec_seal(TlsaRec *r, int type, const char *p, int n, char *out, int cap)
+{
+    u8 *dst = (u8 *)out;
+    u8 nonce[TLSA_IV_LEN] = { 0 };
+    int body = 0;
+    int rc = 0;
+
+    if (!r || !out || n < 0 || n > TLSA_PLAIN_MAX || (n > 0 && !p))
+        return -1;
+    if (type < TLSA_CT_CCS || type > TLSA_CT_APPDATA)
+        return -1;
+    body = r->keyed ? n + 1 + TLSA_TAG : n;
+    if (cap < TLSA_HDR + body)
+        return -1;
+    dst[0] = (u8)(r->keyed ? TLSA_CT_APPDATA : type);
+    tlsa_rec_put16(dst + 1, TLSA_LEGACY_12);
+    tlsa_rec_put16(dst + 3, body);
+    if (n > 0)
+        memcpy(dst + TLSA_HDR, p, (size_t)n);
+    if (!r->keyed) {
+        r->nrec++;
+        return TLSA_HDR + body;
+    }
+    dst[TLSA_HDR + n] = (u8)type;       /* TLSInnerPlaintext 的 type 字节 */
+    tlsa_rec_nonce(r, nonce);
+    /* 原地加密：ChaCha20 是流密码，密文可以直接覆盖明文；tag 写在后面 16 字节 */
+    rc = chacha20_xor(r->key, nonce, 1, dst + TLSA_HDR, (usize)(n + 1), dst + TLSA_HDR);
+    if (rc == 0)
+        rc = tlsa_rec_tag(r->key, nonce, dst, TLSA_HDR, dst + TLSA_HDR, n + 1,
+                          (u8 *)(dst + TLSA_HDR + n + 1));
+    memset(nonce, 0, sizeof nonce);
+    if (rc != 0)
+        return -1;                      /* 参数错 / 密钥没装 */
+    r->seq++;
+    r->nrec++;
+    return TLSA_HDR + body;
+}
+
+/* 解一条记录：返回明文字节数，*inner 出内层内容类型，-1 = 坏（tag 不对、
+ * 长度不符、外层类型不是 23）。解密失败必须当协议错，不能当成「读到 0
+ * 字节」——那是截断。尾部零字节是 TLSInnerPlaintext 的 padding，剥掉之后
+ * 最后一个非零字节才是类型（RFC 8446 §5.4）；失败**不**推进序号。 */
+int tlsa_rec_open(TlsaRec *r, const char *rec, int reclen, char *out, int cap,
+                  int *inner)
+{
+    const u8 *src = (const u8 *)rec;
+    u8 *dst = (u8 *)out;
+    u8 nonce[TLSA_IV_LEN] = { 0 };
+    u8 want[TLSA_TAG] = { 0 };
+    int body = 0;
+    int plain = 0;
+    int n = 0;
+    int diff = 0;
+    int i = 0;
+
+    if (!r || !rec || !out || reclen < TLSA_HDR || reclen < TLSA_HDR + 1)
+        return -1;
+    body = tlsa_rec_get16(src + 3);
+    if (reclen != TLSA_HDR + body)
+        return -1;
+    if (!r->keyed) {
+        if (body > cap)
+            return -1;
+        if (inner)
+            *inner = (int)src[0];
+        if (body > 0)
+            memcpy(dst, src + TLSA_HDR, (size_t)body);
+        r->nrec++;
+        return body;
+    }
+    if (src[0] != TLSA_CT_APPDATA || body < 1 + TLSA_TAG)
+        return -1;
+    plain = body - TLSA_TAG;
+    if (plain > cap)
+        return -1;
+    tlsa_rec_nonce(r, nonce);
+    /* 先验 tag 再解密：tag 不对绝不把未认证明文交给调用方；比较走满 16 字节 */
+    n = tlsa_rec_tag(r->key, nonce, src, TLSA_HDR, src + TLSA_HDR, plain, want);
+    if (n == 0) {
+        for (i = 0; i < TLSA_TAG; i++)
+            diff |= (int)want[i] ^ (int)src[TLSA_HDR + plain + i];
+        if (diff != 0)
+            n = -1;
+        else if (chacha20_xor(r->key, nonce, 1, src + TLSA_HDR, (usize)plain, dst) != 0)
+            n = -1;
+        else
+            n = plain;
+    }
+    memset(nonce, 0, sizeof nonce);
+    if (n != plain)
+        return -1;                      /* tag 不对 / 参数错 */
+    while (n > 0 && dst[n - 1] == 0)
+        n--;                            /* 剥 padding */
+    if (n <= 0)
+        return -1;                      /* 连类型字节都没有 */
+    if (inner)
+        *inner = (int)dst[n - 1];
+    r->seq++;
+    r->nrec++;
+    return n - 1;
+}
+
+/* ---- 密钥调度（RFC 8446 §7.1，SHA-256） ---- */
+
+/* HKDF-Expand-Label：uint16(len) | u8(len("tls13 "+label)) | "tls13 "+label
+ * | u8(ctx_len) | ctx。
+ * prefix `tls13 ` 少了不会报错，只会让派生结果和服务端对不上（tag 失败）。 */
+int tlsa_rec_expand_label(const char *label, const void *secret, int secret_len,
+                          const void *ctx, int ctx_len, void *out, int out_len)
+{
+    u8 info[300] = { 0 };
+    int llen = 0;
+    int off = 0;
+    int i = 0;
+    int n = 0;
+
+    if (!label || !secret || !out || out_len <= 0 || secret_len <= 0)
+        return -1;
+    if (ctx_len < 0 || ctx_len > 255 || out_len > 65535)
+        return -1;
+    if (ctx_len > 0 && !ctx)
+        return -1;
+    llen = (int)strlen(label);
+    if (llen > 240)
+        return -1;
+    tlsa_rec_put16(info, out_len);
+    info[2] = (u8)(6 + llen);
+    memcpy(info + 3, "tls13 ", 6);
+    for (i = 0; i < llen; i++)
+        info[9 + i] = (u8)label[i];
+    off = 9 + llen;
+    info[off++] = (u8)ctx_len;
+    for (i = 0; i < ctx_len; i++)
+        info[off++] = ((const u8 *)ctx)[i];
+    n = hkdf_expand(secret, (usize)secret_len, info, (usize)off, (u8 *)out,
+                    (usize)out_len);
+    memset(info, 0, sizeof info);
+    return n == 0 ? 1 : -1;
+}
+
+/* Derive-Secret(secret, label, transcript_hash) */
+int tlsa_rec_derive_secret(const void *secret, int secret_len, const char *label,
+                           const void *thash, int thash_len, void *out32)
+{
+    if (!out32)
+        return -1;
+    return tlsa_rec_expand_label(label, secret, secret_len, thash, thash_len,
+                                 out32, TLSA_HASH_LEN);
+}
+
+int tlsa_rec_traffic_key(const void *secret32, void *out32)
+{
+    return tlsa_rec_expand_label("key", secret32, TLSA_HASH_LEN, 0, 0, out32,
+                                 TLSA_KEY_LEN);
+}
+
+int tlsa_rec_traffic_iv(const void *secret32, void *out12)
+{
+    return tlsa_rec_expand_label("iv", secret32, TLSA_HASH_LEN, 0, 0, out12,
+                                 TLSA_IV_LEN);
+}
+
+/* 从 traffic secret 取 key/iv 装进记录层；顺序与 set_key 一致（序号清零） */
+int tlsa_rec_install(TlsaRec *r, const u8 *secret32)
+{
+    u8 key[TLSA_KEY_LEN] = { 0 };
+    u8 iv[TLSA_IV_LEN] = { 0 };
+    int rc = -1;
+
+    if (!r || !secret32)
+        return -1;
+    if (tlsa_rec_traffic_key(secret32, key) == 1
+        && tlsa_rec_traffic_iv(secret32, iv) == 1
+        && tlsa_rec_set_key(r, key, iv) == 1)
+        rc = 0;
+    memset(key, 0, sizeof key);
+    memset(iv, 0, sizeof iv);
+    return rc;
+}
+
+/* ServerHello 之后：ECDHE 共享秘密 + transcript → 握手期 secret 表。
+ * 套件只认 0x1303（AEAD 与哈希长度都按它算）。 */
+int tlsa_rec_hs_secrets(TlsaSecrets *sec, int cipher, const u8 *ecdhe,
+                        int ecdhe_len, const u8 *th, int th_len)
+{
+    u8 zero[TLSA_HASH_LEN] = { 0 };
+    u8 empty_hash[TLSA_HASH_LEN] = { 0 };
+    u8 derived[TLSA_HASH_LEN] = { 0 };
+    u8 empty[1] = { 0 };
+
+    if (!sec || cipher != TLSA_CHACHA || !ecdhe || ecdhe_len <= 0 || !th
+        || th_len != TLSA_HASH_LEN)
+        return -1;
+    memset(sec, 0, sizeof *sec);
+    sec->cipher = cipher;
+    /* early_secret = HKDF-Extract(0, 0)：没有 PSK 时 PSK 就是 32 个零 */
+    if (hkdf_extract(0, 0, zero, (usize)sizeof zero, sec->early) != 0)
+        return -1;
+    sha256(empty, 0, empty_hash);
+    if (tlsa_rec_derive_secret(sec->early, (int)sizeof sec->early, "derived",
+                               empty_hash, (int)sizeof empty_hash, derived) != 1)
+        return -1;
+    /* handshake_secret = HKDF-Extract(derived, ECDHE) */
+    if (hkdf_extract(derived, (usize)sizeof derived, ecdhe, (usize)ecdhe_len,
+                     sec->handshake) != 0)
+        return -1;
+    if (tlsa_rec_derive_secret(sec->handshake, (int)sizeof sec->handshake,
+                               "c hs traffic", th, th_len, sec->c_hs) != 1)
+        return -1;
+    if (tlsa_rec_derive_secret(sec->handshake, (int)sizeof sec->handshake,
+                               "s hs traffic", th, th_len, sec->s_hs) != 1)
+        return -1;
+    /* master_secret = HKDF-Extract(Derive-Secret(hs, "derived", ""), 0) */
+    memset(derived, 0, sizeof derived);
+    if (tlsa_rec_derive_secret(sec->handshake, (int)sizeof sec->handshake,
+                               "derived", empty_hash,
+                               (int)sizeof empty_hash, derived) != 1)
+        return -1;
+    if (hkdf_extract(derived, (usize)sizeof derived, zero, (usize)sizeof zero,
+                     sec->master) != 0)
+        return -1;
+    sec->have_hs = 1;
+    memset(derived, 0, sizeof derived);
+    return 1;
+}
+
+/* 应用期 secret：th 必须是**服务端 Finished 之后**的 transcript hash。
+ * 顺序敏感：服务端的 Finished 已经进了 transcript，客户端的还没有。 */
+int tlsa_rec_app_secrets(TlsaSecrets *sec, const u8 *th, int th_len)
+{
+    if (!sec || !sec->have_hs || !th || th_len != TLSA_HASH_LEN)
+        return -1;
+    if (tlsa_rec_derive_secret(sec->master, (int)sizeof sec->master,
+                               "c ap traffic", th, th_len, sec->c_ap) != 1)
+        return -1;
+    if (tlsa_rec_derive_secret(sec->master, (int)sizeof sec->master,
+                               "s ap traffic", th, th_len, sec->s_ap) != 1)
+        return -1;
+    sec->have_ap = 1;
+    return 1;
+}
+
+/* finished_key = HKDF-Expand-Label(traffic_secret, "finished", "", 32)，
+ * verify_data = HMAC-SHA256(finished_key, transcript_hash)。调用方自己去
+ * 常数时间比较（verify_data 是密钥派生的 MAC，不能短路比较）。 */
+int tlsa_rec_finished_verify(const u8 *traffic_secret, const u8 *th, int th_len,
+                             u8 *out32)
+{
+    u8 key[TLSA_KEY_LEN] = { 0 };
+
+    if (!traffic_secret || !th || !out32 || th_len <= 0)
+        return -1;
+    if (tlsa_rec_expand_label("finished", traffic_secret, TLSA_HASH_LEN, 0, 0,
+                              key, TLSA_KEY_LEN) != 1)
+        return -1;
+    hmac_sha256(key, sizeof key, th, (usize)th_len, out32);
+    memset(key, 0, sizeof key);
+    return 1;
+}
+
+/* ---- ServerHello / ClientHello 解析 ---- */
+
+/* HelloRetryRequest 的 special random（RFC 8446 §4.1.3）：出现它说明我们
+ * 给的 key_share 不被接受；本模块只带 X25519，只能直接判失败。 */
+static int tlsa_rec_is_hrr(const u8 *random32)
+{
+    static const u8 hrr[TLSA_RANDOM_LEN] = {
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+        0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+        0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+        0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c
+    };
+
+    if (!random32)
+        return 0;
+    return memcmp(random32, hrr, sizeof hrr) == 0;
+}
+
+/* server_name：body = u16 list_len | u8 name_type | u16 name_len | host。
+ * 下面三个扩展处理器都**假定** b + len 已经过回调前的边界检查，所以只按
+ * len 校验内部字段，不再各自跑一遍 limit。 */
+static int tlsa_rec_ext_sni(const u8 *p, int b, int len, TlsaHello *h)
+{
+    int nl = 0;
+
+    if (len < 5)
+        return 0;
+    nl = tlsa_rec_get16(p + b + 3);
+    if (nl <= 0 || nl >= (int)sizeof h->sni || 5 + nl > len)
+        return 0;
+    memcpy(h->sni, p + b + 5, (size_t)nl);
+    h->sni[nl] = 0;
+    h->has_sni = 1;
+    return 1;
+}
+
+/* key_share：客户端前面多一个 client_shares 的 u16 长度，服务端没有 */
+static int tlsa_rec_ext_key_share(const u8 *p, int b, int len, int from_server,
+                                  TlsaHello *h)
+{
+    int comp = from_server ? 0 : 2;
+    int kl = 0;
+
+    if (len < 4 + comp)
+        return 0;
+    kl = tlsa_rec_get16(p + b + comp + 2);
+    if (kl <= 0 || kl > (int)sizeof h->key_share || comp + 4 + kl > len)
+        return 0;
+    h->group = tlsa_rec_get16(p + b + comp);
+    memcpy(h->key_share, p + b + comp + 4, (size_t)kl);
+    h->key_share_len = kl;
+    h->has_keyshare = 1;
+    return 1;
+}
+
+/* supported_versions：服务端是选中的 2 字节，客户端是 u8 长度 + 版本列表 */
+static int tlsa_rec_ext_versions(const u8 *p, int b, int len, int from_server,
+                                 TlsaHello *h)
+{
+    if (from_server) {
+        if (len != 2)
+            return 0;
+        h->supported_version = tlsa_rec_get16(p + b);
+    } else {
+        int lst = 0;
+
+        if (len < 3)
+            return 0;
+        lst = (int)p[b];
+        if (lst < 2 || 1 + lst > len)
+            return 0;
+        h->supported_version = tlsa_rec_get16(p + b + 1);
+    }
+    h->has_supported_versions = 1;
+    return 1;
+}
+
+/* 固定部分：legacy_version、random、session_id、套件、压缩方法。
+ * 返回扩展总长字段的偏移；不足返回 -1。 */
+static int tlsa_rec_hello_head(const u8 *p, int n, int from_server, TlsaHello *h)
+{
+    int pos = 2 + TLSA_RANDOM_LEN;
+    int sid = 0;
+    int comp = 0;
+
+    if (n < 2 + TLSA_RANDOM_LEN + 1 + 2)
+        return -1;
+    h->legacy_version = tlsa_rec_get16(p);
+    memcpy(h->random, p + 2, TLSA_RANDOM_LEN);
+    h->is_hrr = tlsa_rec_is_hrr(h->random);
+    sid = (int)p[pos++];
+    if (sid > 32 || pos + sid > n)
+        return -1;
+    memcpy(h->session_id, p + pos, (size_t)sid);
+    h->session_id_len = sid;
+    pos += sid;
+    if (pos + 2 > n)
+        return -1;
+    if (from_server) {
+        h->ciphers[0] = tlsa_rec_get16(p + pos);
+        h->cipher_count = 1;
+        h->suite = h->ciphers[0];
+        pos += 2;
+    } else {
+        int clen = 0;
+        int i = 0;
+
+        clen = tlsa_rec_get16(p + pos);
+        pos += 2;
+        if (clen == 0 || (clen % 2) != 0 || pos + clen > n)
+            return -1;
+        h->cipher_count = clen / 2;
+        if (h->cipher_count > TLSA_MAX_CIPHERS)
+            h->cipher_count = TLSA_MAX_CIPHERS;
+        for (i = 0; i < h->cipher_count; i++)
+            h->ciphers[i] = tlsa_rec_get16(p + pos + i * 2);
+        h->suite = h->ciphers[0];
+        pos += clen;
+    }
+    if (pos >= n)
+        return -1;
+    comp = (int)p[pos++];
+    if (pos + comp > n)
+        return -1;
+    pos += comp;
+    return pos;
+}
+
+/* 解 ClientHello / ServerHello 的消息体（不含 4 字节握手头）。
+ * 1 = 成功 / -1 = 格式错。扩展只认出我们关心的四条，其它一律跳过
+ * （RFC 8446 §4.2：未知扩展必须忽略，但**不能**因为不认识就报错）。 */
+int tlsa_rec_hello_parse(const char *buf, int n, int from_server, TlsaHello *h)
+{
+    const u8 *p = (const u8 *)buf;
+    int pos = 0;
+    int limit = 0;
+
+    if (!p || !h || n < 0)
+        return -1;
+    memset(h, 0, sizeof *h);
+    pos = tlsa_rec_hello_head(p, n, from_server, h);
+    if (pos < 0 || pos == n)
+        return pos < 0 ? -1 : 1;
+    if (pos + 2 > n)
+        return -1;
+    limit = pos + 2 + tlsa_rec_get16(p + pos);
+    pos += 2;
+    if (limit > n)
+        return -1;
+    while (pos + 4 <= limit) {
+        int type = tlsa_rec_get16(p + pos);
+        int len = tlsa_rec_get16(p + pos + 2);
+        int b = pos + 4;
+
+        if (b + len > limit)
+            return -1;
+        if (type == TLSA_EXT_SERVER_NAME && !from_server)
+            tlsa_rec_ext_sni(p, b, len, h);
+        else if (type == TLSA_EXT_KEY_SHARE)
+            tlsa_rec_ext_key_share(p, b, len, from_server, h);
+        else if (type == TLSA_EXT_SUPPORTED_VERSIONS)
+            tlsa_rec_ext_versions(p, b, len, from_server, h);
+        pos = b + len;
+    }
+    return 1;
+}
+
+/* transcript hash 的当前快照：Sha256 是值类型，拷一份再 final，不破坏流式
+ * 状态（判 Finished 的 verify_data 要用「它之前」的 hash）。
+ *
+ * c6c 0.6.7 的坑：对结构体字段直接调方法之后，再把该字段整体拷/读出来会读到
+ * **旧值**（编译器不认为方法会写内存）。所以调用方一律先取字段地址传进来，
+ * 这里也只经指针读——直接走字段会算出错的 transcript（握手必挂）。 */
+int tlsa_rec_th_snapshot(Sha256 *th, u8 *out32)
+{
+    Sha256 *hp = th;
+
+    if (!hp || !out32)
+        return -1;
+    {
+        Sha256 copy = *hp;
+
+        copy.final(out32);
+    }
+    return 0;
+}
+
+/* ---- 握手消息头 ---- */
+
+/* 1 = 完整一条 / 0 = 还不够 / -1 = 格式错 */
+int tlsa_rec_msg_parse(const char *buf, int n, TlsaMsg *m)
+{
+    const u8 *p = (const u8 *)buf;
+
+    if (!p || !m || n < 0)
+        return -1;
+    memset(m, 0, sizeof *m);
+    if (n < 4)
+        return 0;
+    m->type = (int)p[0];
+    m->len = tlsa_rec_get24(p + 1);
+    m->hdr = 4;
+    m->total = 4 + m->len;
+    if (n < m->total)
+        return 0;
+    return 1;
+}
+
+/* 组一条握手消息（含 4 字节头），返回总长；放不下 -1 */
+int tlsa_rec_msg_put(char *out, int cap, int type, const u8 *body, int blen)
+{
+    u8 *p = (u8 *)out;
+
+    if (!p || cap < 4 || blen < 0 || blen > 0xffffff)
+        return -1;
+    if (blen > 0 && !body)
+        return -1;
+    if (cap < 4 + blen)
+        return -1;
+    p[0] = (u8)type;
+    p[1] = (u8)((blen >> 16) & 0xff);
+    p[2] = (u8)((blen >> 8) & 0xff);
+    p[3] = (u8)(blen & 0xff);
+    if (blen > 0)
+        memcpy(p + 4, body, (size_t)blen);
+    return 4 + blen;
+}
+
+/* ---- Certificate：只取叶证书的 DER ----
+ * body = u8 ctx_len | ctx | u24 list_len | { u24 cert_len | cert | u16 ext_len }…
+ * 只要第一条，后面的链不解析（不验签名，DESIGN §13）。 */
+int tlsa_rec_cert_leaf(const char *body, int blen, const u8 **der, int *dlen)
+{
+    const u8 *p = (const u8 *)body;
+    int pos = 0;
+    int ctx = 0;
+    int list = 0;
+    int clen = 0;
+
+    if (!p || !der || !dlen || blen < 4)
+        return -1;
+    ctx = (int)p[pos++];
+    if (pos + ctx + 3 > blen)
+        return -1;
+    pos += ctx;
+    list = tlsa_rec_get24(p + pos);
+    pos += 3;
+    if (list < 3 || pos + list > blen)
+        return -1;
+    clen = tlsa_rec_get24(p + pos);
+    pos += 3;
+    if (clen <= 0 || clen > list - 3 || pos + clen > blen)
+        return -1;
+    *der = p + pos;
+    *dlen = clen;
+    return 1;
+}
+
+/* ---- 自测（纯函数为主：不起网络、不起线程） ---- */
+
+static int tlsa_rec_hex_to(const char *hex, u8 *dst, int cap)
+{
+    int n = 0;
+
+    while (hex[0] && hex[1] && n < cap) {
+        int hi = (unsigned char)hex[0];
+        int lo = (unsigned char)hex[1];
+
+        hi = hi <= '9' ? hi - '0' : (hi | 32) - 'a' + 10;
+        lo = lo <= '9' ? lo - '0' : (lo | 32) - 'a' + 10;
+        dst[n++] = (u8)((hi << 4) | lo);
+        hex += 2;
+    }
+    return n;
+}
+
+static int tlsa_rec_eq_hex(const u8 *got, int n, const char *want)
+{
+    u8 buf[64] = { 0 };
+
+    if (tlsa_rec_hex_to(want, buf, (int)sizeof buf) != n)
+        return 0;
+    return memcmp(got, buf, (size_t)n) == 0;
+}
+
+test "tlsa_rec：记录分帧（半个头 / 两条记录 / 上限 / 非法输入）" {
+    char rec[16] = { 0 };
+    char two[20] = { 0 };
+    int body = -1;
+    int a = 0;
+    int b = 0;
+
+    rec[0] = (char)TLSA_CT_APPDATA;
+    rec[1] = 3;
+    rec[2] = 3;
+    rec[3] = 0;
+    rec[4] = 4;
+    if (tlsa_rec_frame(rec, 4, &body) != 0) return err(1, "不足 5 字节应该要更多");
+    if (tlsa_rec_frame(rec, 5, &body) != 0 || body != 4)
+        return err(2, "只有头应该要更多，但 body 已经能给出");
+    rec[5] = 1;
+    rec[6] = 2;
+    rec[7] = 3;
+    if (tlsa_rec_frame(rec, 8, &body) != 0) return err(3, "半个负载应该要更多");
+    rec[8] = 4;
+    if (tlsa_rec_frame(rec, 9, &body) != 9 || body != 4)
+        return err(4, "完整记录应该返回 5 + 4");
+    /* 一次读到两条记录：切完第一条后从剩下的字节继续切 */
+    two[0] = (char)TLSA_CT_APPDATA;
+    two[4] = 3;                         /* 8 字节：5 + 3 */
+    two[8] = (char)TLSA_CT_HANDSHAKE;
+    two[12] = 2;                        /* 7 字节：5 + 2 */
+    a = tlsa_rec_frame(two, 20, &body);
+    if (a != 8 || body != 3) return err(5, "第一条长度不对");
+    b = tlsa_rec_frame(two + a, 20 - a, &body);
+    if (b != 7 || body != 2) return err(6, "第二条长度不对");
+    if (a + b != 15) return err(7, "两条记录应该正好 15 字节");
+    if (tlsa_rec_frame(two + 15, 5, &body) != -1) return err(8, "类型 0 不是合法记录");
+    /* 上限与非法输入 */
+    rec[0] = (char)TLSA_CT_APPDATA;
+    rec[3] = (char)0x41;                /* 0x4100 = 16640 = 上限 */
+    rec[4] = 0;
+    if (tlsa_rec_frame(rec, 8, &body) != 0 || body != TLSA_REC_MAX)
+        return err(9, "正好上限应该只是要更多字节");
+    rec[4] = 1;                         /* 16641 > 2^14 + 256 */
+    if (tlsa_rec_frame(rec, 8, &body) != -1) return err(10, "超过 2^14+256 应该报错");
+    rec[4] = 0;
+    rec[0] = 19;
+    if (tlsa_rec_frame(rec, 8, &body) != -1) return err(11, "类型 19 不是合法记录");
+    rec[0] = 24;                        /* heartbeat：TLS 1.3 里不合法 */
+    if (tlsa_rec_frame(rec, 8, &body) != -1) return err(12, "类型 24 也不合法");
+    if (tlsa_rec_frame(0, 8, &body) != -1) return err(13, "空指针应该报错");
+    if (tlsa_rec_frame(rec, -1, &body) != -1) return err(14, "负长度应该报错");
+}
+
+test "tlsa_rec：写端按 16384 切片，不合并成超大记录" {
+    if (tlsa_rec_chunks(0) != 0) return err(1, "空写不该产生记录");
+    if (tlsa_rec_chunks(1) != 1) return err(2, "1 字节一条记录");
+    if (tlsa_rec_chunks(16384) != 1) return err(3, "16384 一条记录");
+    if (tlsa_rec_chunks(16385) != 2) return err(4, "16385 两条记录");
+    if (tlsa_rec_chunk_len(16385, 0) != 16384) return err(5, "第一条应该 16384");
+    if (tlsa_rec_chunk_len(16385, 1) != 1) return err(6, "第二条应该 1");
+    if (tlsa_rec_chunk_len(16385, 2) != 0) return err(7, "越界应该 0");
+    if (tlsa_rec_wire_len(16384) != 5 + 16384 + 17)
+        return err(9, "线上长度应该是 5 + 明文 + 1 + 16");
+    if (tlsa_rec_wire_len(16384) > TLSA_REC_MAX + 5)
+        return err(10, "单条记录不能超过 2^14+256 的体上限");
+    if (tlsa_rec_wire_len(16385) != -1) return err(11, "超过单记录明文上限应该拒绝");
+    if (tlsa_rec_wire_len(-1) != -1 || tlsa_rec_chunks(-1) != -1)
+        return err(12, "负长度应该拒绝");
+}
+
+test "tlsa_rec：明文记录编码后能被分帧切出来（type=23，长度头自洽）" {
+    TlsaRec r = { 0 };
+    char wire[64] = { 0 };
+    char out[64] = { 0 };
+    int body = 0;
+    int n = 0;
+    int m = 0;
+    int inner = 0;
+
+    if (tlsa_rec_init(&r) != 1) return err(1, "init 失败");
+    n = tlsa_rec_seal(&r, TLSA_CT_HANDSHAKE, "abc", 3, wire, (int)sizeof wire);
+    if (n != 8) return err(2, "明文记录应该是 5 + 3");
+    if ((int)(unsigned char)wire[0] != TLSA_CT_HANDSHAKE)
+        return err(3, "明文记录的外层类型应该是内层类型");
+    if ((int)(unsigned char)wire[1] != 3
+        || (int)(unsigned char)wire[2] != 3)
+        return err(4, "legacy_version 应该是 0x0303");
+    m = tlsa_rec_frame(wire, n, &body);
+    if (m != n || body != 3) return err(5, "分帧出来的总长/体长不对");
+    if (tlsa_rec_open(&r, wire, m, out, (int)sizeof out, &inner) != 3)
+        return err(6, "解出来的明文长度不对");
+    if (inner != TLSA_CT_HANDSHAKE || memcmp(out, "abc", 3) != 0)
+        return err(7, "类型或内容不对");
+    /* 记录头里的长度字段必须等于实际体长 */
+    if ((((int)(unsigned char)wire[3] << 8)
+         | (int)(unsigned char)wire[4]) != 3)
+        return err(8, "长度头与实际体长不一致");
+    if (tlsa_rec_seal(&r, TLSA_CT_APPDATA, "x", 1, wire, 5) != -1)
+        return err(10, "cap 不够应该拒绝");
+}
+
+test "tlsa_rec：加密记录往返 + OpenSSL 已知向量 + close_notify" {
+    TlsaRec tx = { 0 };
+    TlsaRec rx = { 0 };
+    u8 key[32] = { 0 };
+    u8 iv[12] = { 0 };
+    char wire[256] = { 0 };
+    char out[256] = { 0 };
+    int body = 0;
+    int n = 0;
+    int m = 0;
+    int inner = 0;
+    int i = 0;
+
+    /* 1) 自编自解：ChaCha20-Poly1305 那条路径 */
+    for (i = 0; i < 32; i++)
+        key[i] = (u8)(i * 3 + 7);
+    for (i = 0; i < 12; i++)
+        iv[i] = (u8)(0x40 + i);
+    if (tlsa_rec_set_key(&tx, key, iv) != 1
+        || tlsa_rec_set_key(&rx, key, iv) != 1)
+        return err(1, "装密钥失败");
+    n = tlsa_rec_seal(&tx, TLSA_CT_APPDATA, "hello", 5, wire, (int)sizeof wire);
+    if (n != 5 + 5 + 1 + 16) return err(2, "加密记录长度不对");
+    m = tlsa_rec_frame(wire, n, &body);
+    if (m != n || body != 5 + 1 + 16) return err(3, "加密记录分帧不对");
+    if (tlsa_rec_open(&rx, wire, m, out, (int)sizeof out, &inner) != 5)
+        return err(4, "解密长度不对");
+    if (inner != TLSA_CT_APPDATA || memcmp(out, "hello", 5) != 0)
+        return err(5, "解密内容不对");
+    /* 序号前进：同一条记录再解一次必须失败（AEAD 不能重放） */
+    if (tlsa_rec_open(&rx, wire, m, out, (int)sizeof out, &inner) != -1)
+        return err(6, "重复解同一条记录应该失败（序号不同）");
+    /* 2) alert：close_notify 与 fatal 必须能区分开 */
+    n = tlsa_rec_seal(&tx, TLSA_CT_ALERT, "\x01\x00", 2, wire, (int)sizeof wire);
+    if (tlsa_rec_open(&rx, wire, n, out, (int)sizeof out, &inner) != 2)
+        return err(7, "close_notify 解不出来");
+    if (inner != TLSA_CT_ALERT || !tlsa_rec_alert_is_close(out, 2))
+        return err(8, "close_notify 应该识别为正常关闭");
+    n = tlsa_rec_seal(&tx, TLSA_CT_ALERT, "\x02\x28", 2, wire, (int)sizeof wire);
+    if (tlsa_rec_open(&rx, wire, n, out, (int)sizeof out, &inner) != 2)
+        return err(9, "fatal alert 解不出来");
+    if (tlsa_rec_alert_is_close(out, 2)) return err(10, "fatal alert 不该被当成正常关闭");
+    if (tlsa_rec_alert_is_close(out, 1) || tlsa_rec_alert_is_close(0, 2))
+        return err(11, "短 alert / 空指针应该判 0");
+    /* 3) OpenSSL 抓下来的真实记录（与 std.net.tlsrec 的互通用例同一份向量） */
+    {
+        TlsaRec one = { 0 };
+        char rec[32] = { 0 };
+        static const char *keyhex =
+            "acd3bffba2d6e0aa2d25f32d7089df84"
+            "a095f6da212f04f85fd7074376dcecba";
+        static const char *ivhex = "13758151231bf61d1463fa3d";
+        static const char *rechex =
+            "1703030017b73d833b7b82d411baa136"
+            "e3e2b58d81070d36a3977331";
+
+        if (tlsa_rec_hex_to(keyhex, key, 32) != 32
+            || tlsa_rec_hex_to(ivhex, iv, 12) != 12
+            || tlsa_rec_hex_to(rechex, (u8 *)rec, 28) != 28)
+            return err(12, "向量解析失败");
+        if (tlsa_rec_frame(rec, 28, &body) != 28 || body != 23)
+            return err(13, "真实记录分帧不对");
+        if (tlsa_rec_set_key(&one, key, iv) != 1) return err(14, "装真实向量密钥失败");
+        if (tlsa_rec_open(&one, rec, 28, out, (int)sizeof out, &inner) != 6)
+            return err(15, "真实记录解密长度不对");
+        if (inner != TLSA_CT_HANDSHAKE || (int)(unsigned char)out[0] != 8)
+            return err(16, "真实记录内容不对");
+    }
+}
+
+test "tlsa_rec：密钥调度与 RFC 8446 参考值逐字节一致" {
+    TlsaSecrets sec = { 0 };
+    u8 ecdhe[32] = { 0 };
+    u8 thash[32] = { 0 };
+    u8 out[64] = { 0 };
+    int i = 0;
+
+    /* ecdhe = 0x00..0x1f，transcript hash = 0x20..0x3f（固定向量，
+     * 与 std.net.tlskdf 自测用的是同一组，故意让两边能互相印证） */
+    for (i = 0; i < 32; i++) {
+        ecdhe[i] = (u8)i;
+        thash[i] = (u8)(32 + i);
+    }
+    if (tlsa_rec_hs_secrets(&sec, TLSA_CHACHA, ecdhe, 32, thash, 32) != 1)
+        return err(1, "握手 secret 派生失败");
+    if (!tlsa_rec_eq_hex(sec.early, 32, "33ad0a1c607ec03b09e6cd9893680ce2"
+                         "10adf300aa1f2660e1b22e10f170f92a"))
+        return err(2, "early_secret 与参考值不一致");
+    if (tlsa_rec_traffic_key(sec.c_hs, out) != 1
+        || !tlsa_rec_eq_hex(out, 32, "0fabd170ea08d019d8cec0e58016c035"
+                            "5f5c33f4efdfc926bf9fff0174e2f536"))
+        return err(3, "握手 client key 不一致");
+    if (tlsa_rec_traffic_iv(sec.c_hs, out) != 1
+        || !tlsa_rec_eq_hex(out, 12, "cdeea3d1478c70679075af02"))
+        return err(4, "握手 client iv 不一致");
+    if (tlsa_rec_app_secrets(&sec, thash, 32) != 1) return err(5, "应用 secret 派生失败");
+    if (tlsa_rec_traffic_key(sec.c_ap, out) != 1
+        || !tlsa_rec_eq_hex(out, 32, "ab2bc3f3f7fdb5edd249cac3ca41ac45"
+                            "cd52f7876405a26a0446d295c460af97"))
+        return err(6, "应用 client key 不一致");
+    if (tlsa_rec_traffic_iv(sec.c_ap, out) != 1
+        || !tlsa_rec_eq_hex(out, 12, "54fece4ca0ad632f4c7ba800"))
+        return err(7, "应用 client iv 不一致");
+    if (tlsa_rec_finished_verify(sec.c_hs, thash, 32, out) != 1
+        || !tlsa_rec_eq_hex(out, 32, "46a40cdf48afe9cddf59babe5adb0131"
+                            "2a0f7e87cd262d0fd57776e8230fde91"))
+        return err(8, "client verify_data 不一致");
+    /* 方向与阶段必须互相隔离 */
+    if (memcmp(sec.c_hs, sec.s_hs, 32) == 0
+        || memcmp(sec.c_ap, sec.s_ap, 32) == 0)
+        return err(9, "client/server 的 secret 不该相同");
+    if (tlsa_rec_hs_secrets(&sec, 0x1301, ecdhe, 32, thash, 32) != -1)
+        return err(10, "非 ChaCha 套件应该拒绝");
+    if (tlsa_rec_hs_secrets(&sec, TLSA_CHACHA, ecdhe, 32, thash, 16) != -1)
+        return err(11, "transcript hash 长度不对应该拒绝");
+    if (tlsa_rec_finished_verify(sec.c_hs, thash, 32, 0) != -1)
+        return err(12, "空输出缓冲应该拒绝");
+}
+
+test "tlsa_rec：ServerHello 解析（套件 / key_share / HRR）" {
+    char sh[256] = { 0 };
+    TlsaHello h = { 0 };
+    int n = 0;
+    int i = 0;
+
+    /* legacy_version | random | sid(0) | suite | compression(0) | ext_len */
+    n = 0;
+    tlsa_rec_put16((u8 *)sh + n, 0x0303);   /* legacy_version 1.2 */
+    n += 2;
+    for (i = 0; i < 32; i++)
+        sh[n + i] = (char)(0x30 + i);
+    n += 32;
+    sh[n++] = 0;                            /* session_id 不恢复 */
+    tlsa_rec_put16((u8 *)sh + n, TLSA_CHACHA); n += 2;
+    sh[n++] = 0;                            /* compression */
+    tlsa_rec_put16((u8 *)sh + n, (4 + 2) + (4 + 4 + 32)); n += 2;
+    /* supported_versions: 0x0304 */
+    tlsa_rec_put16((u8 *)sh + n, TLSA_EXT_SUPPORTED_VERSIONS);
+    tlsa_rec_put16((u8 *)sh + n + 2, 2);
+    tlsa_rec_put16((u8 *)sh + n + 4, TLSA_VERSION_13); n += 6;
+    /* key_share: X25519 + 32 字节 */
+    tlsa_rec_put16((u8 *)sh + n, TLSA_EXT_KEY_SHARE);
+    tlsa_rec_put16((u8 *)sh + n + 2, 4 + 32);
+    tlsa_rec_put16((u8 *)sh + n + 4, TLSA_GROUP_X25519);
+    tlsa_rec_put16((u8 *)sh + n + 6, 32);
+    for (i = 0; i < 32; i++)
+        sh[n + 8 + i] = (char)(0xa0 + i);
+    n += 8 + 32;
+    if (tlsa_rec_hello_parse(sh, n, 1, &h) != 1) return err(1, "ServerHello 解不出来");
+    if (h.suite != TLSA_CHACHA || h.cipher_count != 1) return err(2, "套件解析不对");
+    if (h.is_hrr) return err(3, "普通 ServerHello 不该判成 HRR");
+    if (!h.has_supported_versions || h.supported_version != TLSA_VERSION_13)
+        return err(4, "supported_versions 应该只有 1.3");
+    if (!h.has_keyshare || h.group != TLSA_GROUP_X25519
+        || h.key_share_len != 32)
+        return err(5, "key_share 解析不对");
+    if ((int)(unsigned char)h.key_share[0] != 0xa0) return err(6, "key_share 内容不对");
+    if (h.has_sni) return err(7, "服务端不该回 server_name");
+    /* HRR：random 换成固定常量 */
+    {
+        static const char *hrrhex =
+            "cf21ad74e59a6111be1d8c021e65b891"
+            "c2a211167abb8c5e079e09e2c8a8339c";
+
+        if (tlsa_rec_hex_to(hrrhex, (u8 *)sh + 2, 32) != 32)
+            return err(8, "HRR 常量解析失败");
+        if (tlsa_rec_hello_parse(sh, n, 1, &h) != 1 || !h.is_hrr)
+            return err(9, "HRR 必须被认出来");
+    }
+    /* 截断 / 空指针 */
+    if (tlsa_rec_hello_parse(sh, 10, 1, &h) != -1)
+        return err(10, "截断的 ServerHello 应该报错");
+    if (tlsa_rec_hello_parse(0, n, 1, &h) != -1) return err(11, "空指针应该报错");
+}
+
+test "tlsa_rec：Certificate 取叶证书 + 握手消息头往返" {
+    char body[256] = { 0 };
+    char msg[128] = { 0 };
+    const u8 *der = 0;
+    int dlen = 0;
+    TlsaMsg m = { 0 };
+    int n = 0;
+    int i = 0;
+
+    /* ctx_len(0) | list_len(u24) | cert_len(u24) | cert(4) | ext_len(0) */
+    n = 0;
+    body[n++] = 0;                      /* ctx_len = 0 */
+    body[n++] = 0;
+    body[n++] = 0;
+    body[n++] = 3 + 4 + 2;              /* list_len = cert_len 3 + DER 4 + ext 2 */
+    body[n++] = 0;
+    body[n++] = 0;
+    body[n++] = 4;
+    for (i = 0; i < 4; i++)
+        body[n++] = (char)(0x11 + i);
+    body[n++] = 0;
+    body[n++] = 0;                      /* 叶证书之后 0 个扩展 */
+    if (tlsa_rec_cert_leaf(body, n, &der, &dlen) != 1)
+        return err(1, "Certificate 解不出来");
+    if (dlen != 4 || (int)(unsigned char)der[0] != 0x11
+        || (int)(unsigned char)der[3] != 0x14)
+        return err(2, "叶证书指针/长度不对");
+    if (tlsa_rec_cert_leaf(body, 6, &der, &dlen) != -1) return err(3, "截断应该报错");
+    if (tlsa_rec_cert_leaf(0, n, &der, &dlen) != -1) return err(4, "空指针应该报错");
+    /* 握手消息头：type + u24 长度 */
+    n = tlsa_rec_msg_put(msg, (int)sizeof msg, TLSA_HS_FINISHED,
+                         (const u8 *)"0123456789abcdef0123456789abcdef", 32);
+    if (n != 36) return err(5, "消息总长应该是 4 + 32");
+    if (tlsa_rec_msg_parse(msg, 4, &m) != 0) return err(6, "只有头应该要更多");
+    if (m.type != TLSA_HS_FINISHED || m.len != 32 || m.total != 36)
+        return err(7, "头里的类型/长度不对");
+    if (tlsa_rec_msg_parse(msg, n, &m) != 1 || m.total != n)
+        return err(8, "完整消息应该返回 1");
+    if (tlsa_rec_msg_put(msg, 8, TLSA_HS_FINISHED, (const u8 *)"x", 32) != -1)
+        return err(9, "cap 不够应该拒绝");
+    if (tlsa_rec_msg_parse(0, n, &m) != -1) return err(10, "空指针应该报错");
+}
+
+test "tlsa_rec：expand_label 的 label 隔离性与失败路径" {
+    u8 secret[32] = { 0 };
+    u8 k1[32] = { 0 };
+    u8 k2[32] = { 0 };
+    u8 iv1[12] = { 0 };
+    u8 iv2[12] = { 0 };
+    int i = 0;
+
+    for (i = 0; i < 32; i++)
+        secret[i] = (u8)(i + 1);
+    if (tlsa_rec_expand_label("key", secret, 32, 0, 0, k1, 32) != 1)
+        return err(1, "expand_label 失败");
+    if (tlsa_rec_expand_label("key", secret, 32, 0, 0, k2, 32) != 1)
+        return err(2, "expand_label 第二次失败");
+    if (memcmp(k1, k2, 32) != 0) return err(3, "同样的输入必须得到同样的输出（派生是纯函数）");
+    if (tlsa_rec_traffic_key(secret, k2) != 1 || memcmp(k1, k2, 32) != 0)
+        return err(4, "traffic_key 必须等于 expand_label(\"key\")");
+    if (tlsa_rec_traffic_iv(secret, iv1) != 1
+        || tlsa_rec_traffic_iv(secret, iv2) != 1
+        || memcmp(iv1, iv2, 12) != 0)
+        return err(5, "traffic_iv 必须稳定");
+    if (memcmp(k1, iv1, 12) == 0) return err(6, "key 与 iv 两个 label 的结果不该相同");
+    if (tlsa_rec_expand_label(0, secret, 32, 0, 0, k1, 32) != -1
+        || tlsa_rec_expand_label("key", 0, 32, 0, 0, k1, 32) != -1)
+        return err(7, "空 label / 空 secret 应该拒绝");
+    if (tlsa_rec_expand_label("key", secret, 0, 0, 0, k1, 32) != -1
+        || tlsa_rec_expand_label("key", secret, 32, 0, 0, 0, 32) != -1)
+        return err(8, "secret 长度 0 / 空输出应该拒绝");
+    if (tlsa_rec_expand_label("key", secret, 32, 0, 256, k1, 32) != -1)
+        return err(9, "ctx 超过 255 应该拒绝");
+}
