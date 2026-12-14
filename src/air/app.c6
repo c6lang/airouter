@@ -15,15 +15,18 @@
  *     hc_mark_close 覆盖；`hey` 压测默认复用连接，是 ≥95% 性能门禁的硬前提；
  *   - 方法校验：/v1/* 与 /mcp、/admin/mcp、/auth/login 只收 POST，
  *     探针/元数据只收 GET；未知路径 404；
- *   - 连接上限按 cfg->max_conns 计数，超限回 503 并关；计数用 defer 归还；
- *   - 多 worker 本轮仍单线程：v2 运行时的任务表/等待集是进程级单线程状态
- *     （rt.c6 无锁），线程编排与 SO_REUSEPORT 监听归 M9 的 air.cluster；
- *   - 超时（air.timer）/ state 轮询 / usage 刷新属于 M9b 第 2 部分，本文件
- *     不启动后台线程。
+ *   - 连接上限按 cfg->max_conns 计数（air.cluster 的原子计数），超限回 503
+ *     并关；计数用 defer 归还；
+ *   - 多 worker：v2 运行时的任务表/等待集/当前任务是进程级无锁 static
+ *     （rt.c6 写明「单线程的进程级状态」），多线程各自 __c6_co_run() 会共享
+ *     同一任务表。实测 4 线程会把 A 的任务用 B 的 fd 就绪唤醒（read 落到
+ *     空 fd 返回 -11）。因此本文件只跑 1 个事件循环，cluster 记录请求数并
+ *     打降级告警；真正多 worker 需先改 rt.c6 调度器为 __thread，不在本模块；
+ *   - state 轮询 / timer 收割由 main 调 cluster_run 起，本文件不启动后台线程。
  *
  * 为什么监听在这里而不是 cluster_run：cluster 要调 app_serve_conn，app 要调
- * cluster 的 handler，双向 import 是编译错误。M9 的解法是把连接循环搬进
- * cluster（cluster 反向 import air.app，main 直接调 cluster_run）。
+ * cluster 的 handler，双向 import 是编译错误。所以监听与连接循环留在 app，
+ * cluster 只做启动编排与跨线程共享的计数/端点。
  */
 #include <stdio.h>
 #include <string.h>
@@ -81,10 +84,8 @@ static const char APP_501[] = "{\"error\":{\"message\":\"not implemented\","
 /* 启动时从 cfg 抄一次，之后只读（AGENTS §0.2.6 允许的 cfg 只读全局） */
 static int app_max_conns = 0;            /* 0 = 不限 */
 static i64 app_cfg_max_body = APP_MAX_BODY_DEFAULT;
-/* 单线程事件循环假设：只在 worker 线程的协程上下文里改，不需要原子。
- * 若 M9 改多线程 worker，这里必须换成 std.core.atomic 并把 accept 前的
- * 准入也原子化。 */
-static int app_conn_cur = 0;
+/* 连接数由 air.cluster 的原子计数持有（cluster_conns / try_acquire），
+ * 这样 /metrics 能看到当前活跃连接，将来多 worker 时准入也不会超发。 */
 
 static const char *app_reason(int status)
 {
@@ -397,6 +398,10 @@ static async int app_handle(void *hp)
 
     if (!c || !r)
         return 0;
+    /* 指标计数点：每个解析完整的请求计一次总数，在处理期间计在飞 */
+    air.cluster.cluster_requests_inc();
+    air.cluster.cluster_inflight_inc();
+    defer air.cluster.cluster_inflight_dec();
     path = app_path_of(r->target);
     gate = app_method_gate(r->method, path);
     if (gate == 404) {
@@ -463,20 +468,6 @@ static async int app_read_req(void *hp)
     }
 }
 
-/* 连接上限：纯函数方便单测；cur < max 才准入，max <= 0 表示不限 */
-static int app_conn_try_acquire(int cur, int max)
-{
-    if (max <= 0)
-        return 1;
-    return cur < max ? 1 : 0;
-}
-
-static void app_conn_release(void)
-{
-    if (app_conn_cur > 0)
-        app_conn_cur--;
-}
-
 /* 请求体上限：优先 State 快照的 lim.max_request_bytes，取不到用启动配置。
  * state_acquire/release 是同步段，绝不跨 await 持有引用（否则旧快照泄漏）。 */
 static i64 app_max_body(void)
@@ -515,11 +506,11 @@ async int app_serve_conn(void *arg)
 
     if (fd < 0)
         return -1;
-    if (!app_conn_try_acquire(app_conn_cur, app_max_conns))
+    /* 准入也走 cluster 的原子 CAS：计数被 /metrics 读取，满额绝不超发 */
+    if (!air.cluster.cluster_conn_try_acquire(app_max_conns))
         return await app_reject_overload(fd);
-    app_conn_cur++;
     /* 用 defer 保证每条退出路径（EOF、解析错、handler 关、IO 错）都归还额度 */
-    defer app_conn_release();
+    defer air.cluster.cluster_conn_release();
 
     c = hc_new(fd, app_max_body());
     if (!c) {
@@ -627,15 +618,14 @@ int app_run(Cfg *cfg)
      * State.lim.max_request_bytes，取不到才用这里的 cfg 值。 */
     app_max_conns = cfg->max_conns;
     app_cfg_max_body = cfg->max_request_bytes;
-    app_conn_cur = 0;
     for (i = 0; i < cfg->listen.len && i < 127; i++)
         addr[i] = cfg->listen.data[i];
     addr[i] = 0;
-    /* cfg->workers > 1 本轮仍按单事件循环跑：v2 运行时的任务表/等待集是
-     * 进程级单线程状态（rt.c6 无锁），多线程各自 __c6_co_run() 会互相踩；
-     * SO_REUSEPORT 监听与 worker 编排归 M9 的 air.cluster。 */
-    printf("airouter %s listening on %s (single event loop, keep-alive, "
-           "max_conns=%d)\n", AIR_VERSION, addr, cfg->max_conns);
+    /* 只跑一个事件循环：v2 调度器全局单线程（见文件头），cluster_run 已把
+     * 请求/实际 worker 数记下并打过降级告警。 */
+    printf("airouter %s listening on %s (workers=%d, keep-alive, "
+           "max_conns=%d)\n", AIR_VERSION, addr,
+           air.cluster.cluster_workers_active(), cfg->max_conns);
     fflush(stdout);
     co app_accept_loop(lfd);
     for (;;)
@@ -835,31 +825,28 @@ test "方法允许表：GET/POST 各守一边，未知路径 404" {
         return err(11, "route none");
 }
 
-test "连接上限：cur < max 才准入，<=0 表示不限，计数配对归还" {
-    if (!app_conn_try_acquire(0, 2))
-        return err(1, "0 < 2 应准入");
-    if (!app_conn_try_acquire(1, 2))
-        return err(2, "1 < 2 应准入");
-    if (app_conn_try_acquire(2, 2))
-        return err(3, "2 >= 2 应拒绝");
-    if (app_conn_try_acquire(7, 2))
-        return err(4, "超限应拒绝");
-    if (!app_conn_try_acquire(1000000, 0))
-        return err(5, "max<=0 不限");
-    app_conn_cur = 0;
-    app_max_conns = 1;
-    if (!app_conn_try_acquire(app_conn_cur, app_max_conns))
-        return err(6, "空载应准入");
-    app_conn_cur++;
-    if (app_conn_try_acquire(app_conn_cur, app_max_conns))
-        return err(7, "满额后应拒绝");
-    app_conn_release();
-    if (app_conn_cur != 0)
-        return err(8, "归还后应回到 0");
-    app_conn_release();
-    if (app_conn_cur != 0)
-        return err(9, "重复归还不能变负");
-    app_max_conns = 0;
+test "连接上限：cluster 原子计数按 max 准入，归还配对不变负" {
+    i64 base = air.cluster.cluster_conns();
+    int max = (int)base + 2;
+
+    if (!air.cluster.cluster_conn_try_acquire(max))
+        return err(1, "空额应准入");
+    if (!air.cluster.cluster_conn_try_acquire(max))
+        return err(2, "第二个应准入");
+    if (air.cluster.cluster_conn_try_acquire(max))
+        return err(3, "满额应拒绝");
+    if (air.cluster.cluster_conns() != base + 2)
+        return err(4, "计数应为 base+2");
+    air.cluster.cluster_conn_release();
+    air.cluster.cluster_conn_release();
+    air.cluster.cluster_conn_release();
+    if (air.cluster.cluster_conns() != base)
+        return err(5, "归还后回 base 且不变负");
+    if (!air.cluster.cluster_conn_try_acquire(0))
+        return err(6, "max<=0 不限");
+    air.cluster.cluster_conn_release();
+    if (air.cluster.cluster_conns() != base)
+        return err(7, "最终回 base");
 }
 
 test "app_path_of：剥离 query、无 query 原样、空 path 边界" {
