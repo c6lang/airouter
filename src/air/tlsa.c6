@@ -1,0 +1,1170 @@
+/* air.tlsa：非阻塞 TLS 1.3 客户端 —— air.up 的传输层（DESIGN §5.10 / §13）。
+ *
+ * 本文件只放**跟 fd 和握手顺序有关**的东西：pin 归一化与比对、ClientHello
+ * 构造、握手状态机、非阻塞读写、冻结对外接口。记录层编解码、密钥调度、握手
+ * 报文解析这些能脱离 socket 单测的部分在 air.tlsa_rec（纯函数、无线程、无
+ * await）。
+ *
+ * 依赖：air.base、air.util（str_eq_ct/hex）、air.tlsa_rec、std.core.types、
+ *       std.net.x25519、std.encoding.{random,sha256}。
+ * 不做：不做 TLS 服务端、不做证书**签名**验证（std 无 RSA/ECDSA 验签）、
+ *       不做会话恢复/0-RTT/KeyUpdate 发送、不 close(fd)（fd 的生命周期归
+ *       air.up 的连接池）。
+ *
+ * 为什么这一层是 `async` 而不是阻塞：一个 worker 线程只有一条
+ * `__c6_co_run()` 事件循环，任何一次阻塞 read 都会把整个线程上成百上千条
+ * 连接一起冻住（AGENTS §3）。所以每个 IO 点都是「先乐观 read/send，只有
+ * EAGAIN 才 `await c6_io(fd, EV)`」——乐观那步让数据已在 socket 里的常见
+ * 情形完全不进 epoll，EAGAIN 那步把**任务**挂起而不是线程。
+ *
+ * 为什么不 import std.net.{tlsrec,quictls,tlskdf}（尽管 AGENTS §0 要求优先
+ * 复用 std）：它们都会拉进 std.text.str（定义 `struct Str`），与本工程的
+ * `typedef char[:] StrS` 在 `c6c test` 的单个 TU 里必撞。记录层/密钥调度/报文
+ * 布局由 air.tlsa_rec 自己实现（AEAD、HKDF、SHA-256 仍来自 std）。
+ *
+ * 为什么只报一个套件：AEAD 只实现了 TLS_CHACHA20_POLY1305_SHA256(0x1303)，
+ * 报 0x1301/0x1302 而解不开是「握手成功但数据全坏」，比连不上更糟。
+ *
+ * 为什么 pin 是必须的缓解手段：本模块不验证书签名，中间人可用任意证书完成
+ * 握手。pin = 叶证书 DER 的 SHA-256，任何字节差异都会让摘要全变，等价 HPKP
+ * 级别的绑定。未配 pin 时只做链路结构校验 → 存在中间人风险，调用方必须知情。
+ *
+ * 缓冲策略（每连接一次 malloc，之后热路径零分配）：
+ *   raw  —— 未成帧的 TCP 字节（一条记录可能跨多次 read）；
+ *   hb   —— 握手期是消息重组缓冲，握手后是应用明文缓冲；
+ *   obuf —— 出站记录（必须和 raw 分开：入站方向可能还有半条记录躺在 raw 里，
+ *           用它编码出站会踩掉）；
+ *   peer_pin / pinhex —— 叶证书摘要与归一化后的 pin。
+ */
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+
+module air.tlsa;
+
+import std.core.types;
+import std.encoding.random;
+import std.encoding.sha256;
+import std.net.x25519;
+import air.tlsa_rec;
+import air.base;
+import air.util;
+
+#define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
+
+typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import 是文本包含会撞 */
+
+/* 槽号由 errbase.def 钉在 0x6113 */
+enum Error {
+    OK = 0, INVAL = 1, NOMEM = 2, NOTFOUND = 3, DENIED = 4,
+    CONFLICT = 5, UNSUP = 6, IO = 7, PARSE = 8, LIMIT = 9,
+    EXPIRED = 10, STATE = 11
+};
+
+/* tlsa_error 的取值（冻结接口：0 无 / 1 IO / 2 协议 / 3 pin / 4 套件）。
+ * 与 air.up.up_error_class 的对应：只有 1（IO）是连接级故障，可以换一条
+ * 连接或换供应商重试；2/3/4 换多少次都一样（协议、信任、套件不兼容）。 */
+#define TLSA_E_NONE  0
+#define TLSA_E_IO    1
+#define TLSA_E_PROTO 2
+#define TLSA_E_PIN   3
+#define TLSA_E_SUITE 4
+
+/* 记录层。TLSA_REC_MAX 是 RFC 8446 §5.2 允许的记录体上限（2^14 + 256，
+ * 多出来的 256 字节是给 TLSInnerPlaintext 的填充留的余量）。 */
+#define TLSA_HDR       5
+#define TLSA_TAG       16
+#define TLSA_PLAIN_MAX 16384
+#define TLSA_REC_MAX   16640
+#define TLSA_RAW_MAX   (TLSA_HDR + TLSA_REC_MAX)          /* 16645 */
+#define TLSA_INNER_MAX (TLSA_REC_MAX - TLSA_TAG)          /* 16624 */
+#define TLSA_HS_MSG_MAX 16384
+/* hb 要同时容下「一条完整的握手消息」和「随后到手的一条最大记录」 */
+#define TLSA_HB_MAX    (TLSA_HS_MSG_MAX + 4 + TLSA_INNER_MAX)
+#define TLSA_WIRE_MAX  (TLSA_HDR + TLSA_PLAIN_MAX + 1 + TLSA_TAG)
+#define TLSA_HELLO_MAX 768
+#define TLSA_SNI_MAX   255
+
+/* 内容类型（宏不跨 import 传递，AGENTS §1：本文件自己定义） */
+#define TLSA_CT_CCS       20
+#define TLSA_CT_ALERT     21
+#define TLSA_CT_HANDSHAKE 22
+#define TLSA_CT_APPDATA   23
+
+/* 握手消息类型 */
+#define TLSA_HS_SERVER_HELLO 2
+#define TLSA_HS_CERTIFICATE  11
+#define TLSA_HS_FINISHED     20
+
+/* 扩展编号 / 命名组 / 签名算法：ClientHello 里要发出去的那些 */
+#define TLSA_EXT_SERVER_NAME        0x0000
+#define TLSA_EXT_SUPPORTED_GROUPS   0x000a
+#define TLSA_EXT_SIGNATURE_ALGOS    0x000d
+#define TLSA_EXT_ALPN               0x0010
+#define TLSA_EXT_SUPPORTED_VERSIONS 0x002b
+#define TLSA_EXT_PSK_MODES          0x002d
+#define TLSA_EXT_KEY_SHARE          0x0033
+
+#define TLSA_GROUP_X25519          0x001d
+#define TLSA_SIG_RSA_PSS_SHA256    0x0804
+#define TLSA_SIG_RSA_PKCS1_SHA256  0x0401
+#define TLSA_SIG_ECDSA_P256_SHA256 0x0403
+#define TLSA_SIG_ED25519           0x0807
+
+#define TLSA_CHACHA      0x1303
+#define TLSA_VERSION_13  0x0304
+
+/* pin：归一化后允许 62..64 个 hex 字符（62 = 31 字节前缀 pin，248 位仍然
+ * 强；再短就不是「绑定」而是「提示」了，直接拒绝）。 */
+#define TLSA_PIN_HEX_MIN  62
+#define TLSA_PIN_HEX_MAX  64
+/* 归一化缓冲的上限必须**大于** 64 + 6：带前缀的 64 hex 串正好 70 个字符，
+ * 取 70 会把第 70 个字符当超长拒掉（"sha256:<pin>" 这种写法反而过不了）。 */
+#define TLSA_PIN_NORM_MAX (TLSA_PIN_HEX_MAX + 16)  /* 80 */
+#define TLSA_PIN_TEXT_MAX 128
+
+
+struct Tlsa {
+    int fd;
+    int err;                    /* TLSA_E_* */
+    int ready;                  /* 握手完成、可以读写应用数据 */
+    int eof;                    /* 对端关了 TCP（记录边界或半条记录） */
+    TlsaRec tx;
+    TlsaRec rx;
+    /* 握手期状态：transcript、密钥表、我方 ECDHE 私钥、收到的消息标记 */
+    Sha256 th;
+    TlsaSecrets sec;
+    Dh dh;
+    int got_sh;
+    int got_fin;
+    /* pin：pinhex 是**归一化**后的 hex（小写、无分隔符、无 "sha256" 前缀），
+     * pinlen = 0 表示调用方没配 pin；peer_pin 是握手中实际拿到的摘要。 */
+    char pinhex[TLSA_PIN_HEX_MAX + 1];
+    int pinlen;
+    char peer_pin[TLSA_PIN_HEX_MAX + 1];
+    int have_pin;
+    /* 缓冲。rawlen = raw 里还没成帧的字节；plen/poff = hb 里的应用明文窗口 */
+    int rawlen;
+    int plen;
+    int poff;
+    char raw[TLSA_RAW_MAX];
+    char hb[TLSA_HB_MAX];
+    char obuf[TLSA_WIRE_MAX];
+};
+
+/* 这个错误码能不能换一条连接重试（air.up.up_error_class 一侧的判据） */
+int tlsa_retryable(int err)
+{
+    return err == TLSA_E_IO ? 1 : 0;
+}
+
+/* ---- pin（叶证书 DER 的 sha256 绑定） ---- */
+
+/* 是不是 pin 里的分隔符：openssl 的 -fingerprint 用 ':'，配置文件里有人写
+ * '-' 或空格，还有人写 "sha256=<hex>" 的 '='。 */
+static int tlsa_pin_sep(int c)
+{
+    return c == ':' || c == '-' || c == '=' || c == ' ' || c == '\t'
+           || c == '\r' || c == '\n';
+}
+
+/* 跳过从 i 开始的一串分隔符 */
+static int tlsa_pin_skip(StrS pin, int i)
+{
+    while (i < pin.len && tlsa_pin_sep((int)(unsigned char)pin.data[i]))
+        i++;
+    return i;
+}
+
+/* 从 i 开始是不是 "sha256"（大小写不敏感）。前缀必须**在逐字符校验之前**
+ * 摘掉：'s' 不是 hex，先校验的话 "sha256:<pin>" 这种最常见的写法会被判成
+ * 「非法字符」，而不是被当成带前缀的 pin。 */
+static int tlsa_pin_has_tag(StrS pin, int i)
+{
+    if (pin.len - i < 6)
+        return 0;
+    return air.util.str_ieq((StrS){ pin.data + i, 6 }, S("sha256"));
+}
+
+/* 归一化 pin：摘 "sha256" 前缀，去空白/':'/'-'/'='（openssl -fingerprint 与
+ * 配置文件里的写法），小写化。返回 hex 字符数，非法字符或超长返回 -1——除
+ * hex 与分隔符以外一律拒绝，静默忽略会让人以为「配了 pin」而实际配的是垃圾。 */
+static int tlsa_pin_norm(StrS pin, char *out, int cap)
+{
+    int n = 0;
+    int i = 0;
+
+    if (!out || cap < TLSA_PIN_NORM_MAX + 1)
+        return -1;
+    if (pin.len > 0 && !pin.data)
+        return -1;
+    i = tlsa_pin_skip(pin, 0);
+    if (tlsa_pin_has_tag(pin, i)) {
+        i += 6;
+        i = tlsa_pin_skip(pin, i);
+    }
+    for (; i < pin.len; i++) {
+        int c = (int)(unsigned char)pin.data[i];
+
+        if (tlsa_pin_sep(c))
+            continue;
+        if (c >= 'A' && c <= 'F')
+            c += 'a' - 'A';
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return -1;
+        if (n >= TLSA_PIN_NORM_MAX)
+            return -1;
+        out[n++] = (char)c;
+    }
+    out[n] = 0;
+    return n;
+}
+
+/* 归一化后的 hex 与摘要比较：1 匹配 / 0 不匹配 / -1 格式非法。
+ * 比较走 air.util.str_eq_ct（AGENTS §0.2.8：鉴权类比较必须常数时间）。 */
+static int tlsa_pin_hex_eq(StrS hex, const u8 *digest32)
+{
+    u8 want[32] = { 0 };
+    int nb = 0;
+
+    if (!digest32 || hex.len < TLSA_PIN_HEX_MIN || hex.len > TLSA_PIN_HEX_MAX
+        || (hex.len % 2) != 0)
+        return -1;
+    nb = hex.len / 2;
+    if (air.util.hex_decode(hex, want, (int)sizeof want) != nb)
+        return -1;
+    return air.util.str_eq_ct((StrS){ (char *)want, nb },
+                              (StrS){ (char *)digest32, nb });
+}
+
+/* 公开入口（纯函数，测试直接打）：1 / 0 / -1 */
+int tlsa_pin_match(StrS pin, const u8 *digest32)
+{
+    char hex[TLSA_PIN_TEXT_MAX] = { 0 };
+    int n = 0;
+
+    n = tlsa_pin_norm(pin, hex, (int)sizeof hex);
+    if (n < 0)
+        return -1;
+    return tlsa_pin_hex_eq((StrS){ hex, n }, digest32);
+}
+
+/* ---- ClientHello 构造（纯函数：不碰 fd、不取随机数，测试可断言字节） ---- */
+
+/* 追加一个扩展（4 字节头 + body），返回新偏移；放不下 -1 */
+static int tlsa_put_ext(u8 *p, int off, int cap, int type, const u8 *body,
+                        int blen)
+{
+    if (!p || blen < 0 || off + 4 + blen > cap || (blen > 0 && !body))
+        return -1;
+    tlsa_rec_put16(p + off, type);
+    tlsa_rec_put16(p + off + 2, blen);
+    if (blen > 0)
+        memcpy(p + off + 4, body, (size_t)blen);
+    return off + 4 + blen;
+}
+
+/* 固定部分：占位消息头 + version/random/session_id/套件/压缩方法，返回扩展
+ * 总长字段的偏移。legacy_version 钉 0x0303（1.3 的真实版本走
+ * supported_versions）；random 是抗降级熵源必须每次新取；session_id 32 随机
+ * 只用于 middlebox 兼容模式，让老设备以为在做会话恢复而不打断握手。 */
+static int tlsa_hello_fixed(u8 *p, int cap, const u8 *rnd, const u8 *sid)
+{
+    int n = 4;
+
+    if (cap < 4 + 2 + 32 + 33 + 4 + 2)
+        return -1;
+    tlsa_rec_put16(p + n, 0x0303);
+    n += 2;
+    memcpy(p + n, rnd, 32);
+    n += 32;
+    p[n++] = 32;
+    memcpy(p + n, sid, 32);
+    n += 32;
+    tlsa_rec_put16(p + n, 2);           /* cipher_suites 只一个 */
+    n += 2;
+    tlsa_rec_put16(p + n, TLSA_CHACHA);
+    n += 2;
+    p[n++] = 1;                         /* compression_methods: null */
+    p[n++] = 0;
+    return n;
+}
+
+/* 扩展区。顺序照参考实现（不少中间设备对顺序有偏见）：缺 server_name 会选
+ * 错虚拟主机，缺 signature_algorithms 有些服务端直接拒握手，缺
+ * psk_key_exchange_modes 部分实现报 missing extension。ALPN 报 http/1.1：
+ * 上游只走 HTTP/1.1（DESIGN §13 第 6 条），免得到 h2 之后我们不会说。 */
+static int tlsa_hello_exts(u8 *p, int cap, int n, StrS sni, const u8 *pub32)
+{
+    u8 b[TLSA_SNI_MAX + 16] = { 0 };
+    static const int sigs[4] = {
+        TLSA_SIG_RSA_PSS_SHA256, TLSA_SIG_ECDSA_P256_SHA256,
+        TLSA_SIG_RSA_PKCS1_SHA256, TLSA_SIG_ED25519
+    };
+    int e = n;
+    int i = 0;
+
+    n += 2;                             /* 扩展总长占位 */
+#define TLSA_ADD_EXT(type_, blen_)                                          \
+    do {                                                                    \
+        int m_ = tlsa_put_ext(p, n, cap, (type_), b, (blen_));              \
+        if (m_ < 0)                                                         \
+            return -1;                                                      \
+        n = m_;                                                             \
+    } while (0)
+    if (sni.len > 0) {                  /* server_name（IP 直连时不发） */
+        tlsa_rec_put16(b, 3 + sni.len);
+        b[2] = 0;                       /* host_name */
+        tlsa_rec_put16(b + 3, sni.len);
+        memcpy(b + 5, sni.data, (size_t)sni.len);
+        TLSA_ADD_EXT(TLSA_EXT_SERVER_NAME, 5 + sni.len);
+    }
+    tlsa_rec_put16(b, 2);               /* supported_groups: 只有 X25519 */
+    tlsa_rec_put16(b + 2, TLSA_GROUP_X25519);
+    TLSA_ADD_EXT(TLSA_EXT_SUPPORTED_GROUPS, 4);
+    tlsa_rec_put16(b, 2 * 4);           /* signature_algorithms */
+    for (i = 0; i < 4; i++)
+        tlsa_rec_put16(b + 2 + i * 2, sigs[i]);
+    TLSA_ADD_EXT(TLSA_EXT_SIGNATURE_ALGOS, 2 + 2 * 4);
+    b[0] = 2;                           /* supported_versions: 只有 1.3 */
+    tlsa_rec_put16(b + 1, TLSA_VERSION_13);
+    TLSA_ADD_EXT(TLSA_EXT_SUPPORTED_VERSIONS, 3);
+    tlsa_rec_put16(b, 4 + 32);          /* key_share: 单个 X25519 */
+    tlsa_rec_put16(b + 2, TLSA_GROUP_X25519);
+    tlsa_rec_put16(b + 4, 32);
+    memcpy(b + 6, pub32, 32);
+    TLSA_ADD_EXT(TLSA_EXT_KEY_SHARE, 6 + 32);
+    tlsa_rec_put16(b, 1 + 8);           /* ALPN: http/1.1 */
+    b[2] = 8;
+    memcpy(b + 3, "http/1.1", 8);
+    TLSA_ADD_EXT(TLSA_EXT_ALPN, 11);
+    b[0] = 1;                           /* psk_key_exchange_modes: psk_dhe_ke */
+    b[1] = 1;
+    TLSA_ADD_EXT(TLSA_EXT_PSK_MODES, 2);
+#undef TLSA_ADD_EXT
+    if (n - e - 2 > 0xffff)
+        return -1;
+    tlsa_rec_put16(p + e, n - e - 2);
+    return n;
+}
+
+/* 构造完整 ClientHello（含 4 字节消息头），返回总长；-1 = 参数错/放不下。
+ * `random32`/`sid32` 各 32 字节，`pub32` 是 X25519 公钥。 */
+int tlsa_hello_build(StrS sni, const u8 *random32, const u8 *sid32,
+                     const u8 *pub32, char *out, int cap)
+{
+    u8 *p = (u8 *)out;
+    int n = 0;
+
+    if (!random32 || !sid32 || !pub32 || !out || cap <= 0)
+        return -1;
+    if (sni.len < 0 || sni.len > TLSA_SNI_MAX)
+        return -1;
+    if (sni.len > 0 && !sni.data)
+        return -1;
+    n = tlsa_hello_fixed(p, cap, random32, sid32);
+    if (n < 0)
+        return -1;
+    n = tlsa_hello_exts(p, cap, n, sni, pub32);
+    if (n < 0)
+        return -1;
+    p[0] = 1;                           /* client_hello */
+    p[1] = (u8)(((n - 4) >> 16) & 0xff);
+    p[2] = (u8)(((n - 4) >> 8) & 0xff);
+    p[3] = (u8)((n - 4) & 0xff);
+    return n;
+}
+
+static Tlsa *tlsa_new(int fd)
+{
+    Tlsa *s = (Tlsa *)malloc(sizeof(Tlsa));
+
+    if (!s)
+        return 0;
+    memset(s, 0, sizeof *s);
+    s->fd = fd;
+    tlsa_rec_init(&s->tx);
+    tlsa_rec_init(&s->rx);
+    return s;
+}
+
+/* 整个结构 memset 再 free：里面有关键密钥材料（key/iv、secret、ECDHE 私钥）。 */
+static void tlsa_free(Tlsa *s)
+{
+    if (!s)
+        return;
+    memset(s, 0, sizeof *s);
+    free(s);
+}
+
+/* 从 raw 头部丢掉 n 字节（剩下的前移，保持「未成帧字节永远在 raw[0..)」） */
+static void tlsa_drop(Tlsa *s, int n)
+{
+    if (!s || n <= 0 || n > s->rawlen)
+        return;
+    if (n < s->rawlen)
+        memmove(s->raw, s->raw + n, (size_t)(s->rawlen - n));
+    s->rawlen -= n;
+}
+
+/* 写满 n 字节。只有 EAGAIN/部分写才 await 可写；MSG_NOSIGNAL 避免
+ * 对端已经关闭时把进程打成 SIGPIPE。 */
+static async int tlsa_send_all(int fd, const char *p, int n)
+{
+    int off = 0;
+
+    while (off < n) {
+        long w = (long)send(fd, p + off, (usize)(n - off), MSG_NOSIGNAL);
+
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                return -1;
+            w = 0;
+        }
+        off += (int)w;
+        if (off < n) {
+            int rev = await c6_io(fd, C6_CO_EV_WRITE);
+
+            if (rev <= 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+/* 读一批裸字节：>0 字节 / 0 EOF / -1 错。先乐观 read，EAGAIN 才挂起。 */
+static async int tlsa_recv_some(int fd, char *p, int cap)
+{
+    for (;;) {
+        long n = (long)read(fd, p, (usize)cap);
+
+        if (n > 0)
+            return (int)n;
+        if (n == 0)
+            return 0;
+        if (errno == EINTR)
+            continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            return -1;
+        {
+            int rev = await c6_io(fd, C6_CO_EV_READ);
+
+            if (rev <= 0)
+                return -1;
+        }
+    }
+}
+
+/* 保证 raw 里至少有一条**完整**记录：1 有 / 0 对端 EOF / -1 错 */
+static async int tlsa_need_rec(void *h)
+{
+    Tlsa *s = (Tlsa *)h;
+
+    for (;;) {
+        int body = 0;
+        int m = tlsa_rec_frame(s->raw, s->rawlen, &body);
+        int room = TLSA_RAW_MAX - s->rawlen;
+        int got = 0;
+
+        if (m > 0)
+            return 1;
+        if (m < 0 || room <= 0) {
+            s->err = TLSA_E_PROTO;      /* 头非法，或缓冲满到切不出记录 */
+            return -1;
+        }
+        got = await tlsa_recv_some(s->fd, s->raw + s->rawlen, room);
+        if (got < 0) {
+            s->err = TLSA_E_IO;
+            return -1;
+        }
+        if (got == 0) {
+            s->eof = 1;
+            return 0;
+        }
+        s->rawlen += got;
+    }
+}
+
+/* 取 raw 头部那条完整记录：明文字节数写进 dst（出 inner 内容类型），
+ * 消费掉这条记录。返回 >0 明文字节 / 0 该跳过 / -1 错。 */
+static int tlsa_take_rec(Tlsa *s, char *dst, int cap, int *inner)
+{
+    int body = 0;
+    int m = tlsa_rec_frame(s->raw, s->rawlen, &body);
+    int type = 0;
+    int n = 0;
+
+    if (m <= 0) {
+        s->err = TLSA_E_PROTO;          /* 调用方必须先用 tlsa_need_rec */
+        return -1;
+    }
+    type = (int)(unsigned char)s->raw[0];
+    if (inner)
+        *inner = type;
+    if (type == TLSA_CT_CCS) {
+        /* 中间设备在 ServerHello 之后可能塞一个明文 change_cipher_spec：
+         * 它**不**过 AEAD，内容必须正好是 0x01，用密文密钥去解必然失败。 */
+        if (body != 1 || (unsigned char)s->raw[TLSA_HDR] != 1) {
+            s->err = TLSA_E_PROTO;
+            return -1;
+        }
+        tlsa_drop(s, m);
+        return 0;
+    }
+    n = tlsa_rec_open(&s->rx, s->raw, m, dst, cap, inner);
+    if (n < 0) {
+        s->err = TLSA_E_PROTO;          /* tag 不对 / 长度不符 / 外层类型不对 */
+        return -1;
+    }
+    tlsa_drop(s, m);
+    return n;
+}
+
+/* --- 握手 --- */
+
+/* 归一化 pin 存进会话。StrS 是视图，异步帧里的调用方串不该被长期持有；
+ * 「不是 hex / 太短」的配置在这里就判死，不等握手完才发现。 */
+static int tlsa_pin_prepare(Tlsa *s, StrS pin)
+{
+    char buf[TLSA_PIN_TEXT_MAX] = { 0 };
+    int n = 0;
+
+    s->pinlen = 0;
+    if (pin.len <= 0)
+        return 0;                       /* 没配 pin：只剩链路结构校验 */
+    n = tlsa_pin_norm(pin, buf, (int)sizeof buf);
+    if (n < TLSA_PIN_HEX_MIN || n > TLSA_PIN_HEX_MAX || (n % 2) != 0)
+        return -1;
+    memcpy(s->pinhex, buf, (size_t)n);
+    s->pinhex[n] = 0;
+    s->pinlen = n;
+    memset(buf, 0, sizeof buf);
+    return 0;
+}
+
+/* 发 ClientHello：随机数 → X25519 私钥 → 组包 → 明文记录发出 → 喂 transcript。
+ * ClientHello 是握手的第一条记录，此时还没有任何密钥（明文模式）。 */
+static async int tlsa_hs_hello(void *h, StrS sni)
+{
+    Tlsa *s = (Tlsa *)h;
+    u8 priv[32] = { 0 };
+    u8 rnd[32] = { 0 };
+    u8 sid[32] = { 0 };
+    char ch[TLSA_HELLO_MAX] = { 0 };
+    int chn = 0;
+    int m = 0;
+    int rc = 0;
+
+    air.base.air_rand_bytes(priv, (int)sizeof priv);
+    air.base.air_rand_bytes(rnd, (int)sizeof rnd);
+    air.base.air_rand_bytes(sid, (int)sizeof sid);
+    rc = s->dh.init(priv);
+    memset(priv, 0, sizeof priv);       /* 私钥只在 X25519 里用一次 */
+    if (rc != 1) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    chn = tlsa_hello_build(sni, rnd, sid, s->dh.public_key(), ch,
+                           (int)sizeof ch);
+    if (chn <= 0) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    {
+        Sha256 *hp = &s->th;
+
+        hp->init();
+        hp->update(ch, (usize)chn);
+    }
+    m = tlsa_rec_seal(&s->tx, TLSA_CT_HANDSHAKE, ch, chn, s->obuf, TLSA_WIRE_MAX);
+    if (m <= 0) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    rc = await tlsa_send_all(s->fd, s->obuf, m);
+    if (rc != 0) {
+        s->err = TLSA_E_IO;
+        return -1;
+    }
+    return 0;
+}
+
+/* ServerHello：检版本/套件/组 → X25519 → 派生握手密钥 → 装 tx/rx 握手密钥。
+ * 装完密钥之后，客户端这边的下一条出站握手消息（Finished）就是加密的了。 */
+static int tlsa_hs_server_hello(Tlsa *s, const char *msg, int total)
+{
+    TlsaHello h = { 0 };
+    u8 shared[32] = { 0 };
+    u8 th[32] = { 0 };
+
+    if (s->got_sh || total <= 4) {
+        s->err = TLSA_E_PROTO;          /* 重复 ServerHello 是攻击特征 */
+        return -1;
+    }
+    if (tlsa_rec_hello_parse(msg + 4, total - 4, 1, &h) != 1) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    if (h.is_hrr) {
+        s->err = TLSA_E_PROTO;          /* 不做 HelloRetryRequest：只带 X25519 */
+        return -1;
+    }
+    if (h.suite != TLSA_CHACHA) {
+        s->err = TLSA_E_SUITE;          /* 选了没实现的套件 */
+        return -1;
+    }
+    if (!h.has_keyshare || h.key_share_len != 32
+        || h.group != TLSA_GROUP_X25519) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    if (h.has_supported_versions && h.supported_version != TLSA_VERSION_13) {
+        s->err = TLSA_E_PROTO;          /* 不是 1.3：本模块不降级 */
+        return -1;
+    }
+    {
+        Sha256 *hp = &s->th;
+
+        hp->update(msg, (usize)total);
+    }
+    if (s->dh.agree(shared, h.key_share) != 1) {
+        s->err = TLSA_E_PROTO;          /* 全零共享密钥 = 非法公钥（RFC 7748 §6.1） */
+        return -1;
+    }
+    if (tlsa_rec_th_snapshot(&s->th, th) != 0) {
+        memset(shared, 0, sizeof shared);
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    if (tlsa_rec_hs_secrets(&s->sec, h.suite, shared, (int)sizeof shared, th,
+                            (int)sizeof th) != 1) {
+        memset(shared, 0, sizeof shared);
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    memset(shared, 0, sizeof shared);   /* ECDHE 共享密钥用完即抹 */
+    if (tlsa_rec_install(&s->tx, s->sec.c_hs) != 0
+        || tlsa_rec_install(&s->rx, s->sec.s_hs) != 0) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    s->got_sh = 1;
+    return 0;
+}
+
+/* Certificate：取**叶证书** DER 的 sha256，配了 pin 就常数时间比对。
+ * 证书链的结构校验（有效期/主机名）不在这里：冻结接口没有那个开关，
+ * 由 air.up 按 provider.tls_verify 决定是否另做。 */
+static int tlsa_hs_cert(Tlsa *s, const char *body, int blen, const char *msg,
+                        int total)
+{
+    const u8 *der = 0;
+    int dlen = 0;
+    u8 d[32] = { 0 };
+    int pinok = 1;
+
+    if (tlsa_rec_cert_leaf(body, blen, &der, &dlen) != 1 || dlen <= 0) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    /* DER 差一个字节 → 摘要全变 → pin 不匹配。这就是「无签名验证」下的
+     * 唯一信任锚（DESIGN §13 第 2 条）。 */
+    sha256(der, (usize)dlen, d);
+    if (air.util.hex_encode(d, (int)sizeof d, s->peer_pin,
+                            (int)sizeof s->peer_pin) != TLSA_PIN_HEX_MAX) {
+        memset(d, 0, sizeof d);
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    s->have_pin = 1;
+    if (s->pinlen > 0)
+        pinok = tlsa_pin_hex_eq((StrS){ s->pinhex, s->pinlen }, d);
+    memset(d, 0, sizeof d);
+    if (pinok != 1) {
+        s->err = TLSA_E_PIN;
+        return -1;
+    }
+    {
+        Sha256 *hp = &s->th;
+
+        hp->update(msg, (usize)total);
+    }
+    return 0;
+}
+
+/* server Finished：先验 verify_data（用握手期 s hs traffic），再把
+ * 「含 server Finished」的 transcript 用来派生应用密钥、算并发出自己的
+ * Finished。返回 1 = 握手完成 / -1 = 错。 */
+static async int tlsa_hs_finished(void *h, const char *msg, int total)
+{
+    Tlsa *s = (Tlsa *)h;
+    u8 th[32] = { 0 };
+    u8 want[32] = { 0 };
+    char fin[64] = { 0 };
+    int flen = 0;
+    int m = 0;
+    int rc = 0;
+
+    if (!s->got_sh || total != 4 + 32) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    if (s->pinlen > 0 && !s->have_pin) {
+        s->err = TLSA_E_PIN;            /* 配了 pin 却没收到证书：无条件不信任 */
+        return -1;
+    }
+    if (tlsa_rec_th_snapshot(&s->th, th) != 0
+        || tlsa_rec_finished_verify(s->sec.s_hs, th, (int)sizeof th, want) != 1) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    /* 常数时间比较：verify_data 是密钥派生的 MAC，禁止短路的 strcmp */
+    if (!air.util.str_eq_ct((StrS){ (char *)want, 32 },
+                            (StrS){ (char *)(msg + 4), 32 })) {
+        s->err = TLSA_E_PROTO;          /* 密钥不一致 / 握手被篡改 */
+        return -1;
+    }
+    {
+        Sha256 *hp = &s->th;
+
+        hp->update(msg, (usize)total);
+    }
+    if (tlsa_rec_th_snapshot(&s->th, th) != 0
+        || tlsa_rec_app_secrets(&s->sec, th, (int)sizeof th) != 1
+        || tlsa_rec_finished_verify(s->sec.c_hs, th, (int)sizeof th, want) != 1) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    flen = tlsa_rec_msg_put(fin, (int)sizeof fin, TLSA_HS_FINISHED, want, 32);
+    if (flen <= 0) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    m = tlsa_rec_seal(&s->tx, TLSA_CT_HANDSHAKE, fin, flen, s->obuf, TLSA_WIRE_MAX);
+    if (m <= 0) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    rc = await tlsa_send_all(s->fd, s->obuf, m);
+    if (rc != 0) {
+        s->err = TLSA_E_IO;
+        return -1;
+    }
+    /* 立刻换应用密钥：服务端后续记录（NewSessionTicket / 0.5-RTT 应用数据）
+     * 已经是 s ap 加密的了，还用手握密钥解会把好数据判成 tag 错误。 */
+    if (tlsa_rec_install(&s->tx, s->sec.c_ap) != 0
+        || tlsa_rec_install(&s->rx, s->sec.s_ap) != 0) {
+        s->err = TLSA_E_PROTO;
+        return -1;
+    }
+    s->got_fin = 1;
+    return 1;
+}
+
+/* 单条握手消息分发。1 = 握手完成 / 0 = 继续 / -1 = 错。 */
+static async int tlsa_hs_msg(void *h, const TlsaMsg *m)
+{
+    Tlsa *s = (Tlsa *)h;
+    const char *msg = s->hb;
+
+    if (m->type == TLSA_HS_SERVER_HELLO)
+        return tlsa_hs_server_hello(s, msg, m->total);
+    if (m->type == TLSA_HS_FINISHED)
+        return await tlsa_hs_finished(h, msg, m->total);
+    if (!s->got_sh) {
+        s->err = TLSA_E_PROTO;          /* ServerHello 之前不该有别的消息 */
+        return -1;
+    }
+    if (m->type == TLSA_HS_CERTIFICATE)
+        return tlsa_hs_cert(s, msg + m->hdr, m->len, msg, m->total);
+    /* EncryptedExtensions / CertificateVerify / CertificateRequest /
+     * NewSessionTicket / EndOfEarlyData：只进 transcript。
+     * CertificateVerify 的**签名不验**（std 没有 RSA/ECDSA 验签，DESIGN §13
+     * 第 2 条已记录风险）：中间人风险由 pin 兜住，未配 pin 的部署必须知情。 */
+    {
+        Sha256 *hp = &s->th;
+
+        hp->update(msg, (usize)m->total);
+    }
+    return 0;
+}
+
+/* 处理 hb 里所有**完整**消息（4 字节头 + 长度自洽），半条留着等下一批字节。 */
+static async int tlsa_hs_msgs(void *h, int *hlen)
+{
+    Tlsa *s = (Tlsa *)h;
+    int hn = *hlen;
+
+    for (;;) {
+        TlsaMsg m = { 0 };
+        int rc = 0;
+        int done = 0;
+
+        if (hn < 4)
+            break;
+        rc = tlsa_rec_msg_parse(s->hb, hn, &m);
+        if (rc == 0)
+            break;
+        if (rc < 0) {
+            s->err = TLSA_E_PROTO;
+            return -1;
+        }
+        if (m.total > TLSA_HS_MSG_MAX + 4) {
+            s->err = TLSA_E_PROTO;      /* 单条握手消息超过重组缓冲上限 */
+            return -1;
+        }
+        done = await tlsa_hs_msg(h, &m);
+        if (done < 0)
+            return -1;
+        memmove(s->hb, s->hb + m.total, (size_t)(hn - m.total));
+        hn -= m.total;
+        if (done == 1) {
+            *hlen = 0;                  /* Finished 之后 hb 交还给应用明文 */
+            return 1;
+        }
+    }
+    *hlen = hn;
+    return 0;
+}
+
+/* 握手主循环：读记录 → 解密进 hb → 处理完整消息，直到 server Finished。 */
+static async int tlsa_hs_run(void *h)
+{
+    Tlsa *s = (Tlsa *)h;
+    int hn = 0;
+
+    for (;;) {
+        int rc = await tlsa_hs_msgs(h, &hn);
+        int inner = 0;
+        int room = 0;
+        int n = 0;
+
+        if (rc != 0)
+            return rc;
+        if (hn > TLSA_HS_MSG_MAX + 4) {
+            s->err = TLSA_E_PROTO;
+            return -1;
+        }
+        room = TLSA_HB_MAX - hn;
+        if (room < TLSA_INNER_MAX) {
+            s->err = TLSA_E_PROTO;
+            return -1;
+        }
+        rc = await tlsa_need_rec(h);
+        if (rc <= 0) {
+            if (rc == 0)
+                s->err = TLSA_E_PROTO;  /* 握手期 EOF：对端没发 Finished */
+            return -1;
+        }
+        n = tlsa_take_rec(s, s->hb + hn, room, &inner);
+        if (n < 0)
+            return -1;
+        if (inner == TLSA_CT_CCS || n == 0)
+            continue;
+        if (inner != TLSA_CT_HANDSHAKE) {
+            s->err = TLSA_E_PROTO;      /* 握手期只有握手记录合法 */
+            return -1;
+        }
+        hn += n;
+    }
+}
+
+/* ---- 冻结接口 ---- */
+
+/* 握手：fd 必须是已连接、O_NONBLOCK 的 TCP socket。成功 1，失败 0。
+ * 失败时 *out **仍然**给出会话句柄（只为 tlsa_error 分类 + tlsa_close；此时
+ * ready = 0）——「失败返回 0」还要能读到原因就只能交出句柄，没有全局
+ * last_error（AGENTS §0.2-6 禁止全局可变状态）。 */
+async int tlsa_connect(int fd, StrS sni, StrS pin_hex, void **out)
+{
+    Tlsa *s = 0;
+    int rc = 0;
+
+    if (!out || fd < 0)
+        return 0;
+    *out = 0;
+    s = tlsa_new(fd);
+    if (!s)
+        return 0;
+    *out = s;
+    if (tlsa_pin_prepare(s, pin_hex) != 0) {
+        s->err = TLSA_E_PIN;
+        return 0;
+    }
+    rc = await tlsa_hs_hello(s, sni);
+    if (rc == 0)
+        rc = await tlsa_hs_run(s);
+    if (rc != 1) {
+        s->ready = 0;
+        return 0;
+    }
+    s->ready = 1;
+    return 1;
+}
+
+/* 加密写：全部写出返回 0，错误 -1（EAGAIN 在内部 await，不往上抛）。
+ * 明文按 16384 切片成**独立记录**：一条超大记录会让接收方按 2^14+256 的上限
+ * 判非法，而且中途失败时整条记录都得重来。 */
+async int tlsa_write(void *h, const void *p, int n)
+{
+    Tlsa *s = (Tlsa *)h;
+    int cnt = 0;
+    int off = 0;
+    int i = 0;
+
+    if (!s || !s->ready || n < 0 || (n > 0 && !p))
+        return -1;
+    if (n == 0)
+        return 0;
+    cnt = tlsa_rec_chunks(n);
+    for (i = 0; i < cnt; i++) {
+        int len = tlsa_rec_chunk_len(n, i);
+        int m = tlsa_rec_seal(&s->tx, TLSA_CT_APPDATA, (const char *)p + off, len,
+                             s->obuf, TLSA_WIRE_MAX);
+        int rc = 0;
+
+        if (m <= 0 || m != tlsa_rec_wire_len(len)) {
+            s->err = TLSA_E_PROTO;
+            return -1;
+        }
+        rc = await tlsa_send_all(s->fd, s->obuf, m);
+        if (rc != 0) {
+            s->err = TLSA_E_IO;
+            return -1;
+        }
+        off += len;
+    }
+    return 0;
+}
+
+/* 解密读：>0 明文字节 / 0 对端 close_notify 或 EOF / -1 错。
+ * 一条记录可能跨多次 read，一次 read 也可能带来多条记录 —— 计数全在
+ * rawlen/plen/poff 上，所以每个挂起点之间只有内存操作。 */
+async int tlsa_read(void *h, char *dst, int cap)
+{
+    Tlsa *s = (Tlsa *)h;
+    int n = 0;
+    int inner = 0;
+    int rc = 0;
+
+    if (!s || !dst || cap <= 0)
+        return -1;
+    for (;;) {
+        if (s->poff < s->plen) {        /* 上次剩下的明文先交出去 */
+            n = s->plen - s->poff;
+            if (n > cap)
+                n = cap;
+            memcpy(dst, s->hb + s->poff, (size_t)n);
+            s->poff += n;
+            return n;
+        }
+        if (s->eof)
+            return 0;
+        rc = await tlsa_need_rec(h);
+        if (rc == 0)
+            return 0;                   /* 对端直接关：没有 close_notify */
+        if (rc < 0)
+            return -1;
+        inner = 0;
+        n = tlsa_take_rec(s, s->hb, TLSA_INNER_MAX, &inner);
+        if (n < 0)
+            return -1;
+        if (inner == TLSA_CT_ALERT) {
+            if (tlsa_rec_alert_is_close(s->hb, n))
+                return 0;               /* 正常关闭 */
+            s->err = TLSA_E_PROTO;      /* 其它 alert 都是失败 */
+            return -1;
+        }
+        if (inner == TLSA_CT_HANDSHAKE)
+            continue;                   /* NewSessionTicket / KeyUpdate */
+        if (inner == TLSA_CT_CCS || n == 0)
+            continue;                   /* 中间设备的 CCS / 空记录 */
+        if (inner != TLSA_CT_APPDATA) {
+            s->err = TLSA_E_PROTO;
+            return -1;
+        }
+        s->plen = n;
+        s->poff = 0;
+    }
+}
+
+/* 释放会话，**不** close(fd)：fd 归 air.up 的连接池管 */
+void tlsa_close(void *h)
+{
+    Tlsa *s = (Tlsa *)h;
+
+    if (!s)
+        return;
+    tlsa_free(s);
+}
+
+/* 缓冲里还有多少明文（上层判「已有一整条响应」用） */
+int tlsa_peek_plain(void *h)
+{
+    Tlsa *s = (Tlsa *)h;
+    int n = 0;
+
+    if (!s)
+        return 0;
+    n = s->plen - s->poff;
+    return n > 0 ? n : 0;
+}
+
+/* 握手拿到的叶证书 sha256 hex（64 字符小写）；没拿到返回空串 */
+StrS tlsa_peer_pin(void *h)
+{
+    Tlsa *s = (Tlsa *)h;
+
+    if (!s || !s->have_pin)
+        return S("");
+    return (StrS){ s->peer_pin, TLSA_PIN_HEX_MAX };
+}
+
+/* 0 无 / 1 IO / 2 协议 / 3 pin 不匹配 / 4 不支持的套件 */
+int tlsa_error(void *h)
+{
+    Tlsa *s = (Tlsa *)h;
+
+    return s ? s->err : TLSA_E_NONE;
+}
+
+/* ---- 自测（纯函数为主：不起网络、不起线程） ---- */
+
+/* 数一个 16 位大端值在字节流里出现几次（断言「只报了一个套件」用） */
+static int tlsa_scan_u16(const char *b, int n, int v)
+{
+    int i = 0;
+    int cnt = 0;
+
+    for (i = 0; i + 1 < n; i++) {
+        if ((int)(unsigned char)b[i] == ((v >> 8) & 0xff)
+            && (int)(unsigned char)b[i + 1] == (v & 0xff))
+            cnt++;
+    }
+    return cnt;
+}
+
+test "tlsa：ClientHello 字节布局（只报一个套件 / 只带 X25519）" {
+    char ch[TLSA_HELLO_MAX] = { 0 };
+    u8 rnd[32] = { 0 };
+    u8 sid[32] = { 0 };
+    u8 pub[32] = { 0 };
+    TlsaHello h = { 0 };
+    StrS name = S("localhost");
+    StrS got = { 0 };
+    int n = 0;
+    int len = 0;
+    int i = 0;
+
+    for (i = 0; i < 32; i++) {
+        rnd[i] = (u8)(0x11 + i);
+        sid[i] = (u8)(0x80 + i);
+        pub[i] = (u8)(0x20 + i);
+    }
+    n = tlsa_hello_build(name, rnd, sid, pub, ch, (int)sizeof ch);
+    if (n <= 4) return err(1, "ClientHello 构造失败");
+    if ((int)(unsigned char)ch[0] != 1) return err(2, "消息类型应该是 client_hello(1)");
+    len = ((int)(unsigned char)ch[1] << 16)
+          | ((int)(unsigned char)ch[2] << 8) | (int)(unsigned char)ch[3];
+    if (4 + len != n) return err(3, "4 字节头里的长度必须自洽");
+    if ((int)(unsigned char)ch[4] != 3 || (int)(unsigned char)ch[5] != 3)
+        return err(4, "legacy_version 应该是 0x0303");
+    if (tlsa_rec_hello_parse(ch + 4, n - 4, 0, &h) != 1) return err(5, "自己造的解不回来");
+    if (h.cipher_count != 1 || h.ciphers[0] != TLSA_CHACHA)
+        return err(6, "必须只报 TLS_CHACHA20_POLY1305_SHA256");
+    if (tlsa_scan_u16(ch, n, TLSA_CHACHA) != 1) return err(7, "0x1303 应该正好出现一次");
+    if (tlsa_scan_u16(ch, n, 0x1301) != 0 || tlsa_scan_u16(ch, n, 0x1302) != 0)
+        return err(8, "不该报 AES-GCM（AEAD 没实现）");
+    if (!h.has_keyshare || h.key_share_len != 32
+        || h.group != TLSA_GROUP_X25519)
+        return err(9, "key_share 必须是单个 X25519 条目");
+    if (memcmp(h.key_share, pub, 32) != 0) return err(10, "key_share 内容不对");
+    if (!h.has_sni) return err(11, "必须带 server_name 扩展");
+    got = (StrS){ h.sni, (int)strlen(h.sni) };
+    if (!air.util.str_eq(got, name)) return err(12, "server_name 内容不对");
+    if (!h.has_supported_versions || h.supported_version != TLSA_VERSION_13)
+        return err(13, "supported_versions 必须只有 1.3");
+    if (h.session_id_len != 32 || memcmp(h.session_id, sid, 32) != 0)
+        return err(14, "session_id 必须原样 32 字节");
+    if (memcmp(ch + 6, rnd, 32) != 0) return err(15, "random 必须原样放进去");
+    /* 必须有 ALPN 扩展（上游只说 HTTP/1.1，DESIGN §13 第 6 条） */
+    if (tlsa_scan_u16(ch, n, TLSA_EXT_ALPN) != 1) return err(16, "必须带 ALPN 扩展");
+    /* 空 SNI：不发 server_name 扩展，但也要能构出来（IP 直连场景） */
+    memset(ch, 0, sizeof ch);
+    n = tlsa_hello_build(S(""), rnd, sid, pub, ch, (int)sizeof ch);
+    if (n <= 4) return err(17, "空 SNI 也该能构造");
+    /* 0x0000 这个扩展号在字节流里到处都是（各处的长度 0），只能靠解析断言：
+     * 空 SNI 时 h.has_sni 必须是 0（IP 直连场景） */
+    if (tlsa_rec_hello_parse(ch + 4, n - 4, 0, &h) != 1 || h.has_sni)
+        return err(18, "空 SNI 解回来不该有 server_name");
+}
+
+test "tlsa：pin 比较（64/62 hex、大小写、冒号、前缀、非 hex）" {
+    u8 d[32] = { 0 };
+    char hex[65] = { 0 };
+    char colon[128] = { 0 };
+    char pre[80] = { 0 };
+    char up[65] = { 0 };
+    int i = 0;
+    int p = 0;
+
+    for (i = 0; i < 32; i++)
+        d[i] = (u8)(i * 5 + 3);
+    if (air.util.hex_encode(d, 32, hex, (int)sizeof hex) != 64)
+        return err(1, "hex 编码失败");
+    if (tlsa_pin_match((StrS){ hex, 64 }, d) != 1) return err(2, "64 hex 应该匹配");
+    if (tlsa_pin_match((StrS){ hex, 62 }, d) != 1) return err(3, "62 hex（31 字节前缀）应该匹配");
+    if (tlsa_pin_match((StrS){ hex, 60 }, d) != -1) return err(4, "60 hex 太短，应该拒绝");
+    if (tlsa_pin_match((StrS){ hex, 63 }, d) != -1) return err(5, "63 hex 是奇数，应该拒绝");
+    /* 大小写不敏感 */
+    for (i = 0; i < 64; i++)
+        up[i] = hex[i] >= 'a' ? (char)(hex[i] - 'a' + 'A') : hex[i];
+    if (tlsa_pin_match((StrS){ up, 64 }, d) != 1) return err(6, "大写 hex 应该匹配");
+    /* 冒号分隔（openssl -fingerprint -sha256 的写法） */
+    for (i = 0; i < 32; i++) {
+        if (i > 0)
+            colon[p++] = ':';
+        colon[p++] = hex[i * 2];
+        colon[p++] = hex[i * 2 + 1];
+    }
+    if (tlsa_pin_match((StrS){ colon, p }, d) != 1) return err(7, "冒号分隔应该匹配");
+    /* "sha256" 前缀 */
+    memcpy(pre, "sha256", 6);
+    memcpy(pre + 6, hex, 64);
+    if (tlsa_pin_match((StrS){ pre, 70 }, d) != 1) return err(8, "sha256 前缀应该匹配");
+    /* 改一位 → 不匹配 */
+    hex[9] = hex[9] == 'f' ? '0' : 'f';
+    if (tlsa_pin_match((StrS){ hex, 64 }, d) != 0) return err(9, "改一位就应该不匹配");
+    if (tlsa_pin_match(S("pass"), d) != -1) return err(10, "非 hex 应该拒绝");
+    if (tlsa_pin_match(S(""), d) != -1) return err(11, "空 pin 应该拒绝");
+    if (tlsa_pin_match((StrS){ hex, 64 }, 0) != -1) return err(12, "空摘要应该拒绝");
+}
+
+test "tlsa：空句柄的边界行为（同步 + async）" {
+    task tw = tlsa_write(0, "x", 1);
+    task tr = tlsa_read(0, (char *)0, 0);
+    StrS pin = { 0 };
+
+    if (tlsa_peek_plain(0) != 0) return err(1, "空句柄没有明文");
+    if (tlsa_error(0) != TLSA_E_NONE) return err(2, "空句柄没有错误码");
+    tlsa_close(0);                      /* 不能崩 */
+    pin = tlsa_peer_pin(0);
+    if (pin.len != 0) return err(3, "空句柄没有 peer pin");
+    if (__c6_co_wait(tw) != 0 || tw->val != -1) return err(4, "空句柄写入应该返回 -1");
+    if (__c6_co_wait(tr) != 0 || tr->val != -1) return err(5, "空句柄读取应该返回 -1");
+    /* 错误分类：只有 IO 能换连接重试，协议/pin/套件换多少次都一样 */
+    if (TLSA_E_NONE != 0 || TLSA_E_IO != 1 || TLSA_E_PROTO != 2
+        || TLSA_E_PIN != 3 || TLSA_E_SUITE != 4)
+        return err(6, "错误码必须与冻结接口一致");
+    if (tlsa_retryable(TLSA_E_IO) != 1) return err(7, "IO 错误可以换连接重试");
+    if (tlsa_retryable(TLSA_E_NONE) != 0
+        || tlsa_retryable(TLSA_E_PROTO) != 0
+        || tlsa_retryable(TLSA_E_PIN) != 0
+        || tlsa_retryable(TLSA_E_SUITE) != 0)
+        return err(8, "协议/pin/套件错误重试也没用");
+    if (tlsa_retryable(9) != 0) return err(9, "未知错误码一律不可重试");
+}

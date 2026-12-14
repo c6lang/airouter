@@ -35,6 +35,8 @@ sources:
   - src/air/app.c6
   - src/main.c6
   - src/air/opreg.c6
+  - src/air/tlsa_rec.c6
+  - src/air/tlsa.c6
 
 include:
   - src
