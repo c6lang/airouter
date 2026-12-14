@@ -1051,13 +1051,12 @@ test "cluster_health_body：ok/role/version/node_id/draining 齐全且转义" {
         return err(9, "缓冲不够必须 -1");
 }
 test "role/心跳路径：role 拷贝与回落、node_id 文件名安全判定" {
+    /* 本 TU static 视图：多 TU 下外部 cluster_role 会绑到最后一个包含者 */
     cluster_copy_role(S("proxy"));
-    if (!air.util.str_eq((StrS){ cluster_role(), (int)strlen(cluster_role()) },
-                         S("proxy")))
+    if (!air.util.str_eq(cluster_role_view(), S("proxy")))
         return err(1, "role 拷贝");
     cluster_copy_role(S(""));
-    if (!air.util.str_eq((StrS){ cluster_role(), (int)strlen(cluster_role()) },
-                         S("leader")))
+    if (!air.util.str_eq(cluster_role_view(), S("leader")))
         return err(2, "空 role 回落 leader");
     cluster_copy_role(S("leader"));
     cluster_copy_node(S("node-7"));
