@@ -204,11 +204,57 @@ std，自己的 test 一个都没跑**，而门禁仍然绿。
 运行时出现）。所以每个会改全局状态的 test 块必须**自己复位**（例如
 `tmr_test_reset()`），并在报告里说明「倒序重跑一遍仍全绿」。
 
+### 6.2 工具链必须成对（编译器 0.7.0 + v2 运行时）
+
+**结论**：本工程只认「`c6c 0.7.x`（源码树 `/home/winger/c6/c6c/build/c6c`）+
+源码树 `c6c/lib/rt.c6`（v2 运行时）」这一对；PATH 里的 c6c 0.6.7 配的是
+v1 运行时，**不许**用来构建或跑性能数字。Makefile 已把这对写死（`C6C` /
+`C6C_RT` 并 `export`），`make toolchain` 错配即失败，且是 `debug` / `test` /
+`release` 的前置。
+
+同一台机、同一份 `bench/fake_upstream.c6` 实测（数字见 `docs/BENCH.md` §4）：
+
+| 口径 | 线程（空载 → 64 空闲连接） | c=8 rps | c=64 rps | c=256 rps |
+|---|---|---|---|---|
+| v1（c6c 0.6.7 + `~/.local/lib/c6/rt.c6`） | 5 → **69** | 63k | 20k | **1k** |
+| v2（c6c 0.7.0 + `c6c/lib/rt.c6`） | 2 → **2** | 71.3k | 74.1k | **59.1k** |
+
+原因：v1 的每个挂起协程是 `CLONE_THREAD` 一条 OS 线程 + futex 令牌 + `poll`，
+线程数随连接数线性涨，c=256 吞吐塌方；v2 是单线程状态机 + epoll，协程不占
+线程（同样 64 连接仍是 2 线程，c=256 还有 59k）。
+
+错配会在**链接期**炸，但只有真用到协程的 TU 才炸——桩程序照样链接成功：
+0.6.7 + v2 报 `未定义的符号 '__c6_co_publish'`（v2 只提供 `__c6_co_new2`）；
+0.7.0 + v1 报 `未定义的符号 '__c6_co_arg2'`。所以必须由 `make toolchain`
+提前判，不能等链接。
+
+**release 必须 native 0.7.0 + `-O2`**：0.7.0 的 C99 后端未实现 async 帧
+（`parse_toplevel` 直接报错），0.6.7 的 C99 后端虽能发射但只能配 v1 运行时
+（每协程一线程，高并发塌方）。两条 C99 路都不能作门禁/交付，`make release`
+走 native（`c6c build --release`，仍静态 ELF），原来那套保留为
+`make release-c99` **只作对照**。性能门禁一律在 `make release` 产物上测。
+
+为什么**不能**把 v2 全局装进 `~/.local/lib/c6/rt.c6`：PATH 里的 0.6.7 会立刻
+全线链接失败（它只会发射 `__c6_co_publish`）；反过来把 0.7.0 放进 PATH 也可能
+和机器上其它钉旧 ABI 的工程撞车。所以「成对」只在工程入口钉，不碰全局。
+
+正确命令：
+
+```sh
+make toolchain        # 必须打印：TOOLCHAIN: ok c6c 0.7.0 + rt v2 (epoll)
+JOBS=16 make debug    # toolchain 已是前置
+JOBS=16 make test
+JOBS=8  make release  # native 0.7.0 + -O2 → build/airouter-release
+JOBS=8  make release-c99   # 只作对照（0.6.7 + v1，不作门禁）
+# 换机器 / 显式指定：
+C6C=/path/c6c/build/c6c C6C_RT=/path/c6c/lib/rt.c6 make debug
+```
+
 ## 7. 提交门禁（四条全绿才提交）
 
 ```sh
 make debug      # c6c native x86 后端（模块 DAG 并行 + 缓存）：-g -O1，静态 ELF
-make release    # c6c c99 后端（逐 TU 并行出 C → 并行 gcc -O2 -static）→ 静态 ELF
+make release    # c6c native 0.7.0 + -O2 → 静态 ELF（C99 后端 async 未实现，见 §6.2）
 make test       # lint + 逐模块 -test（并行）
 make e2e        # 真进程端到端（含 MCP 与流式）
 ```

@@ -5,12 +5,27 @@
 
 ## 1. 构建
 
+> **工具链必须成对**：`c6c 0.7.x`（源码树 `/home/winger/c6/c6c/build/c6c`）+
+> 源码树 `c6c/lib/rt.c6`（v2 运行时）。Makefile 已默认钉死并 `export C6C` /
+> `C6C_RT`；`make toolchain` 错配即失败，且是 `debug` / `test` / `release` 的
+> 前置。PATH 里的 c6c 0.6.7 走 v1 运行时（每挂起协程一条 OS 线程），实测
+> 64 连接 69 线程、c=256 仅 1k rps（见 [BENCH.md](BENCH.md) §4）。
+> **release 同样受这条约束，且只能走 native 后端**：c6c 0.7.0 的 C99 后端
+> 未实现 async 帧（直接拒绝发射）；0.6.7 的 C99 后端能发射，但只配 v1 运行时
+> （每协程一线程，高并发塌方）。所以 `make release` 用 native 0.7.0 + `-O2`
+> （仍产出静态 ELF）；原 C99 路径保留为 `make release-c99`，**只作对照**。
+
 ```sh
-# debug（c6c x86 后端，并行）
+make toolchain                # 先验工具链：TOOLCHAIN: ok c6c 0.7.0 + rt v2 (epoll)
+
+# debug（c6c native 后端，-g -O1，并行；只作功能调试）
 JOBS=$(nproc) make debug      # → build/airouter
 
-# release（c6c c99 后端 → gcc -O2 -static，逐 TU 并行）
+# release（c6c native 0.7.0 + -O2 → 静态 ELF；交付与性能门禁都用它）
 JOBS=$(nproc) make release    # → build/airouter-release
+
+# 对照用，不作门禁（0.6.7 C99 后端 + v1 运行时）
+JOBS=$(nproc) make release-c99
 
 # 判据
 make link-audit               # statically linked / 无 NEEDED / 无 INTERP
