@@ -22,13 +22,17 @@
  * 本模块的 test 块在 stock c6c 下会撞单进程 512 块上限（import 闭包里的 std /
  * air.admin 先占坑），`make test` 会按模块逐个点名，别把「消失」当通过。
  *
- * M9：h_mcp / h_admin_mcp 仍是薄桩，用 air.http 接上后：读请求体 → mcp_dispatch
- * → 按返回值写 200（有体）/ 204（通知）/ 400（-1）。本层入口是纯函数
- * mcp_dispatch，测试直接打它，不碰网络。
+ * 传输层（h_mcp / h_admin_mcp）只做三件事：从 air.http 取 Authorization 与
+ * 请求体 → 调纯函数 mcp_serve（鉴权 → 角色门禁 → mcp_dispatch）→ 按状态码写
+ * 200/204/400/401/403。协议与网络分开，测试直接打 mcp_dispatch / mcp_serve，
+ * 不碰 socket。
  */
 module air.mcp;
+import air.auth;
 import air.base;
+import air.http;
 import air.opreg;
+import air.state;
 import air.util;
 import std.core.types;
 
@@ -42,7 +46,9 @@ typedef char[:] StrS;  /* 不叫 Str：std.text.str 里有同名 struct，import
 enum RpcError {
     RPC_PARSE = -32700, RPC_INVALID_REQUEST = -32600,
     RPC_METHOD_NOT_FOUND = -32601, RPC_INVALID_PARAMS = -32602,
-    RPC_INTERNAL = -32603
+    RPC_INTERNAL = -32603,
+    /* 传输层错误（docs/MCP.md §1）：鉴权失败 / 越权 */
+    RPC_UNAUTHORIZED = -32001, RPC_FORBIDDEN = -32003
 };
 
 /* 与 air.base 的 AIR_VERSION / air.opreg 的 OPREG_VERSION 同步：宏不跨 import，
@@ -316,18 +322,122 @@ int mcp_dispatch(StrS req, const Ident *id, int admin_side, Buf *out)
     };
 }
 
-/* POST /mcp：普通用户面（M9 用 air.http 接上：收请求体 → mcp_dispatch → 回包） */
+/* 认证失败时也要尽量回显 id：只在报文是合法 JSON 对象时扫，坏 JSON 给 null。
+ * 鉴权在 mcp_run 之前做，所以不能借 mcp_run 已经扫好的 idraw。 */
+static StrS mcp_id_of(StrS body)
+{
+    StrS v = S("");
+    if (body.data && body.len > 0 && air.opreg.jsk_valid(body))
+        air.opreg.jsk_span(body, S("id"), &v);
+    return v;
+}
+
+/* 角色门禁单独成纯函数：auth 桩态下成功路径打不到，测试直接造 Identity 钉死。
+ * /mcp 下限 user，/admin/mcp 下限 admin；匿名（IDENT_NONE）一律拒绝。 */
+int mcp_role_ok(const Identity *id, int admin_side)
+{
+    int need = admin_side ? ROLE_ADMIN : ROLE_USER;
+    if (!id || id->kind == IDENT_NONE) return 0;
+    return air.auth.auth_allow(id, need);
+}
+
+/* 分派返回码 → HTTP 状态：1 有响应体 200，0 通知 204，-1 坏请求 400 */
+int mcp_status_for(int dispatch_rc)
+{
+    if (dispatch_rc > 0) return 200;
+    if (dispatch_rc == 0) return 204;
+    return 400;
+}
+
+/* 控制面传输核心（纯函数，不碰网络）：鉴权 → 角色门禁 → mcp_dispatch。
+ * 为什么先鉴权再解析：无 token 的坏报文也回 401（不是 -32700），不让未认证
+ * 调用方拿协议解析结果当 oracle；401/403 用 JSON-RPC error 而不是 OpenAI
+ * error，因为控制面只讲 JSON-RPC（docs/MCP.md §1）。
+ * st 是 State 快照；id.email 是指向它的视图，本函数内用完即止，调用方必须
+ * 在本函数返回后才 state_release。返回 0 = 已决定状态（含错误体），-1 =
+ * 内部失败（调用方回 -1/501），此时 out 内容不可用。 */
+int mcp_serve(State *st, StrS auth_header, StrS body, int admin_side,
+              Buf *out, int *http_status)
+{
+    Ident id = { 0 };
+    StrS idraw = S("");
+    int rc = 0;
+    if (!out || !http_status) return -1;
+    air.util.buf_reset(out);
+    idraw = mcp_id_of(body);
+    rc = air.auth.auth_identify(st, auth_header, &id);
+    if (rc != 1 || id.kind == IDENT_NONE) {
+        *http_status = 401;
+        mcp_emit_err(out, idraw, RPC_UNAUTHORIZED, S("unauthorized")) catch e {
+            return -1;
+        };
+        return 0;
+    }
+    if (!mcp_role_ok(&id, admin_side)) {
+        *http_status = 403;
+        mcp_emit_err(out, idraw, RPC_FORBIDDEN, S("forbidden")) catch e {
+            return -1;
+        };
+        return 0;
+    }
+    rc = mcp_dispatch(body, &id, admin_side, out);
+    *http_status = mcp_status_for(rc);
+    /* 空请求 / 空 out 时 mcp_dispatch 回 -1 且不写体：补一个 -32700，别让
+     * 400 空着（out 已有内容时说明是别的失败，不覆盖） */
+    if (rc < 0 && out->len == 0)
+        mcp_emit_err(out, idraw, RPC_PARSE, S("parse error")) catch e {
+            return -1;
+        };
+    return 0;
+}
+
+/* 读请求体与 Authorization → mcp_serve → 写回。State 引用只在同步段持有
+ * （mcp_serve 内用完 id.email），await 之前就 release，不跨挂起点泄漏快照。
+ * out 是每请求一次 Buf（控制面非热路径）：http_reply 需要完整 body 一次写。 */
+static async int mcp_handle(void *conn, int admin_side)
+{
+    HttpConn *c = (HttpConn *)conn;
+    Request *rq = 0;
+    StateRef r = { 0 };
+    Buf out = { 0, 0, 0 };
+    StrS auth = S("");
+    StrS view = S("");
+    int status = 0;
+    int rc = 0;
+    if (!c) return -1;
+    rq = air.http.hc_req(c);
+    if (!rq) return -1;
+    auth = air.http.hc_header(c, S("authorization"));
+    air.util.buf_init(&out, 0) catch e { return -1; };
+    r = air.state.state_acquire();
+    rc = mcp_serve(r.st, auth, rq->body, admin_side, &out, &status);
+    air.state.state_release(r);
+    if (rc < 0) {
+        air.util.buf_free(&out);
+        return -1;
+    }
+    view = air.util.buf_str(&out);
+    if (status == 204)
+        (void)await air.http.http_reply(c, 204, S(""), S(""));
+    else
+        (void)await air.http.http_reply(c, status,
+                    S("application/json; charset=utf-8"), view);
+    air.util.buf_free(&out);
+    return 0;
+}
+
+/* POST /mcp：普通用户面（方法门由 app 做；鉴权/角色/分派在 mcp_serve） */
 async int h_mcp(void *conn)
 {
     if (!conn) return -1;
-    return -1;
+    return await mcp_handle(conn, 0);
 }
 
-/* POST /admin/mcp：管理面（同上；角色门禁在 air.http/app 的入口处做） */
+/* POST /admin/mcp：管理面（同上，角色下限 admin） */
 async int h_admin_mcp(void *conn)
 {
     if (!conn) return -1;
-    return -1;
+    return await mcp_handle(conn, 1);
 }
 
 /* ---- 测试 ---------------------------------------------------------- */
@@ -680,4 +790,94 @@ test "mcp_dispatch：空请求 / 空身份 / 空 out 回 -1（调用方回 400�
     CHK(mcp_dispatch(S("{}"), 0, 0, &T.out) == -1, 2, "没有身份");
     CHK(mcp_dispatch(S("{}"), &id, 0, 0) == -1, 3, "没有 out");
     CHK(mcp_dispatch(S("{}"), &id, 0, &T.out) == 1, 4, "缺 jsonrpc 要有响应");
+}
+
+test "mcp_role_ok：角色门禁 user/admin/superadmin/匿名" {
+    Identity anon = { 0 };
+    Identity u = { 0 };
+    Identity a = { 0 };
+    Identity sa = { 0 };
+    Identity fake = { 0 };
+    anon.kind = IDENT_NONE;
+    anon.role = ROLE_ANON;
+    u.kind = IDENT_USER;
+    u.role = ROLE_USER;
+    a.kind = IDENT_USER;
+    a.role = ROLE_ADMIN;
+    sa.kind = IDENT_USER;
+    sa.role = ROLE_SUPERADMIN;
+    fake.kind = IDENT_NONE;
+    fake.role = ROLE_SUPERADMIN;
+    CHK(mcp_role_ok(&u, 0) == 1, 1, "user 应能进 /mcp");
+    CHK(mcp_role_ok(&u, 1) == 0, 2, "user 进 /admin/mcp 应拒绝");
+    CHK(mcp_role_ok(&a, 0) == 1, 3, "admin 进 /mcp 允许");
+    CHK(mcp_role_ok(&a, 1) == 1, 4, "admin 进 /admin/mcp 允许");
+    CHK(mcp_role_ok(&sa, 1) == 1, 5, "superadmin 应允许");
+    CHK(mcp_role_ok(&anon, 0) == 0, 6, "匿名拒绝");
+    CHK(mcp_role_ok(&anon, 1) == 0, 7, "匿名拒绝管理面");
+    CHK(mcp_role_ok(0, 0) == 0, 8, "空身份拒绝");
+    CHK(mcp_role_ok(&fake, 1) == 0, 9, "未认证身份即使 role 高也拒绝");
+}
+
+test "mcp_status_for：1→200、0→204、-1→400" {
+    CHK(mcp_status_for(1) == 200, 1, "有响应体 200");
+    CHK(mcp_status_for(0) == 204, 2, "通知 204");
+    CHK(mcp_status_for(-1) == 400, 3, "坏请求 400");
+    CHK(mcp_status_for(2) == 200, 4, "正数按 200");
+}
+
+test "mcp_serve：无 Authorization 回 401 + -32001 且回显 id" {
+    Buf out = { 0, 0, 0 };
+    int status = 0;
+    try air.util.buf_init(&out, 0);
+    defer air.util.buf_free(&out);
+    status = 0;
+    CHK(mcp_serve(0, S(""), S("{\"jsonrpc\":\"2.0\",\"id\":7,"
+                           "\"method\":\"tools/list\"}"), 0, &out, &status) == 0,
+        1, "mcp_serve 应正常决定状态");
+    CHK(status == 401, 2, "无 token 必须 401");
+    CHK(air.util.str_find_from(air.util.buf_str(&out), S("-32001"), 0) >= 0,
+        3, "体里要有 -32001");
+    CHK(air.util.str_find_from(air.util.buf_str(&out), S("\"id\":7,"), 0) >= 0,
+        4, "鉴权失败也要回显数字 id");
+    CHK(air.util.str_find_from(air.util.buf_str(&out), S("\"jsonrpc\""), 0)
+        >= 0, 5, "必须是 JSON-RPC 信封");
+}
+
+test "mcp_serve：坏 bearer / 空体 / 坏 JSON 都先鉴权回 401" {
+    Buf out = { 0, 0, 0 };
+    int status = 0;
+    try air.util.buf_init(&out, 0);
+    defer air.util.buf_free(&out);
+    CHK(mcp_serve(0, S("Bearer sk-air-bad"), S("{\"jsonrpc\":"),
+                  0, &out, &status) == 0, 1, "应决定状态");
+    CHK(status == 401, 2, "坏 bearer 必须 401");
+    CHK(air.util.str_find_from(air.util.buf_str(&out), S("-32001"), 0) >= 0,
+        3, "-32001");
+    CHK(air.util.str_find_from(air.util.buf_str(&out), S("\"id\":null"), 0)
+        >= 0, 4, "坏 JSON 取不到 id 回 null");
+    status = 0;
+    CHK(mcp_serve(0, S(""), S(""), 1, &out, &status) == 0, 5, "空 body 也走完");
+    CHK(status == 401, 6, "无 token 的空 body（管理面）也是 401 不是 400");
+    CHK(air.util.str_find_from(air.util.buf_str(&out), S("-32001"), 0) >= 0,
+        7, "-32001");
+    CHK(air.util.str_find_from(air.util.buf_str(&out), S("-32700"), 0) < 0,
+        8, "未认证不能泄露 -32700（解析结果）");
+}
+
+test "mcp_serve：out 复位 / 字符串 id 回显 / 空参数回 -1" {
+    Buf out = { 0, 0, 0 };
+    int status = 0;
+    try air.util.buf_init(&out, 0);
+    defer air.util.buf_free(&out);
+    try air.util.buf_puts(&out, S("stale"));
+    CHK(mcp_serve(0, S("Bearer x"), S("{\"id\":\"abc\"}"), 0,
+                  &out, &status) == 0, 1, "应决定状态");
+    CHK(status == 401, 2, "401");
+    CHK(air.util.str_find_from(air.util.buf_str(&out), S("stale"), 0) < 0,
+        3, "旧内容必须被复位掉");
+    CHK(air.util.str_find_from(air.util.buf_str(&out), S("\"id\":\"abc\""), 0)
+        >= 0, 4, "字符串 id 原样回显");
+    CHK(mcp_serve(0, S(""), S(""), 0, 0, &status) == -1, 5, "空 out 回 -1");
+    CHK(mcp_serve(0, S(""), S(""), 0, &out, 0) == -1, 6, "空 status 回 -1");
 }
