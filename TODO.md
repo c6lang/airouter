@@ -57,6 +57,11 @@ make link-audit && make e2e` 全绿；两产物都 `statically linked`、无 NEE
 
 **验收**：`c6c -test src/air/util.c6 src/air/cfg.c6 src/air/base.c6` 全 PASS。
 
+> 注意：合并 M1b 后 `src/air/util.c6` 已经**顶到 1200 行上限**（lint 的硬指标）。
+> 任何往 util 加功能的人必须**先拆**（最自然的切法：`log_*` 拆成 `air.log`，
+> 或 `strmap_*` 拆成 `air.strmap`；拆模块要同步 `c6c.yaml` 的 `sources`、
+> `errbase.def` 号段、DESIGN §5 的接口清单）。不要靠压行数蒙过门槛。
+
 ## 3. M2 — 状态与存储（state/state_json/store/store_redis）
 
 - [ ] `air.state_json`：State 编解码（严格校验 role/email/hex/base_url/绑定
