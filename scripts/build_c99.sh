@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# release 构建：c6c 的 **C99 后端** 出 C，再并行 gcc -O2 -c 成 .o，最后链接一次。
+# release-c99 对照构建（**只作对照，不作交付/性能门禁**）：
+# c6c 的 **C99 后端** 出 C，再并行 gcc -O2 -c 成 .o，最后链接一次。
+#
+# 为什么只作对照：0.7.0（配 v2 运行时）的 C99 后端**未实现 async 帧**，直接
+# 拒绝发射；0.6.7 的 C99 后端能发射，但只配 v1 运行时（每挂起协程一条 OS
+# 线程），高并发下吞吐塌方。所以正式 release 走 `make release`（native -O2），
+# 这里保留来做「C99 发射出来的 C 长什么样 / gcc 能否编过」的对照。
 #
 # 三段结构（每段都打印并发度与耗时）：
 #   1) 发射 C    ：逐 TU `c6c -c --emit-c`，xargs -P JOBS 并行；
@@ -8,11 +14,8 @@
 #   2) 编译 .o   ：xargs -P JOBS 个 `gcc $CFLAGS -static -pthread -c`。
 #   3) 链接      ：一次 `gcc $CFLAGS` 把 .o 链成 build/airouter-release。
 #
-# 为什么 release 不直接用 `c6c build --release`：
-#   那条路只是把 dev_flags 换成 release_flags（-O2），后端依旧是 c6c 的
-#   **x86 原生后端**。本项目 release 的定义是「C99 后端 + gcc 静态链接」：
-#   要有可移植的 C 中间产物、能用标准工具链复现。所以 release 单独走这里，
-#   `c6c build --release` 只当对照组（make release-native）。
+# 正式 release 走 `make release`（native 0.7.0 + -O2）；本脚本只供
+# `make release-c99` 对照使用，理由见文件头。
 #
 # 为什么第一段经常退成单 TU：
 #   c6c 的 `--emit-c` 会把 import 进来的模块**内联进同一个 TU**，于是逐 TU
@@ -23,6 +26,8 @@
 #   并行代码不用改就能吃满核。
 #
 # 用法：
+#   make release-c99                  # 对照路径（C6C_C99 默认 PATH 的 0.6.7）
+#   C6C_C99=/path/to/c6c make release-c99
 #   scripts/build_c99.sh              # JOBS 默认 min(nproc,16)
 #   scripts/build_c99.sh -j 8         # 指定并发度（也可 JOBS=8）
 #   CFLAGS='-O2 -static -pthread -w' scripts/build_c99.sh
@@ -51,6 +56,7 @@ done
 
 C6C=${C6C:-c6c}
 C6_ROOT=${C6_ROOT:-/home/winger/c6}
+C6C_RT=${C6C_RT:-}
 CC=${CC:-gcc}
 OUT=${OUT:-build/airouter-release}
 WORK=${WORK:-build/c99}
@@ -70,6 +76,16 @@ log() { printf 'build_c99: %s\n' "$*"; }
 now_ms() { date +%s%3N; }
 ms_since() { printf '%d.%03ds' $(( ($1) / 1000 )) $(( ($1) % 1000 )); }
 size_of() { wc -c <"$1" | tr -d ' '; }
+
+# 这是 C99 对照路径：判定的是「0.6.x + v1」可发射、「0.7.x + v2」不行
+# （C99 后端未实现 async 帧）。直接跑本脚本（不经 make）时同样生效；
+# SKIP_TOOLCHAIN=1 可跳过自检。
+if [ "${SKIP_TOOLCHAIN:-0}" != "1" ]; then
+    if ! bash scripts/toolchain_check.sh --c99 "$C6C"; then
+        log "工具链不满足 C99 对照路径，停止（SKIP_TOOLCHAIN=1 可跳过自检）"
+        exit 1
+    fi
+fi
 
 # 源文件列表只有一个事实源：c6c.yaml（c6c list 除表头外就是 sources）。
 SRCS=$("$C6C" list 2>/dev/null | tail -n +2 | grep -E '\.c6$')
@@ -106,7 +122,7 @@ emit_tu() {
     return 1
 }
 export -f emit_tu tu_name
-export C6C C6_ROOT WORK LOG SHIM
+export C6C C6_ROOT C6C_RT WORK LOG SHIM
 
 stage1() {
     local t0 t1 failed=0 total=0 max=0 sz f
