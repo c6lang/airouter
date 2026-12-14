@@ -1,15 +1,27 @@
 /* air.reg：模型解析、绑定选择、健康熔断、加权选路、故障转移。
  *
- * 依赖：air.base、air.state（State/Model/Provider）、air.util（str_eq）、
- *       std.core.types。
- * 不做：不发网络请求（那是 air.up）、不写 State、不做鉴权。
+ * 依赖：air.base（单调时钟）、air.state（State/Model/Provider）、
+ *       air.util（str_eq）、std.core.atomic（健康表的短锁）、std.core.types。
+ * 不做：不发网络请求（那是 air.up）、不写 State、不做鉴权、不打日志。
  *
  * 选路规则（DESIGN §8）：候选 = 绑定里 provider 存在且 enabled、健康非
  * OPEN、成本未超上限；priority 大者优先，同档按 weight 加权随机（确定性
  * 哈希，便于复现）；重试换未试过的候选，最多 limits.max_attempts 次。
  *
- * M0：健康表与选路是 M4 的活（TODO(M4)）；reg_resolve 已经能真用，
- * 其余显式返回「没有候选」，不静默选中一个假 provider。
+ * 健康表：static 4096 槽，键是 provider.id 的 FNV-1a % 4096，槽内保存 id
+ * 副本并线性探测处理碰撞。条目**不随 State 重载清除**：只要 provider.id
+ * 没变，熔断/延迟/成本累计都接着用。语义边界：健康与成本只认 id，不认
+ * base_url/api_key 等配置；管理员用同一个 id 换掉上游配置时，旧健康状态
+ * 与成本累计会被继承（这是有意的：运维通常就是换掉坏上游并期望它仍受
+ * 熔断保护；要彻底清空由调用方显式 reg_reset）。
+ *
+ * provider.id 在 state_json 里限制为 [a-z0-9._-]{1,64}；这里 REG_ID_MAX
+ * 存 64 字节 + NUL。若遇到未校验的超长 id（超过 64 字节），按键的前 64
+ * 字节截断并存长度，两个共享 64 字节前缀的超长 id 会被当成同一个键——
+ * 合法 State 不会触发，属于防御性边界。
+ *
+ * 每个模块函数进请求路径都零分配：健康表、idx->slot 映射、成本累计全是
+ * 静态数组；锁只保护这些内存字段，临界区内没有 IO、没有 await。
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +31,7 @@ module air.reg;
 import air.base;
 import air.state;
 import air.util;
+import std.core.atomic;
 import std.core.types;
 
 #define S(lit) ((char[:]){ (char *)(lit), (int)(sizeof(lit) - 1) })
@@ -34,6 +47,401 @@ enum Error {
 
 /* 健康表条目数（provider.id 的 fnv1a % REG_SLOTS 定位，碰撞看 id 副本） */
 #define REG_SLOTS 4096
+#define REG_ID_MAX 65          /* 64 字节合法 id + 结尾 NUL */
+#define REG_FAIL_TRIP 3        /* 连续 3 次失败翻 OPEN */
+#define REG_OPEN_BASE_MS 5000ll
+#define REG_BACKOFF_MAX_MS 60000ll
+
+/* provider 状态：0 CLOSED / 1 OPEN / 2 HALF-OPEN（与 DESIGN §8 一致） */
+enum RegHealth {
+    REG_CLOSED = 0,
+    REG_OPEN = 1,
+    REG_HALF_OPEN = 2
+};
+
+/* 单个 provider.id 的健康条目。last_latency_ms 记「最近一次成功」的值
+ * （不做 EWMA：观测意义直接，且热路径少一次浮点/除法）；cost_used_micro
+ * 是本节点累计值，持久化基线由调用方用 reg_add_cost 注入。 */
+struct RegSlot {
+    int used;                  /* 1 = 本槽有键 */
+    int id_len;                /* 有效 id 字节数（<= 64） */
+    char id[REG_ID_MAX];       /* 不含 NUL 的键副本，比较看 id_len */
+    int state;                 /* RegHealth */
+    int fail_cnt;              /* 连续失败计数 */
+    int probe_inflight;        /* HALF-OPEN 已放出的探针（1 = 占位） */
+    i64 open_until_ms;         /* OPEN 到期时刻（单调毫秒） */
+    i64 backoff_ms;            /* 本次 OPEN 的退避时长 */
+    i64 last_latency_ms;       /* 最近一次成功延迟 */
+    i64 cost_used_micro;       /* 本节点累计成本 */
+};
+
+static RegSlot reg_slots[REG_SLOTS];
+/* State.provs 下标 -> 槽下标+1（0 = 未映射）。State 重载时整体重建。 */
+static int reg_idx_slot[REG_SLOTS];
+static State *reg_last_st = 0;
+static i64 reg_last_ver = 0;
+static int reg_last_nprovs = 0;
+static SpinLock reg_lock = { 0 };
+/* 只给测试：把内部时钟整体前移，便于验证 OPEN 到期而不用 sleep。 */
+static i64 reg_test_shift_ms = 0;
+
+/* ---- 哈希与时间：全部确定性、无随机数库、无 libc 时间调用 ---- */
+
+static u64 reg_fnv1a_str_n(StrS s, int n)
+{
+    u64 h = 0xcbf29ce484222325;
+    int i = 0;
+
+    if (!s.data || n <= 0)
+        return h;
+    for (i = 0; i < n; i++) {
+        h ^= (u64)(unsigned char)s.data[i];
+        h *= 0x100000001b3;
+    }
+    return h;
+}
+
+/* 把 64 位整数按小端 8 字节再走一遍 FNV-1a：DESIGN §8 的
+ * h = fnv1a(seed ^ model_idx ^ attempt)，避免每请求调 RNG。 */
+static u64 reg_fnv1a_u64(u64 x)
+{
+    u64 h = 0xcbf29ce484222325;
+    int i = 0;
+
+    for (i = 0; i < 8; i++) {
+        h ^= (x >> (u64)(i * 8)) & 0xff;
+        h *= 0x100000001b3;
+    }
+    return h;
+}
+
+static int reg_id_keylen(StrS id)
+{
+    if (!id.data || id.len <= 0)
+        return 0;
+    if (id.len > REG_ID_MAX - 1)
+        return REG_ID_MAX - 1;
+    return id.len;
+}
+
+/* 单调时钟：与 air.base.air_mono_ms 同源；测试 helper 只改偏移。 */
+static i64 reg_now_ms(void)
+{
+    return air.base.air_mono_ms() + reg_test_shift_ms;
+}
+
+/* 只给测试用：推进内部时钟（生产路径永远不调）。 */
+void reg_test_advance(i64 ms)
+{
+    if (ms > 0)
+        reg_test_shift_ms += ms;
+}
+
+/* ---- 健康表：按 provider.id 定位，线性探测处理槽碰撞 ---- */
+
+static int reg_slot_find(StrS id)
+{
+    int klen = reg_id_keylen(id);
+    int base = 0;
+    int probe = 0;
+
+    if (klen <= 0)
+        return -1;
+    base = (int)(reg_fnv1a_str_n(id, klen) % (u64)REG_SLOTS);
+    for (probe = 0; probe < REG_SLOTS; probe++) {
+        int idx = (base + probe) % REG_SLOTS;
+
+        if (!reg_slots[idx].used)
+            return -1;
+        if (reg_slots[idx].id_len == klen
+            && memcmp(reg_slots[idx].id, id.data, (usize)klen) == 0)
+            return idx;
+    }
+    return -1;
+}
+
+static int reg_slot_get_or_add(StrS id)
+{
+    int klen = reg_id_keylen(id);
+    int base = 0;
+    int probe = 0;
+    int idx = -1;
+    RegSlot *s = 0;
+
+    if (klen <= 0)
+        return -1;
+    idx = reg_slot_find(id);
+    if (idx >= 0)
+        return idx;
+    base = (int)(reg_fnv1a_str_n(id, klen) % (u64)REG_SLOTS);
+    for (probe = 0; probe < REG_SLOTS; probe++) {
+        idx = (base + probe) % REG_SLOTS;
+        if (reg_slots[idx].used)
+            continue;
+        s = &reg_slots[idx];
+        memset(s, 0, (usize)sizeof(RegSlot));
+        s->used = 1;
+        s->id_len = klen;
+        memcpy(s->id, id.data, (usize)klen);
+        s->id[klen] = 0;
+        s->state = REG_CLOSED;
+        return idx;
+    }
+    return -1;                 /* 4096 个不同 provider id 已满，退化不崩 */
+}
+
+static int reg_slot_for_idx(int prov_idx)
+{
+    int v = 0;
+    int si = 0;
+
+    if (prov_idx < 0 || prov_idx >= REG_SLOTS)
+        return -1;
+    v = reg_idx_slot[prov_idx];
+    if (v <= 0)
+        return -1;
+    si = v - 1;
+    if (si < 0 || si >= REG_SLOTS || !reg_slots[si].used)
+        return -1;
+    return si;
+}
+
+/* 同步 State.provs 下标到健康槽。State 是不可变快照，只有换快照时才
+ * 重建映射（热路径稳定时只是一次指针+版本比较）。 */
+static void reg_sync_state_locked(State *st)
+{
+    int i = 0;
+    int n = 0;
+
+    if (st == reg_last_st && st->version == reg_last_ver
+        && st->nprovs == reg_last_nprovs)
+        return;
+    for (i = 0; i < REG_SLOTS; i++)
+        reg_idx_slot[i] = 0;
+    n = st ? st->nprovs : 0;
+    if (n < 0)
+        n = 0;
+    if (n > REG_SLOTS)
+        n = REG_SLOTS;
+    if (st && st->provs) {
+        for (i = 0; i < n; i++) {
+            int si = reg_slot_get_or_add(st->provs[i].id);
+
+            if (si >= 0)
+                reg_idx_slot[i] = si + 1;
+        }
+    }
+    reg_last_st = st;
+    reg_last_ver = st ? st->version : 0;
+    reg_last_nprovs = st ? st->nprovs : 0;
+}
+
+/* OPEN 到期惰性变 HALF-OPEN：读健康与选路时立刻看到到期，不依赖后台线程。
+ * backoff_ms 原样保留到探针失败时再翻倍。 */
+static int reg_slot_health_locked(RegSlot *s, i64 now)
+{
+    if (!s)
+        return REG_CLOSED;
+    if (s->state == REG_OPEN && now >= s->open_until_ms)
+        s->state = REG_HALF_OPEN;
+    return s->state;
+}
+
+/* ---- tried 位图约定 ----
+ *
+ * 冻结签名里 tried 是 u8* 且只有字节上限 ntried_max（没有已试条数），
+ * 因此约定它是**位图**：prov_idx=p 对应 tried[p >> 3] 的 (1 << (p & 7))。
+ * 这样能覆盖 4096 个 provider（512 字节），也不会像 u8 索引列表那样把
+ * >=256 的下标截断。调用方每选到一个 provider 就调 reg_tried_set。 */
+static int reg_tried_has(u8 *tried, int ntried_max, int prov_idx)
+{
+    int bi = 0;
+
+    if (!tried || ntried_max <= 0 || prov_idx < 0)
+        return 0;
+    bi = prov_idx >> 3;
+    if (bi >= ntried_max)
+        return 0;
+    if ((tried[bi] & (u8)(1 << (prov_idx & 7))) != 0)
+        return 1;
+    return 0;
+}
+
+void reg_tried_set(u8 *tried, int ntried_max, int prov_idx)
+{
+    int bi = 0;
+
+    if (!tried || prov_idx < 0)
+        return;
+    bi = prov_idx >> 3;
+    if (bi < 0 || bi >= ntried_max || bi >= REG_SLOTS)
+        return;
+    tried[bi] = (u8)(tried[bi] | (u8)(1 << (prov_idx & 7)));
+}
+
+/* ---- 候选过滤：provider 存在、enabled、成本未超、健康非 OPEN ---- */
+
+static int reg_bind_lookup_locked(State *st, Model *m, int bi,
+                                  int *pidx_out, Provider **p_out,
+                                  RegSlot **slot_out)
+{
+    Bind *b = 0;
+    int pidx = -1;
+    int si = -1;
+    Provider *p = 0;
+
+    if (!st || !m || !m->binds || bi < 0 || bi >= m->nbinds)
+        return 0;
+    b = &m->binds[bi];
+    if (b->weight <= 0)
+        return 0;
+    pidx = air.state.state_find_provider(st, b->provider);
+    if (pidx < 0 || pidx >= st->nprovs || !st->provs)
+        return 0;
+    p = &st->provs[pidx];
+    si = reg_slot_for_idx(pidx);
+    if (si < 0) {
+        si = reg_slot_get_or_add(p->id);
+        if (si >= 0 && pidx < REG_SLOTS)
+            reg_idx_slot[pidx] = si + 1;
+    }
+    if (si < 0)
+        return 0;
+    if (pidx_out)
+        *pidx_out = pidx;
+    if (p_out)
+        *p_out = p;
+    if (slot_out)
+        *slot_out = &reg_slots[si];
+    return 1;
+}
+
+/* 成本上限：cost_cap_micro <= 0 表示不限；达到或超过就剔除（本节点累计）。 */
+static int reg_cost_ok(RegSlot *s, Provider *p)
+{
+    if (!s || !p)
+        return 0;
+    if (p->cost_cap_micro <= 0)
+        return 1;
+    return s->cost_used_micro < p->cost_cap_micro;
+}
+
+/* 单个 bind 是否可作候选；health_out 回填惰性计算后的状态。 */
+static int reg_candidate_locked(State *st, Model *m, int bi, i64 now,
+                                u8 *tried, int ntried_max, int *pidx_out,
+                                Bind **bind_out, RegSlot **slot_out,
+                                int *health_out)
+{
+    int pidx = -1;
+    int h = 0;
+    Provider *p = 0;
+    RegSlot *s = 0;
+    Bind *b = 0;
+
+    if (!reg_bind_lookup_locked(st, m, bi, &pidx, &p, &s))
+        return 0;
+    if (reg_tried_has(tried, ntried_max, pidx))
+        return 0;
+    if (!p->enabled)
+        return 0;
+    if (!reg_cost_ok(s, p))
+        return 0;
+    h = reg_slot_health_locked(s, now);
+    if (h == REG_OPEN)
+        return 0;
+    if (h == REG_HALF_OPEN && s->probe_inflight)
+        return 0;              /* 已有一个探针在飞，后来者不能再放 */
+    b = &m->binds[bi];
+    if (pidx_out)
+        *pidx_out = pidx;
+    if (bind_out)
+        *bind_out = b;
+    if (slot_out)
+        *slot_out = s;
+    if (health_out)
+        *health_out = h;
+    return 1;
+}
+
+/* 第一遍：找出 CLOSED 档与 HALF-OPEN 档各自的最高 priority。
+ * priority 大者优先：优先级是运维显式表达的「更信任谁」，权重只负责同档
+ * 分摊流量，绝不能拿权重去压过优先级。 */
+static void reg_scan_max_prio_locked(State *st, Model *m, i64 now,
+                                     u8 *tried, int ntried_max,
+                                     int *closed_max, int *half_max)
+{
+    int bi = 0;
+
+    *closed_max = -1;
+    *half_max = -1;
+    for (bi = 0; bi < m->nbinds; bi++) {
+        Bind *b = 0;
+        int h = 0;
+
+        if (!reg_candidate_locked(st, m, bi, now, tried, ntried_max,
+                                  0, &b, 0, &h))
+            continue;
+        if (h == REG_CLOSED) {
+            if (b->priority > *closed_max)
+                *closed_max = b->priority;
+        } else if (h == REG_HALF_OPEN) {
+            if (b->priority > *half_max)
+                *half_max = b->priority;
+        }
+    }
+}
+
+static u64 reg_scan_weight_locked(State *st, Model *m, i64 now,
+                                  u8 *tried, int ntried_max,
+                                  int want_state, int want_prio)
+{
+    u64 total = 0;
+    int bi = 0;
+
+    for (bi = 0; bi < m->nbinds; bi++) {
+        Bind *b = 0;
+        int h = 0;
+
+        if (!reg_candidate_locked(st, m, bi, now, tried, ntried_max,
+                                  0, &b, 0, &h))
+            continue;
+        if (h != want_state || b->priority != want_prio)
+            continue;
+        total += (u64)b->weight;
+    }
+    return total;
+}
+
+static int reg_scan_choose_locked(State *st, Model *m, i64 now,
+                                  u8 *tried, int ntried_max,
+                                  int want_state, int want_prio, u64 r,
+                                  RegSlot **chosen_slot)
+{
+    u64 acc = 0;
+    int bi = 0;
+
+    for (bi = 0; bi < m->nbinds; bi++) {
+        Bind *b = 0;
+        RegSlot *s = 0;
+        int h = 0;
+        int pidx = -1;
+
+        if (!reg_candidate_locked(st, m, bi, now, tried, ntried_max,
+                                  &pidx, &b, &s, &h))
+            continue;
+        if (h != want_state || b->priority != want_prio)
+            continue;
+        acc += (u64)b->weight;
+        if (r < acc) {
+            if (chosen_slot)
+                *chosen_slot = s;
+            return pidx;
+        }
+    }
+    return -1;
+}
+
+/* ---- 冻结接口（DESIGN §5.7） ---- */
 
 /* 模型名 -> models 下标：1 找到 / -1 未知 */
 int reg_resolve(State *st, StrS name, int *model_idx)
@@ -45,52 +453,329 @@ int reg_resolve(State *st, StrS name, int *model_idx)
     return i >= 0 ? 1 : -1;
 }
 
-/* 选一个供应商：TODO(M4) 优先级档 + 档内权重随机 + 跳过 tried + 健康/成本剔除 */
+/* 选一个供应商：priority 档 + 档内权重确定性随机 + 跳过 tried + 健康/成本剔除。
+ *
+ * attempt 约定：调用方从 0 开始，每失败重试一次 +1，并用 reg_tried_set 把
+ * 已经试过的 prov_idx 记进位图。种子公式
+ *     h = fnv1a(seed ^ model_idx ^ attempt)
+ * 让同一 seed/attempt/model 完全可复现；attempt 变化会改变档内起点，配合
+ * tried 排除旧候选，最多候选数个不同 attempt 就能把同档逐一试完，不会因
+ * 同一 seed 反复命中同一个 provider 而原地打转。
+ *
+ * HALF-OPEN 探针策略：只要本次扫描里存在任一 CLOSED 候选，就绝不放探针
+ * （避免把正常流量压到刚恢复的坏上游上）；一条 CLOSED 都没有时才在
+ * HALF-OPEN 档里选一个，并置 probe_inflight=1，其他并发请求看到置位就
+ * 不会同时放出第二个探针。 */
 int reg_pick(State *st, Model *m, u64 seed, int attempt, int *prov_idx,
              u8 *tried, int ntried_max)
 {
-    if (!st || !m || !prov_idx)
+    int closed_max = -1;
+    int half_max = -1;
+    int want_state = REG_CLOSED;
+    int want_prio = -1;
+    int chosen = -1;
+    int mi = 0;
+    u64 total = 0;
+    u64 r = 0;
+    i64 now = 0;
+    RegSlot *cslot = 0;
+
+    if (!prov_idx)
         return 0;
     *prov_idx = -1;
-    return 0;
+    if (!st || !m)
+        return 0;
+    if (!m->binds || m->nbinds <= 0 || m->nbinds > 4096)
+        return 0;
+    reg_lock.lock();
+    defer reg_lock.unlock();
+    reg_sync_state_locked(st);
+    now = reg_now_ms();
+    reg_scan_max_prio_locked(st, m, now, tried, ntried_max,
+                             &closed_max, &half_max);
+    if (closed_max >= 0) {
+        want_state = REG_CLOSED;
+        want_prio = closed_max;
+    } else if (half_max >= 0) {
+        want_state = REG_HALF_OPEN;
+        want_prio = half_max;
+    } else {
+        return 0;
+    }
+    total = reg_scan_weight_locked(st, m, now, tried, ntried_max,
+                                   want_state, want_prio);
+    if (total == 0)
+        return 0;
+    if (m->name.len > 0)
+        mi = air.state.state_find_model(st, m->name);
+    if (mi < 0)
+        mi = 0;
+    {
+        u64 x = seed ^ (u64)mi ^ (u64)(attempt < 0 ? 0 : attempt);
+
+        r = reg_fnv1a_u64(x) % total;
+    }
+    chosen = reg_scan_choose_locked(st, m, now, tried, ntried_max,
+                                    want_state, want_prio, r, &cslot);
+    if (chosen < 0)
+        return 0;
+    if (want_state == REG_HALF_OPEN && cslot)
+        cslot->probe_inflight = 1;
+    *prov_idx = chosen;
+    return 1;
 }
 
-/* 成功：清失败计数、记延迟（TODO(M4)） */
+/* 成功：清连续失败计数、记最近成功延迟、闭合熔断、释放探针占位。
+ * 退避也归零，下一次重新从 5s 起步（而不是继承上一轮的 60s）。 */
 void reg_note_ok(int prov_idx, i64 latency_ms)
 {
+    int si = -1;
+    RegSlot *s = 0;
+
     if (prov_idx < 0)
         return;
+    reg_lock.lock();
+    defer reg_lock.unlock();
+    si = reg_slot_for_idx(prov_idx);
+    if (si < 0)
+        return;
+    s = &reg_slots[si];
+    s->fail_cnt = 0;
+    s->state = REG_CLOSED;
+    s->probe_inflight = 0;
+    s->open_until_ms = 0;
+    s->backoff_ms = 0;
+    s->last_latency_ms = latency_ms >= 0 ? latency_ms : 0;
 }
 
-/* 失败分类：0 conn 1 429 2 5xx 3 timeout（TODO(M4)：连续 3 次翻 OPEN） */
+/* 失败分类：0 conn / 1 429 / 2 5xx / 3 timeout（与 air.up 的 up_error_class
+ * 对齐）。按 DESIGN §8 原文四类统一计入连续失败：429 也说明这个供应商
+ * 现在接不动请求，换别家重试更快；如果以后要对 429 单独宽限，应显式加
+ * 规则而不是在这里悄悄改变计数语义。
+ *
+ * 状态机：
+ *   CLOSED    连续 3 次失败 -> OPEN 5s（backoff=5s）
+ *   OPEN      期间迟到失败不重复拉长窗口；到期惰性转 HALF-OPEN
+ *   HALF-OPEN 探针失败 -> 再 OPEN，backoff 翻倍（5→10→20→40→60 封顶）
+ * 退避必须有上限：坏上游恢复时间不可知，无限翻倍会让一次故障把重试窗口
+ * 推到几小时，恢复探针永远等不到；60s 内至少还能再探一次。 */
 void reg_note_err(int prov_idx, int cls)
 {
+    int si = -1;
+    int h = 0;
+    i64 now = 0;
+    RegSlot *s = 0;
+
     if (prov_idx < 0 || cls < 0 || cls > 3)
         return;
+    reg_lock.lock();
+    defer reg_lock.unlock();
+    si = reg_slot_for_idx(prov_idx);
+    if (si < 0)
+        return;
+    s = &reg_slots[si];
+    now = reg_now_ms();
+    h = reg_slot_health_locked(s, now);
+    if (h == REG_OPEN)
+        return;                /* 已 OPEN：不让在飞请求的迟到失败把窗口越拉越长 */
+    if (h == REG_HALF_OPEN) {
+        i64 bo = s->backoff_ms > 0 ? s->backoff_ms : REG_OPEN_BASE_MS;
+
+        if (bo > REG_BACKOFF_MAX_MS / 2)
+            bo = REG_BACKOFF_MAX_MS;
+        else
+            bo = bo * 2;
+        s->backoff_ms = bo;
+        s->state = REG_OPEN;
+        s->open_until_ms = now + bo;
+        s->probe_inflight = 0;
+        s->fail_cnt = REG_FAIL_TRIP;
+        return;
+    }
+    s->fail_cnt++;
+    if (s->fail_cnt >= REG_FAIL_TRIP) {
+        s->fail_cnt = REG_FAIL_TRIP;
+        s->state = REG_OPEN;
+        s->backoff_ms = REG_OPEN_BASE_MS;
+        s->open_until_ms = now + REG_OPEN_BASE_MS;
+        s->probe_inflight = 0;
+    }
 }
 
-/* 0 closed 1 open 2 half-open；M0 一律 closed（没有失败计数就没有熔断） */
+/* 0 closed / 1 open / 2 half-open；过期在这里惰性计算，不等后台线程。 */
 int reg_health(int prov_idx)
 {
+    int si = -1;
+    int h = 0;
+
     if (prov_idx < 0)
+        return REG_CLOSED;
+    reg_lock.lock();
+    defer reg_lock.unlock();
+    si = reg_slot_for_idx(prov_idx);
+    if (si < 0)
+        return REG_CLOSED;
+    h = reg_slot_health_locked(&reg_slots[si], reg_now_ms());
+    return h;
+}
+
+/* 清空整张健康表与成本累计（测试显式复位用；State 重载不该调它——
+ * 重载路径靠 provider.id 保持健康链不断）。 */
+void reg_reset(void)
+{
+    int i = 0;
+
+    reg_lock.lock();
+    defer reg_lock.unlock();
+    memset(reg_slots, 0, (usize)sizeof(reg_slots));
+    for (i = 0; i < REG_SLOTS; i++)
+        reg_idx_slot[i] = 0;
+    reg_last_st = 0;
+    reg_last_ver = 0;
+    reg_last_nprovs = 0;
+    reg_test_shift_ms = 0;
+}
+
+/* 这个模型现在有没有可用候选：至少一个绑定指向 enabled、健康非 OPEN、
+ * 成本未超上限且未被别的探针占位的 provider。 */
+int reg_available(State *st, Model *m)
+{
+    int bi = 0;
+    int found = 0;
+    i64 now = 0;
+
+    if (!st || !m || !m->enabled)
         return 0;
+    if (!m->binds || m->nbinds <= 0 || m->nbinds > 4096)
+        return 0;
+    reg_lock.lock();
+    defer reg_lock.unlock();
+    reg_sync_state_locked(st);
+    now = reg_now_ms();
+    for (bi = 0; bi < m->nbinds; bi++) {
+        if (reg_candidate_locked(st, m, bi, now, 0, 0, 0, 0, 0, 0)) {
+            found = 1;
+            break;
+        }
+    }
+    return found;
+}
+
+/* 本节点成本累计：由 air.openai 在计量后调用；启动时持久化基线也可用
+ * 它注入。成本按 provider.id 跨 State 重载累计。 */
+void reg_add_cost(int prov_idx, i64 micro)
+{
+    int si = -1;
+    RegSlot *s = 0;
+
+    if (prov_idx < 0 || micro == 0)
+        return;
+    reg_lock.lock();
+    defer reg_lock.unlock();
+    si = reg_slot_for_idx(prov_idx);
+    if (si < 0)
+        return;
+    s = &reg_slots[si];
+    if (micro > 0 && s->cost_used_micro > 9223372036854775807ll - micro)
+        s->cost_used_micro = 9223372036854775807ll;
+    else
+        s->cost_used_micro += micro;
+    if (s->cost_used_micro < 0)
+        s->cost_used_micro = 0;
+}
+
+i64 reg_cost_used(int prov_idx)
+{
+    int si = -1;
+
+    reg_lock.lock();
+    defer reg_lock.unlock();
+    si = reg_slot_for_idx(prov_idx);
+    if (si < 0)
+        return 0;
+    return reg_slots[si].cost_used_micro;
+}
+
+i64 reg_last_latency(int prov_idx)
+{
+    int si = -1;
+
+    reg_lock.lock();
+    defer reg_lock.unlock();
+    si = reg_slot_for_idx(prov_idx);
+    if (si < 0)
+        return 0;
+    return reg_slots[si].last_latency_ms;
+}
+
+/* ---- 测试辅助：只在 test 块里用，生产路径不调用 ---- */
+
+struct RegFix {
+    State st;
+    Model m;
+    Provider p[4];
+    Bind b[4];
+    StrS pkeys[4];
+    StrS mkey;
+};
+
+static int!error reg_fix_build(RegFix *f, int np, int nb)
+{
+    int i = 0;
+
+    f->st.provs = f->p;
+    f->st.nprovs = np;
+    f->st.models = &f->m;
+    f->st.nmodels = 1;
+    f->m.binds = f->b;
+    f->m.nbinds = nb;
+    f->m.enabled = 1;
+    if (f->m.name.len <= 0)
+        f->m.name = S("reg-test-model");
+    f->mkey = f->m.name;
+    for (i = 0; i < np; i++)
+        f->pkeys[i] = f->p[i].id;
+    if (np > 0)
+        try air.util.strmap_build(&f->st.prov_idx, f->pkeys, np);
+    try air.util.strmap_build(&f->st.model_idx, &f->mkey, 1);
+    (void)reg_available(&f->st, &f->m);   /* 建好 idx->健康槽映射 */
     return 0;
 }
 
-void reg_reset(void)
+static int!error reg_fix_one(RegFix *f)
 {
-    /* TODO(M4): 清健康表（State 重载时不该清——provider 名字不变就不断链） */
+    f->p[0].id = S("p0");
+    f->p[0].enabled = 1;
+    f->b[0].provider = S("p0");
+    f->b[0].weight = 100;
+    try reg_fix_build(f, 1, 1);
+    return 0;
 }
 
-/* 这个模型现在有没有可用候选：M0 没有健康数据，按 enabled + 有绑定判定 */
-int reg_available(State *st, Model *m)
+static int!error reg_fix_two(RegFix *f, int w0, int pr0, int w1, int pr1)
 {
-    if (!st || !m || !m->enabled)
-        return 0;
-    return m->nbinds > 0 ? 1 : 0;
+    f->p[0].id = S("p0");
+    f->p[0].enabled = 1;
+    f->p[1].id = S("p1");
+    f->p[1].enabled = 1;
+    f->b[0].provider = S("p0");
+    f->b[0].weight = w0;
+    f->b[0].priority = pr0;
+    f->b[1].provider = S("p1");
+    f->b[1].weight = w1;
+    f->b[1].priority = pr1;
+    try reg_fix_build(f, 2, 2);
+    return 0;
+}
+
+static void reg_fix_free(RegFix *f)
+{
+    air.util.strmap_free(&f->st.prov_idx);
+    air.util.strmap_free(&f->st.model_idx);
 }
 
 test "未知模型 resolve 给 -1，model_idx 被写成 -1" {
+    reg_reset();
     int idx = 99;
 
     if (reg_resolve(0, S("nope"), &idx) != -1)
@@ -100,39 +785,414 @@ test "未知模型 resolve 给 -1，model_idx 被写成 -1" {
 }
 
 test "没有候选时 pick 返回 0，不伪造 prov_idx" {
+    reg_reset();
     State st = { 0 };
     Model m = { 0 };
     int pi = 7;
 
     if (reg_pick(&st, &m, 1, 0, &pi, 0, 0) != 0)
-        return err(1, "M0 不该选中供应商");
+        return err(1, "空模型不该选中供应商");
     if (pi != -1)
         return err(2, "prov_idx 应回写 -1");
 }
 
 test "健康表：非法下标一律 closed，且不崩" {
+    reg_reset();
     if (reg_health(-1) != 0 || reg_health(0) != 0)
         return err(1, "应为 closed");
     reg_note_ok(-1, 0);
     reg_note_err(-1, 0);
     reg_note_err(3, 99);
-    reg_reset();
+    if (reg_cost_used(-1) != 0 || reg_last_latency(-1) != 0)
+        return err(2, "非法下标的查询应为 0");
 }
 
-test "reg_available 看 enabled 与绑定数" {
-    State st = { 0 };
-    Model m = { 0 };
-    Bind b[1] = { 0 };
+test "可用性：无绑定/全 disabled/全 OPEN 返回 0" {
+    reg_reset();
+    RegFix f = { 0 };
+    int pi = -1;
+    int mi = -1;
+    int i = 0;
 
-    m.enabled = 1;
-    if (reg_available(&st, &m))
-        return err(1, "没有绑定不该可用");
-    b[0].weight = 100;
-    m.binds = b;
+    if (reg_available(0, 0))
+        return err(1, "空参数应不可用");
+    f.p[0].id = S("p0");
+    f.p[0].enabled = 1;
+    f.b[0].provider = S("p0");
+    f.b[0].weight = 100;
+    try reg_fix_build(&f, 1, 0);
+    defer reg_fix_free(&f);
+    if (reg_resolve(&f.st, S("reg-test-model"), &mi) != 1 || mi != 0)
+        return err(9, "已建索引模型 resolve 应返回下标 0");
+    if (reg_available(&f.st, &f.m))
+        return err(2, "没有绑定不该可用");
+    f.m.nbinds = 1;
+    if (!reg_available(&f.st, &f.m))
+        return err(3, "有可用绑定应可用");
+    f.m.enabled = 0;
+    if (reg_available(&f.st, &f.m))
+        return err(4, "禁用模型不该可用");
+    f.m.enabled = 1;
+    f.p[0].enabled = 0;
+    if (reg_available(&f.st, &f.m))
+        return err(5, "禁用供应商不该可用");
+    f.p[0].enabled = 1;
+    f.b[0].provider = S("missing");
+    if (reg_available(&f.st, &f.m))
+        return err(6, "未知供应商不该可用");
+    f.b[0].provider = S("p0");
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 0)
+        return err(7, "应选中 p0");
+    for (i = 0; i < 3; i++)
+        reg_note_err(0, 2);
+    if (reg_available(&f.st, &f.m))
+        return err(8, "全 OPEN 应不可用");
+}
+
+test "路由：priority 高者优先，哪怕权重更低" {
+    reg_reset();
+    RegFix f = { 0 };
+    int pi = -1;
+    int seed = 0;
+
+    try reg_fix_two(&f, 1000, 0, 1, 1);
+    defer reg_fix_free(&f);
+    for (seed = 0; seed < 50; seed++) {
+        if (reg_pick(&f.st, &f.m, (u64)seed, 0, &pi, 0, 0) != 1 || pi != 1)
+            return err(1, "priority 大的档必须先选");
+    }
+}
+
+test "路由：同档权重 1:9 的 200 次分布合理" {
+    reg_reset();
+    RegFix f = { 0 };
+    int pi = -1;
+    int seed = 0;
+    int n0 = 0;
+    int n1 = 0;
+
+    try reg_fix_two(&f, 10, 0, 90, 0);
+    defer reg_fix_free(&f);
+    for (seed = 0; seed < 200; seed++) {
+        if (reg_pick(&f.st, &f.m, (u64)seed, 0, &pi, 0, 0) != 1)
+            return err(1, "应能选中");
+        if (pi == 0)
+            n0++;
+        else if (pi == 1)
+            n1++;
+        else
+            return err(2, "选出了不存在的 provider");
+    }
+    /* 期望 p1=180、p0=20；区间刻意放宽，避免确定性哈希的微小偏差变 flaky。 */
+    if (n1 < 140 || n1 > 200 || n0 < 1)
+        return err(3, "1:9 权重分布偏离太大");
+}
+
+test "路由：同一 seed/attempt 结果确定" {
+    reg_reset();
+    RegFix f = { 0 };
+    int a = -1;
+    int b = -1;
+    int seed = 0;
+
+    try reg_fix_two(&f, 100, 0, 100, 0);
+    defer reg_fix_free(&f);
+    for (seed = 0; seed < 20; seed++) {
+        if (reg_pick(&f.st, &f.m, (u64)seed, 2, &a, 0, 0) != 1)
+            return err(1, "第一次应选中");
+        if (reg_pick(&f.st, &f.m, (u64)seed, 2, &b, 0, 0) != 1)
+            return err(2, "第二次应选中");
+        if (a != b)
+            return err(3, "同 seed/attempt 必须可复现");
+    }
+}
+
+test "路由：tried 位图跳过已选候选，试完返回 0" {
+    reg_reset();
+    RegFix f = { 0 };
+    u8 tried[1] = { 0 };
+    int first = -1;
+    int second = -1;
+    int third = -1;
+
+    try reg_fix_two(&f, 100, 0, 100, 0);
+    defer reg_fix_free(&f);
+    if (reg_pick(&f.st, &f.m, 7, 0, &first, tried, 1) != 1)
+        return err(1, "应选中第一个");
+    reg_tried_set(tried, 1, first);
+    if (reg_pick(&f.st, &f.m, 7, 0, &second, tried, 1) != 1)
+        return err(2, "应命中另一个候选");
+    if (second == first)
+        return err(3, "tried 里的候选必须跳过");
+    reg_tried_set(tried, 1, second);
+    if (reg_pick(&f.st, &f.m, 7, 0, &third, tried, 1) != 0)
+        return err(4, "全试完应返回 0");
+    if (third != -1)
+        return err(5, "无候选时 prov_idx 应回写 -1");
+}
+
+test "熔断：连续 3 次失败翻 OPEN 且 pick/available 跳过" {
+    reg_reset();
+    RegFix f = { 0 };
+    int pi = -1;
+    int i = 0;
+
+    try reg_fix_one(&f);
+    defer reg_fix_free(&f);
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 0)
+        return err(1, "初始应选中 p0");
+    for (i = 0; i < 2; i++) {
+        reg_note_err(0, 2);
+        if (reg_health(0) != 0)
+            return err(2, "未满 3 次不该 OPEN");
+    }
+    reg_note_err(0, 2);
+    if (reg_health(0) != 1)
+        return err(3, "第 3 次失败应 OPEN");
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 0 || pi != -1)
+        return err(4, "OPEN 期间 pick 必须跳过");
+    if (reg_available(&f.st, &f.m))
+        return err(5, "OPEN 期间应不可用");
+}
+
+test "熔断：到期惰性 HALF-OPEN，只放一个探针，成功 CLOSE" {
+    reg_reset();
+    RegFix f = { 0 };
+    int pi = -1;
+    int i = 0;
+
+    try reg_fix_one(&f);
+    defer reg_fix_free(&f);
+    for (i = 0; i < 3; i++)
+        reg_note_err(0, 3);
+    if (reg_health(0) != 1)
+        return err(1, "应 OPEN");
+    reg_test_advance(4000);
+    if (reg_health(0) != 1 || reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 0)
+        return err(2, "未到期仍应 OPEN");
+    reg_test_advance(2000);
+    if (reg_health(0) != 2)
+        return err(3, "到期读健康应惰性变 HALF-OPEN");
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 0)
+        return err(4, "应放出唯一探针");
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 0)
+        return err(5, "探针在飞时不能再放第二个");
+    if (reg_available(&f.st, &f.m))
+        return err(6, "探针在飞时不可再服务");
+    reg_note_ok(0, 25);
+    if (reg_health(0) != 0 || reg_last_latency(0) != 25)
+        return err(7, "探针成功应 CLOSE 并记延迟");
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 0)
+        return err(8, "恢复后应能再选中");
+}
+
+test "熔断：探针失败退避 5→10→20→40→60 封顶" {
+    reg_reset();
+    RegFix f = { 0 };
+    i64 waits[5] = { 10000, 20000, 40000, 60000, 60000 };
+    int pi = -1;
+    int i = 0;
+
+    try reg_fix_one(&f);
+    defer reg_fix_free(&f);
+    for (i = 0; i < 3; i++)
+        reg_note_err(0, 2);
+    reg_test_advance(5000);
+    if (reg_health(0) != 2)
+        return err(1, "首次 OPEN 5s 后应 HALF-OPEN");
+    for (i = 0; i < 5; i++) {
+        if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 0)
+            return err(2, "到期应能放探针");
+        reg_note_err(0, 2);
+        if (reg_health(0) != 1)
+            return err(3, "探针失败应回 OPEN");
+        if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 0)
+            return err(4, "新 OPEN 窗口内 pick 必须跳过");
+        reg_test_advance(waits[i] - 1000);
+        if (reg_health(0) != 1)
+            return err(5, "退避未结束不应 HALF-OPEN");
+        reg_test_advance(2000);
+        if (reg_health(0) != 2)
+            return err(6, "退避结束后应 HALF-OPEN");
+    }
+}
+
+test "熔断：成功清失败计数、记延迟并重置退避" {
+    reg_reset();
+    RegFix f = { 0 };
+    int i = 0;
+
+    try reg_fix_one(&f);
+    defer reg_fix_free(&f);
+    reg_note_err(0, 2);
+    reg_note_err(0, 2);
+    reg_note_ok(0, 42);
+    if (reg_health(0) != 0 || reg_last_latency(0) != 42)
+        return err(1, "成功应清计数并记延迟");
+    reg_note_err(0, 0);
+    reg_note_err(0, 1);
+    if (reg_health(0) != 0)
+        return err(2, "两次失败不该 OPEN（计数已被成功清零）");
+    reg_note_err(0, 3);
+    if (reg_health(0) != 1)
+        return err(3, "第三次失败应 OPEN");
+    reg_note_ok(0, 7);
+    if (reg_health(0) != 0)
+        return err(4, "成功应直接 CLOSE");
+    for (i = 0; i < 3; i++)
+        reg_note_err(0, 2);
+    reg_test_advance(4000);
+    if (reg_health(0) != 1)
+        return err(5, "恢复后新一轮退避仍应从 5s 起步");
+    reg_test_advance(2000);
+    if (reg_health(0) != 2)
+        return err(6, "5s 后应 HALF-OPEN");
+}
+
+test "熔断：有 CLOSED 候选时不放 HALF-OPEN 探针" {
+    reg_reset();
+    RegFix f = { 0 };
+    int pi = -1;
+    int i = 0;
+
+    try reg_fix_two(&f, 100, 10, 100, 0);
+    defer reg_fix_free(&f);
+    for (i = 0; i < 3; i++)
+        reg_note_err(0, 2);
+    reg_test_advance(6000);
+    if (reg_health(0) != 2 || reg_health(1) != 0)
+        return err(1, "p0 应 HALF-OPEN、p1 仍 CLOSED");
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 1)
+        return err(2, "有 CLOSED 候选时必须选它而不是探针");
+    if (reg_health(0) != 2)
+        return err(3, "未放探针时 p0 仍应 HALF-OPEN");
+    f.p[1].enabled = 0;
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 0)
+        return err(4, "没有 CLOSED 候选时才放 p0 探针");
+    if (reg_pick(&f.st, &f.m, 1, 1, &pi, 0, 0) != 0)
+        return err(5, "探针在飞时不得再放第二个");
+}
+
+test "成本：累计达到 cost_cap_micro 后剔除，未超仍可用" {
+    reg_reset();
+    RegFix f = { 0 };
+    int pi = -1;
+
+    try reg_fix_two(&f, 100, 1, 100, 0);
+    f.p[0].cost_cap_micro = 100;
+    f.p[1].cost_cap_micro = 200;
+    defer reg_fix_free(&f);
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 0)
+        return err(1, "未超限先选高 priority 的 p0");
+    reg_add_cost(0, 99);
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 0)
+        return err(2, "未达 cap 仍应可用");
+    reg_add_cost(0, 1);
+    if (reg_cost_used(0) != 100)
+        return err(3, "成本累计应为 100");
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 1)
+        return err(4, "p0 达到 cap 应被剔除");
+    if (!reg_available(&f.st, &f.m))
+        return err(5, "p1 未超限仍应可用");
+    reg_add_cost(1, 200);
+    if (reg_available(&f.st, &f.m))
+        return err(6, "全部超限应不可用");
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 0 || pi != -1)
+        return err(7, "全部超限 pick 返回 0");
+    f.p[1].cost_cap_micro = 0;
+    if (!reg_available(&f.st, &f.m))
+        return err(8, "cap=0 表示不限，应重新可用");
+}
+
+test "健康表：State 重载后按 provider.id 保持不断链" {
+    reg_reset();
+    RegFix a = { 0 };
+    RegFix b = { 0 };
+    int i = 0;
+
+    a.p[0].id = S("keep");
+    a.p[0].enabled = 1;
+    a.b[0].provider = S("keep");
+    a.b[0].weight = 100;
+    try reg_fix_build(&a, 1, 1);
+    defer reg_fix_free(&a);
+    for (i = 0; i < 3; i++)
+        reg_note_err(0, 2);
+    if (reg_health(0) != 1)
+        return err(1, "keep 应 OPEN");
+    b.p[0].id = S("other");
+    b.p[0].enabled = 1;
+    b.p[1].id = S("keep");
+    b.p[1].enabled = 1;
+    b.b[0].provider = S("keep");
+    b.b[0].weight = 100;
+    try reg_fix_build(&b, 2, 1);
+    defer reg_fix_free(&b);
+    if (reg_available(&b.st, &b.m))
+        return err(2, "keep 仍 OPEN 应不可用");
+    if (reg_health(0) != 0 || reg_health(1) != 1)
+        return err(3, "应按 provider.id 继承健康，而不是按下标");
+}
+
+test "健康表：哈希同槽碰撞按 id 副本区分" {
+    reg_reset();
+    RegFix f = { 0 };
+    int pi = -1;
+    int i = 0;
+
+    /* p109 与 p202 的 FNV-1a % 4096 都是 165（构造好的碰撞对）。 */
+    f.p[0].id = S("p109");
+    f.p[0].enabled = 1;
+    f.p[1].id = S("p202");
+    f.p[1].enabled = 1;
+    f.b[0].provider = S("p109");
+    f.b[0].weight = 100;
+    f.b[0].priority = 1;
+    f.b[1].provider = S("p202");
+    f.b[1].weight = 100;
+    f.b[1].priority = 0;
+    try reg_fix_build(&f, 2, 2);
+    defer reg_fix_free(&f);
+    for (i = 0; i < 3; i++)
+        reg_note_err(0, 2);
+    if (reg_health(0) != 1 || reg_health(1) != 0)
+        return err(1, "同槽碰撞的两个 id 健康状态必须互不影响");
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 1 || pi != 1)
+        return err(2, "p109 OPEN 时应落到 p202");
+}
+
+test "边界：null/空绑定/未知 provider 不崩" {
+    reg_reset();
+    RegFix f = { 0 };
+    State empty = { 0 };
+    Model m = { 0 };
+    Bind b = { 0 };
+    int pi = 9;
+
+    if (reg_pick(0, &m, 1, 0, &pi, 0, 0) != 0 || pi != -1)
+        return err(1, "空 State pick 应回 -1");
+    if (reg_pick(&empty, &m, 1, 0, &pi, 0, 0) != 0 || pi != -1)
+        return err(2, "空 Model pick 应回 -1");
+    if (reg_pick(&empty, &m, 1, 0, 0, 0, 0) != 0)
+        return err(3, "prov_idx 为空不该崩");
+    b.provider = S("ghost");
+    b.weight = 100;
+    m.binds = &b;
     m.nbinds = 1;
-    if (!reg_available(&st, &m))
-        return err(2, "有绑定应可用");
-    m.enabled = 0;
-    if (reg_available(&st, &m))
-        return err(3, "禁用模型不该可用");
+    m.enabled = 1;
+    f.p[0].id = S("p0");
+    f.p[0].enabled = 1;
+    f.b[0].provider = S("ghost");
+    f.b[0].weight = 100;
+    try reg_fix_build(&f, 1, 1);
+    defer reg_fix_free(&f);
+    if (reg_pick(&f.st, &f.m, 1, 0, &pi, 0, 0) != 0 || pi != -1)
+        return err(4, "绑定指向未知 provider 应无候选");
+    if (reg_available(&f.st, &f.m))
+        return err(5, "未知 provider 不可用");
+    if (reg_health(-1) != 0 || reg_health(REG_SLOTS) != 0)
+        return err(6, "越界健康查询应 closed");
+    m.name = S("x");
+    if (reg_resolve(&f.st, S(""), 0) != -1)
+        return err(7, "空名字 resolve 应 -1");
 }
