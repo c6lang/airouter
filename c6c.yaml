@@ -32,6 +32,13 @@ sources:
   - src/air/admin.c6
   - src/air/mcp.c6
   - src/air/cluster.c6
+  - src/air/web_asset_boot.c6
+  - src/air/web_asset_core.c6
+  - src/air/web_asset_views1.c6
+  - src/air/web_asset_views2.c6
+  - src/air/web_asset_views3.c6
+  - src/air/web_assets.c6
+  - src/air/web.c6
   - src/air/app.c6
   - src/main.c6
   - src/air/opreg.c6

@@ -1,0 +1,61 @@
+/* 自动生成：勿手改，改 web/ 后运行 make web-assets（scripts/gen_web_assets.py） */
+#include <string.h>
+module air.web_asset_views2;
+import std.core.types;
+
+static char *web_a8_lines[] = {
+    "H4sIAAAAAAACA9PXUkguLlbQ0ufSK8hJrEwvyi/NS6mu5QIAD1MVjxgAAAA="
+};
+
+static char *web_a11_lines[] = {
+    "H4sIAAAAAAACA9PXUsgqVtDS59LXVyjLTC0v1k0sLcngAgD/kFiOFwAAAA=="
+};
+
+static char *web_a14_lines[] = {
+    "H4sIAAAAAAACA9PXUsgqVtDS59LXVyjLTC0v1i3ISaxML8ovzUvhAgBQK5LLHQAAAA=="
+};
+
+int views2_raw_len(int a)
+{
+    switch (a) {
+    case 8: return 24;
+    case 11: return 23;
+    case 14: return 29;
+    default: return -1;
+    }
+}
+
+int views2_count(int a)
+{
+    switch (a) {
+    case 8: return (int)(sizeof web_a8_lines / sizeof web_a8_lines[0]);
+    case 11: return (int)(sizeof web_a11_lines / sizeof web_a11_lines[0]);
+    case 14: return (int)(sizeof web_a14_lines / sizeof web_a14_lines[0]);
+    default: return 0;
+    }
+}
+
+char[:] views2_chunk(int a, int i)
+{
+    char *p = 0;
+
+    switch (a) {
+    case 8:
+        if (i >= 0 && i < (int)(sizeof web_a8_lines / sizeof web_a8_lines[0]))
+            p = web_a8_lines[i];
+        break;
+    case 11:
+        if (i >= 0 && i < (int)(sizeof web_a11_lines / sizeof web_a11_lines[0]))
+            p = web_a11_lines[i];
+        break;
+    case 14:
+        if (i >= 0 && i < (int)(sizeof web_a14_lines / sizeof web_a14_lines[0]))
+            p = web_a14_lines[i];
+        break;
+    default:
+        break;
+    }
+    if (!p)
+        return (char[:]){ (char *)0, 0 };
+    return (char[:]){ p, (int)strlen(p) };
+}
